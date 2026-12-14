@@ -8,6 +8,15 @@ pub(crate) fn prepare(
     raw: Option<Vec<u32>>,
 ) -> Result<Vec<u32>> {
     ensure!(request.max_tokens > 0, "生成上限应为正数");
+    if request.raw_completion {
+        ensure!(
+            raw.is_some()
+                && request.messages.is_empty()
+                && request.tools.is_empty()
+                && !request.thinking,
+            "原始续写需要输入 token，不能同时提供对话或工具"
+        );
+    }
     let params = &request.sampling;
     ensure!(
         params.temperature.is_finite() && params.temperature >= 0.0,
@@ -113,6 +122,9 @@ impl<'a> Output<'a> {
     // 具名和必需调用共用分词器生成的完整函数头。每个位置都对目标分布施加约束。
     pub(crate) fn constrain(&mut self, logits: &mut [f32]) -> &[u32] {
         self.allowed.clear();
+        if self.request.raw_completion {
+            return &self.allowed;
+        }
         let (Some(open), Some(close)) = (
             self.tokenizer.tool_open_id(),
             self.tokenizer.tool_close_id(),
@@ -159,6 +171,15 @@ impl<'a> Output<'a> {
             self.usage.reasoning_tokens += 1;
         }
         events.push(Event::Usage(self.usage.clone()));
+        if self.request.raw_completion {
+            for delta in self.decoder.push_raw(token)? {
+                self.delta(delta, events);
+            }
+            if self.usage.completion_tokens == self.request.max_tokens {
+                self.finish.get_or_insert(FinishReason::Length);
+            }
+            return self.finish_stream(events);
+        }
         for delta in self.decoder.push(token)? {
             self.delta(delta, events);
         }
@@ -196,6 +217,10 @@ impl<'a> Output<'a> {
                 FinishReason::Length
             });
         }
+        self.finish_stream(events)
+    }
+
+    fn finish_stream(&mut self, events: &mut Vec<Event>) -> Result<()> {
         if self.finish.is_some() {
             for delta in self.decoder.finish()? {
                 self.delta(delta, events);

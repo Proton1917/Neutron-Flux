@@ -1,4 +1,4 @@
-use std::{ffi::CStr, io, mem::MaybeUninit, ptr, sync::OnceLock};
+use std::{ffi::CStr, io, mem::MaybeUninit, ptr, sync::OnceLock, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 
@@ -93,8 +93,27 @@ impl Memory {
         self.available.saturating_sub(self.compressed + (1 << 30))
     }
 
-    pub fn weight_budget(&self) -> usize {
-        // 给文件回收、压缩增长、会话分叉和 GPU 临时缓冲区保留余量。
-        (self.available / 2).min(self.headroom().saturating_sub(4 << 30))
+    pub(crate) fn weight_budget(required: usize, reserve: usize) -> Result<usize> {
+        // 连续卸载、加载大模型时，Metal 可能仍在归还上一实例固定的文件页。
+        let mut memory = Self::read()?;
+        let budget = |memory: &Self| {
+            (memory.available * 3 / 5).min(memory.headroom().saturating_sub(reserve))
+        };
+        let mut stable = 0;
+        for _ in 0..20 {
+            if memory.pressure != 1 || budget(&memory) >= required || stable == 6 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            let next = Self::read()?;
+            if memory.wired.saturating_sub(next.wired) >= 32 << 20 {
+                stable = 0;
+            } else {
+                stable += 1;
+            }
+            memory = next;
+        }
+        ensure!(memory.pressure == 1, "系统内存压力较高，已暂停加载模型");
+        Ok(budget(&memory))
     }
 }

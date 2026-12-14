@@ -1,5 +1,6 @@
 mod cache;
 mod decode;
+mod depth;
 mod output;
 mod runtime;
 mod sampling;
@@ -28,5 +29,6 @@ pub struct Metrics {
     pub rounds: usize,
     pub plain_steps: usize,
     pub allocated_bytes: usize,
+    pub resident_expert_layers: Option<usize>,
     pub ple: PleStats,
 }

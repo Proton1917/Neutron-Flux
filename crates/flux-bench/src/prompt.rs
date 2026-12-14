@@ -18,16 +18,17 @@ pub async fn continuation(
     let source = corpus(file)?;
     let run = run.unwrap_or_else(Uuid::new_v4);
     let tokenizer = runtime.tokenizer();
-    let tokens = tokenizer.encode_ordinary(&format!("BENCH-{} {source}", run.simple()));
+    let tokens = tokenizer.encode(&format!("BENCH-{} {source}", run.simple()));
     ensure!(
         tokens.len() >= lengths.iter().copied().max().unwrap_or(0).max(32),
         "基准语料共有 {} 个 token，请指定更长的 --input-file",
         tokens.len()
     );
-    let _warmup = measure(runtime, &tokens[..32], 8, false).await?;
+    let _warmup = measure(runtime, &tokens[..32], greedy(8, true), false).await?;
     let mut records = Vec::new();
     for &len in lengths {
-        let (m, u, output) = measure(runtime, &tokens[..len], max_tokens, false).await?;
+        let (m, u, output) =
+            measure(runtime, &tokens[..len], greedy(max_tokens, true), false).await?;
         let mut row = super::summary(&m, &u);
         row["text"] = json!(output);
         row["benchmark_id"] = json!(run.to_string());
@@ -84,20 +85,26 @@ pub(crate) fn prompt(
     Ok(prompt)
 }
 
-pub(crate) async fn measure(
-    runtime: &Runtime,
-    input: &[u32],
-    output: usize,
-    cache: bool,
-) -> Result<(Metrics, Usage, String)> {
-    let request = GenerateRequest {
+pub(crate) fn greedy(output: usize, raw_completion: bool) -> GenerateRequest {
+    GenerateRequest {
         max_tokens: output,
+        raw_completion,
         sampling: Sampling {
             temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
             ..Sampling::default()
         },
         ..GenerateRequest::default()
-    };
+    }
+}
+
+pub(crate) async fn measure(
+    runtime: &Runtime,
+    input: &[u32],
+    request: GenerateRequest,
+    cache: bool,
+) -> Result<(Metrics, Usage, String)> {
     let (mut events, report) = runtime.profile(
         request,
         Some(input.to_vec()),
@@ -109,6 +116,14 @@ pub(crate) async fn measure(
     while let Some(event) = events.recv().await {
         match event? {
             Event::Delta(Delta::Text(text)) => result.push_str(&text),
+            Event::Delta(Delta::ToolCall {
+                name, arguments, ..
+            }) => {
+                if let Some(name) = name {
+                    result.push_str(&name);
+                }
+                result.push_str(&arguments);
+            }
             Event::Finished { usage: total, .. } => usage = Some(total),
             _ => continue,
         }
@@ -141,7 +156,8 @@ pub async fn prefix(
             ("prefix_hit", true),
             ("warm_prefill", false),
         ] {
-            let (m, u, output) = measure(runtime, &tokens, max_tokens, cache).await?;
+            let (m, u, output) =
+                measure(runtime, &tokens, greedy(max_tokens, false), cache).await?;
             let mut report = super::summary(&m, &u);
             report["pass"] = json!(label);
             if let Some(reference) = &baseline {

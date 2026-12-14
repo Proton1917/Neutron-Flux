@@ -11,41 +11,7 @@ use crate::output::Output;
 use crate::sampling::{Decision, Sampler};
 use crate::{Job, Metrics};
 
-#[derive(Default)]
-struct Adaptive {
-    plain: f64,
-    speculative: f64,
-    since_plain: usize,
-    since_speculative: usize,
-}
-
-impl Adaptive {
-    fn use_draft(&self, metrics: &Metrics) -> bool {
-        if metrics.plain_steps < 2 || self.since_plain == 16 {
-            return false;
-        }
-        metrics.rounds < 3 || self.since_speculative == 16 || self.speculative < self.plain
-    }
-
-    fn observe(&mut self, draft: bool, elapsed: f64, committed: usize) {
-        let seconds = elapsed / committed as f64;
-        let average = if draft {
-            self.since_plain += 1;
-            self.since_speculative = 0;
-            &mut self.speculative
-        } else {
-            self.since_plain = 0;
-            self.since_speculative += 1;
-            &mut self.plain
-        };
-        // 以实际提交数分摊验证和恢复成本，定期重测另一条路径。
-        *average = if *average == 0.0 {
-            seconds
-        } else {
-            0.75 * *average + 0.25 * seconds
-        };
-    }
-}
+use crate::depth::Adaptive;
 
 struct Generation<'a> {
     job: &'a Job,
@@ -55,6 +21,7 @@ struct Generation<'a> {
     tokens: Vec<u32>,
     block: Vec<u32>,
     uniforms: Vec<f32>,
+    greedy: Option<[u32; 2]>,
 }
 
 impl Generation<'_> {
@@ -75,6 +42,7 @@ impl Generation<'_> {
         model: &mut Model,
         session: &mut Session,
         anchor: u32,
+        depth: usize,
         metrics: &mut Metrics,
     ) -> Result<usize> {
         let start = Instant::now();
@@ -85,11 +53,12 @@ impl Generation<'_> {
             anchor,
             request.sampling.temperature,
             &self.uniforms,
+            depth,
         )?;
         metrics.gpu_seconds += proposal.gpu_seconds;
         self.job.check()?;
         let available = request.max_tokens - self.output.usage.completion_tokens;
-        let count = available.min(proposal.tokens.len());
+        let count = available.min(proposal.tokens.len()).min(depth);
         self.block.clear();
         self.block.push(anchor);
         self.block.extend_from_slice(&proposal.tokens[..count]);
@@ -98,19 +67,26 @@ impl Generation<'_> {
         metrics.draft_seconds += start.elapsed().as_secs_f64();
 
         let start = Instant::now();
-        let mut result = model.verify(session, &self.block)?;
+        let mut result = model.verify(session, &self.block, self.greedy)?;
         metrics.gpu_seconds += result.gpu_seconds;
         // 每行 logits 预测下一位置。修正 token 或全接受后的下一 token 留作下轮锚点。
         let mut committed = 1;
         let decision = (|| -> Result<Option<u32>> {
             for (index, &token) in proposal.tokens[..count].iter().enumerate() {
                 self.job.check()?;
-                let logits = &mut result.logits[index];
-                let allowed = self.output.constrain(logits);
-                match self
-                    .sampler
-                    .verify(logits, allowed, token, &proposal.distributions[index])?
-                {
+                let action = if let Some(&winner) = result.greedy.get(index) {
+                    if winner == token {
+                        Decision::Accept
+                    } else {
+                        Decision::Replace(winner)
+                    }
+                } else {
+                    let logits = &mut result.logits[index];
+                    let allowed = self.output.constrain(logits);
+                    self.sampler
+                        .verify(logits, allowed, token, &proposal.distributions[index])?
+                };
+                match action {
                     Decision::Accept => {
                         self.accept(token)?;
                         committed += 1;
@@ -130,7 +106,13 @@ impl Generation<'_> {
         metrics.accepted += committed - 1;
         match decision? {
             Some(token) => self.accept(token)?,
-            None if self.output.finish.is_none() => self.next(&mut result.logits[count])?,
+            None if self.output.finish.is_none() => {
+                if let Some(&token) = result.greedy.get(count) {
+                    self.accept(token)?;
+                } else {
+                    self.next(&mut result.logits[count])?;
+                }
+            }
             None => {}
         }
         metrics.commit_seconds += start.elapsed().as_secs_f64();
@@ -153,6 +135,21 @@ pub(crate) async fn generate(
     };
     job.send(Event::Usage(usage.clone())).await?;
     let width = model.borrow().draft_width();
+    let params = &job.request.sampling;
+    let greedy = (params.temperature == 0.0
+        && params.frequency_penalty == 0.
+        && params.presence_penalty == 0.
+        && job.request.tools.is_empty())
+    .then(|| {
+        if job.request.raw_completion {
+            [u32::MAX; 2]
+        } else {
+            [
+                tokenizer.tool_open_id().unwrap_or(u32::MAX),
+                tokenizer.tool_close_id().unwrap_or(u32::MAX),
+            ]
+        }
+    });
     let mut generation = Generation {
         job,
         sampler: Sampler::new(&job.request.sampling),
@@ -161,8 +158,9 @@ pub(crate) async fn generate(
         tokens: Vec::with_capacity(width),
         block: Vec::with_capacity(width),
         uniforms: vec![0.0; width - 1],
+        greedy,
     };
-    let mut adaptive = Adaptive::default();
+    let mut adaptive = Adaptive::new(width - 1);
     generation.next(&mut active.logits)?;
     metrics.first_token_seconds = job.start.elapsed().as_secs_f64();
     loop {
@@ -182,11 +180,12 @@ pub(crate) async fn generate(
             metrics.elapsed_seconds = job.start.elapsed().as_secs_f64();
             metrics.decode_seconds = metrics.elapsed_seconds - metrics.first_token_seconds;
             let usage = generation.output.usage;
-            metrics.output_tokens =
-                usage.completion_tokens - usize::from(tokenizer.is_stop(anchor));
+            metrics.output_tokens = usage.completion_tokens
+                - usize::from(!job.request.raw_completion && tokenizer.is_stop(anchor));
             if job.metrics.is_some() {
                 let model = model.borrow();
                 metrics.allocated_bytes = model.info().allocated_bytes;
+                metrics.resident_expert_layers = model.resident_expert_layers();
                 metrics.ple = model.ple_stats();
             }
             return Ok(Event::Finished { reason, usage });
@@ -199,27 +198,37 @@ pub(crate) async fn generate(
         );
         let session = &mut active.session;
         let slots = options.context_length - session.len();
-        let speculate = width > 1
-            && slots >= width
-            && (options.decode != DecodeMode::Auto || adaptive.use_draft(metrics));
+        let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
+        let depth = if width <= 1 || slots < width {
+            0
+        } else if options.decode == DecodeMode::Auto {
+            adaptive.choose(remaining)
+        } else {
+            (width - 1).min(remaining)
+        };
         let mut model = model.borrow_mut();
         let start = Instant::now();
-        let committed = if speculate {
-            generation.speculate(&mut model, session, anchor, metrics)?
+        let committed = if depth > 0 {
+            generation.speculate(&mut model, session, anchor, depth, metrics)?
         } else {
-            let result = model.forward(session, &[anchor], Head::Last)?;
+            let result =
+                model.forward(session, &[anchor], greedy.map_or(Head::Last, Head::Greedy))?;
             metrics.gpu_seconds += result.gpu_seconds;
-            let mut logits = result
-                .logits
-                .into_iter()
-                .next()
-                .context("单步解码缺少 logits")?;
-            generation.next(&mut logits)?;
+            if let Some(&id) = result.greedy.first() {
+                generation.accept(id)?;
+            } else {
+                let mut logits = result
+                    .logits
+                    .into_iter()
+                    .next()
+                    .context("单步解码缺少 logits")?;
+                generation.next(&mut logits)?;
+            }
             metrics.plain_steps += 1;
             1
         };
         if options.decode == DecodeMode::Auto {
-            adaptive.observe(speculate, start.elapsed().as_secs_f64(), committed);
+            adaptive.observe(depth, start.elapsed().as_secs_f64(), committed - 1);
         }
     }
 }

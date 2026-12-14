@@ -78,6 +78,14 @@ enum Channel<'a> {
 }
 
 impl Decoder<'_> {
+    pub fn push_raw(&mut self, token: u32) -> Result<Vec<Delta>> {
+        let bytes = self.tokenizer.bpe.decode_bytes(&[token])?;
+        let text = self.decode_utf8(&bytes);
+        let mut events = Vec::new();
+        self.emit_text(text, &mut events)?;
+        Ok(events)
+    }
+
     pub fn push(&mut self, token: u32) -> Result<Vec<Delta>> {
         let mut events = Vec::new();
         if self.stopped {
@@ -109,9 +117,7 @@ impl Decoder<'_> {
             }
             self.channel = Channel::AfterTools;
         } else {
-            let bytes = self.tokenizer.bpe.decode_bytes(&[token])?;
-            let text = self.decode_utf8(&bytes);
-            self.emit_text(text, &mut events)?;
+            return self.push_raw(token);
         }
         Ok(events)
     }

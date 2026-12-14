@@ -1,5 +1,13 @@
 # Qwen4-35B-A3B 文本模型
 
+### MLX 4bit
+
+实测模型为 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai)，[MLX 4bit v1.4 文件](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)。七个主分片与独立的 `model-mtp.safetensors` 共 3,339 个张量。使用原始 `vocab.json`、`tokenizer_config.json` 和 `generation_config.json`。主投影和堆叠专家采用沿输入维打包的 U32 数据，每 64 个元素共享 BF16 比例和偏置，路由器与部分预测头使用 8 位权重。第 i 个元素从对应字的低位起依次提取，经仿射变换 `q × scale + bias` 恢复。
+
+每行 PLE 的 64 字节量化数据、4 字节比例和 4 字节偏置可以分布在三个文件位置。存储线程将三者组合为设备行，尾部补齐至 80 字节。输入词嵌入按 token 从文件映射中取出，主模型和草稿共用词表。
+
+### AutoRound
+
 首个检查点是 [AutoRound W4A16 G128 + INT4 PLE G32](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-INT4PLE-G32)。使用发布目录中的 `config.json`、`model.safetensors.index.json`、索引列出的 11 个分片、`tiktoken.model`、`tokenizer_config.json` 和 `generation_config.json`。按索引读取文件，保留原始分片编号。文本入口跳过视觉编码器。相邻的 `Dflash2/` 可以放置[配套草稿](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)的 `config.json` 和 `model.safetensors`。
 
 配置取自模型目录的 `config.json`。隐藏维数 2048，词表输出维数 248320，四条 Hyper-Connections 分支，低秩维数 256。40 层中每第 4 层执行全注意力，其余 30 层执行 Gated DeltaNet。全注意力使用 16 个查询头和 2 个 KV 头，每头 256 维，旋转前 64 维，基数为 10000000。

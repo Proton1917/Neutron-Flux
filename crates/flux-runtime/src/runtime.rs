@@ -181,9 +181,9 @@ impl Worker {
         let scheduler = tokio::runtime::Builder::new_current_thread()
             .max_blocking_threads(ACTIVE_LIMIT)
             .build()?;
-        let options = options.resolve(root)?;
         let tokenizer = Arc::new(Tokenizer::open(root)?);
-        let model = Model::load(root, options.clone())?;
+        let model = Model::load(root, options)?;
+        let options = model.options().clone();
         let cache = PrefixCache::new(&model, &options);
         let worker = Self {
             model: RefCell::new(model),

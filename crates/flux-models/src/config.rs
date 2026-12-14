@@ -16,6 +16,8 @@ pub struct TextConfig {
     pub vocab_size: usize,
     pub max_position_embeddings: usize,
     pub eos_token_id: serde_json::Value,
+    #[serde(default)]
+    pub mtp_num_hidden_layers: usize,
 }
 
 #[derive(Debug, Clone)]
@@ -26,6 +28,15 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    pub fn inventory(&self, root: &Path) -> Result<(usize, crate::WeightStats)> {
+        match self.architecture {
+            Architecture::Qwen4Moe => {
+                let model = crate::qwen4::Model::open(root)?;
+                Ok((model.shards.len(), model.stats))
+            }
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let path = root.join("config.json");
         let config: serde_json::Value = serde_json::from_slice(

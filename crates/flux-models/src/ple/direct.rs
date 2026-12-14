@@ -4,13 +4,14 @@ use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, ensure};
 
-use super::{MAX_ROWS_PER_READ, Miss, PleStats, ROW_BYTES, Storage};
+use super::{Location, MAX_READ_BYTES, Miss, PleStats, ROW_BYTES, Storage};
 
 const DEPTH: usize = 32;
 
 pub(super) struct DirectReads {
     lanes: Vec<Lane>,
     page: u64,
+    stride: u64,
 }
 
 impl DirectReads {
@@ -22,7 +23,11 @@ impl DirectReads {
         let lanes = (0..DEPTH)
             .map(|id| Lane::start(storage.clone(), id, page))
             .collect::<Result<_>>()?;
-        Ok(Self { lanes, page })
+        Ok(Self {
+            lanes,
+            page,
+            stride: storage.stride as u64,
+        })
     }
 
     pub(super) fn fetch(
@@ -38,11 +43,9 @@ impl DirectReads {
             let mut count = misses.len().div_ceil(width - index);
             // 同一物理页上的查询由同一个线程读取，保留连续区间的合并机会。
             while count < misses.len() {
-                let previous = &misses[count - 1];
-                let next = &misses[count];
-                if previous.file_index != next.file_index
-                    || !overlap(previous.offset, next.offset, self.page)
-                {
+                let previous = misses[count - 1].location;
+                let next = misses[count].location;
+                if !overlap(previous, next, self.page, self.stride) {
                     break;
                 }
                 count += 1;
@@ -76,8 +79,10 @@ impl DirectReads {
     }
 }
 
-fn overlap(previous: u64, next: u64, page: u64) -> bool {
-    previous + ROW_BYTES as u64 == next || (previous + ROW_BYTES as u64 - 1) / page == next / page
+fn overlap(previous: Location, next: Location, page: u64, stride: u64) -> bool {
+    previous.file_index == next.file_index
+        && (previous.offset + stride == next.offset
+            || (previous.offset + stride - 1) / page == next.offset / page)
 }
 
 struct Lane {
@@ -112,9 +117,7 @@ impl Lane {
     fn submit(&mut self, misses: &[Miss<'_>]) -> Result<()> {
         let mut batch = std::mem::take(&mut self.batch);
         batch.locations.clear();
-        batch
-            .locations
-            .extend(misses.iter().map(|m| (m.file_index, m.offset)));
+        batch.locations.extend(misses.iter().map(|m| m.location));
         let (send, _) = self.worker.as_ref().expect("PLE read thread owned by lane");
         send.send(batch)
             .map_err(|_| anyhow::anyhow!("PLE read thread stopped"))
@@ -132,7 +135,7 @@ impl Drop for Lane {
 
 #[derive(Default)]
 struct Batch {
-    locations: Vec<(usize, u64)>,
+    locations: Vec<Location>,
     rows: Vec<[u8; ROW_BYTES]>,
     reads: u64,
     bytes: u64,
@@ -144,26 +147,27 @@ impl Batch {
         self.reads = 0;
         self.bytes = 0;
         let mut start = 0;
+        let stride = storage.stride;
         while start < self.locations.len() {
-            let (file, offset) = self.locations[start];
+            let first = self.locations[start];
             let mut end = start + 1;
             while end < self.locations.len() {
-                let (next_file, next) = self.locations[end];
-                if next_file != file
-                    || next - offset > ((MAX_ROWS_PER_READ - 1) * ROW_BYTES) as u64
-                    || !overlap(self.locations[end - 1].1, next, page)
+                let next = self.locations[end];
+                if !overlap(self.locations[end - 1], next, page, stride as u64)
+                    || next.offset - first.offset > (MAX_READ_BYTES - stride) as u64
                 {
                     break;
                 }
                 end += 1;
             }
-            let bytes = (self.locations[end - 1].1 - offset) as usize + ROW_BYTES;
-            let data = storage.files[file].read(offset, bytes, scratch)?;
+            let bytes = (self.locations[end - 1].offset - first.offset) as usize + stride;
+            let data = storage.files[first.file_index].read(first.offset, bytes, scratch)?;
             self.reads += 1;
             self.bytes += bytes as u64;
             for i in start..end {
-                let begin = (self.locations[i].1 - offset) as usize;
-                self.rows[i].copy_from_slice(&data[begin..begin + ROW_BYTES]);
+                let location = self.locations[i];
+                let begin = (location.offset - first.offset) as usize;
+                storage.pack(location, &data[begin..begin + stride], &mut self.rows[i]);
             }
             start = end;
         }

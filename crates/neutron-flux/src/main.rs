@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
 use flux_metal::{DecodeMode, Gpu, KvFormat, Options};
-use flux_models::{ModelInfo, ple::PleMode, qwen4::Model, tokenizer::Tokenizer};
+use flux_models::{ModelInfo, ple::PleMode, tokenizer::Tokenizer};
 use flux_runtime::Runtime;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -55,6 +55,9 @@ enum Command {
         port: u16,
         #[arg(long)]
         served_model_name: Option<String>,
+        /// 正常退出时报告服务期间的内存和交换空间峰值
+        #[arg(long)]
+        stats: bool,
     },
     /// 运行设备和模型基准
     Bench {
@@ -62,10 +65,10 @@ enum Command {
         config: Config,
         #[arg(long, value_enum, default_value_t = Suite::Hardware)]
         suite: Suite,
-        #[arg(long, value_delimiter = ',', default_value = "512,2048,8192")]
+        #[arg(long, value_delimiter = ',')]
         lengths: Vec<usize>,
-        #[arg(long, default_value_t = 128)]
-        output_tokens: usize,
+        #[arg(long)]
+        output_tokens: Option<usize>,
         #[arg(long)]
         input_file: Option<PathBuf>,
         #[arg(long)]
@@ -89,8 +92,8 @@ struct Config {
     kv: String,
     #[arg(long,default_value="direct",value_parser=["direct","mmap"])]
     ple: String,
-    #[arg(long,default_value="plain",value_parser=["plain","dflash2","mtp","auto"])]
-    decode: String,
+    #[arg(long,value_parser=["plain","dflash2","mtp","auto"])]
+    decode: Option<String>,
     #[arg(long)]
     draft: Option<PathBuf>,
 }
@@ -110,7 +113,7 @@ impl Config {
             } else {
                 PleMode::Mmap
             },
-            decode: match self.decode.as_str() {
+            decode: match self.decode.as_deref().unwrap_or("plain") {
                 "dflash2" => DecodeMode::Dflash2,
                 "auto" => DecodeMode::Auto,
                 "mtp" => DecodeMode::Mtp,
@@ -129,22 +132,23 @@ enum Suite {
     Prefix,
     Corpus,
     Trace,
+    Profile,
+    Full,
 }
 
 fn inspect(root: &Path) -> Result<()> {
     let start = Instant::now();
     let metadata = ModelInfo::open(root)?;
-    let model = Model::open(root)?;
+    let (shards, stats) = metadata.inventory(root)?;
     let tokenizer = Tokenizer::open(root)?;
     let prompt = tokenizer.chat(&[json!({"role":"user","content":"你好"})], &[], false)?;
     let info = Gpu::new()?.info();
-    let stats = &model.stats;
-    let draft = root.canonicalize()?.with_file_name("Dflash2");
+    let draft = Options::default().draft_path(root)?;
     println!(
         "{}",
         serde_json::to_string_pretty(&json!({
             "model": metadata.id, "directory": root, "architecture": metadata.text.model_type,
-            "safetensors_files": model.shards.len(), "tensor_count": stats.tensors,
+            "safetensors_files": shards, "tensor_count": stats.tensors,
             "safetensors_bytes": stats.files,
             "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
             "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
@@ -219,13 +223,14 @@ async fn main() -> Result<()> {
             thinking,
             stats,
         } => {
+            let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
             let runtime = Runtime::load(&config.model, config.options())?;
             if stats {
                 eprintln!("load {:.3} s", runtime.load_seconds());
             }
             let mut messages = Vec::new();
             if let Some(prompt) = prompt {
-                return turn(
+                let result = turn(
                     &runtime,
                     &mut messages,
                     prompt,
@@ -235,6 +240,10 @@ async fn main() -> Result<()> {
                     stats,
                 )
                 .await;
+                if let Some(monitor) = monitor {
+                    eprintln!("{}", monitor.finish()?);
+                }
+                return result;
             }
             let mut input = io::stdin().lock().lines();
             loop {
@@ -262,13 +271,18 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            if let Some(monitor) = monitor {
+                eprintln!("{}", monitor.finish()?);
+            }
             Ok(())
         }
         Command::Serve {
             config,
             port,
             served_model_name,
+            stats,
         } => {
+            let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
             let id = served_model_name.unwrap_or(ModelInfo::open(&config.model)?.id);
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
             let runtime = Runtime::load(&config.model, config.options())?;
@@ -283,6 +297,9 @@ async fn main() -> Result<()> {
                 flux_server::ServerConfig::new(id),
             )
             .await?;
+            if let Some(monitor) = monitor {
+                eprintln!("{}", monitor.finish()?);
+            }
             Ok(())
         }
         Command::Bench {
@@ -296,16 +313,51 @@ async fn main() -> Result<()> {
         } => {
             let model = &config.model;
             let monitor = flux_bench::memory::Monitor::start()?;
+            let lengths = if lengths.is_empty() && !matches!(suite, Suite::Full) {
+                vec![512, 2048, 8192]
+            } else {
+                lengths
+            };
+            let output_tokens = output_tokens.unwrap_or(if matches!(suite, Suite::Full) {
+                1024
+            } else {
+                128
+            });
             let mut result = match suite {
-                Suite::Hardware => {
-                    let text = include_str!("../../flux-runtime/src/cache.rs");
-                    Gpu::new()?.benchmark(
-                        &Model::open(model)?,
-                        &Tokenizer::open(model)?.encode_ordinary(text),
-                    )?
+                Suite::Hardware | Suite::Ple => {
+                    flux_bench::components(model, matches!(suite, Suite::Ple))?
                 }
-                Suite::Ple => {
-                    flux_bench::ple::bench(&Model::open(model)?, &Tokenizer::open(model)?)?
+                Suite::Full => {
+                    let metadata = ModelInfo::open(model)?;
+                    let mut options = config.options();
+                    let mut modes = vec![options.decode];
+                    if config.decode.is_none() {
+                        if metadata.text.mtp_num_hidden_layers > 0 {
+                            modes.push(DecodeMode::Mtp);
+                        }
+                        if options.draft_path(model)?.join("config.json").is_file() {
+                            modes.push(DecodeMode::Dflash2);
+                        }
+                    }
+                    let id = benchmark_id.unwrap_or_else(uuid::Uuid::new_v4);
+                    let mut reports = Vec::new();
+                    for mode in modes {
+                        options.decode = mode;
+                        let mode_monitor = flux_bench::memory::Monitor::start()?;
+                        let runtime = Runtime::load(model, options.clone())?;
+                        let mut report = flux_bench::full(
+                            &runtime,
+                            &lengths,
+                            output_tokens,
+                            input_file.as_deref(),
+                            id,
+                        )
+                        .await?;
+                        report["decode"] = json!(format!("{mode:?}").to_lowercase());
+                        report["memory"] = mode_monitor.finish()?;
+                        reports.push(report);
+                    }
+                    json!({"model":metadata.id, "kv":config.kv, "chunk_size":options.chunk_size, "modes":reports})
                 }
                 Suite::Prefix => {
                     let runtime = Runtime::load(model, config.options())?;
@@ -328,6 +380,14 @@ async fn main() -> Result<()> {
                         anyhow::bail!("trace 需要 --input-file 和 --trace-output");
                     };
                     flux_metal::Model::load(model, config.options())?.trace(&input, &out)?
+                }
+                Suite::Profile => {
+                    let text = match input_file {
+                        Some(path) => std::fs::read_to_string(path)?,
+                        None => include_str!("../../flux-runtime/src/cache.rs").to_owned(),
+                    };
+                    let tokens = Tokenizer::open(model)?.encode_ordinary(&text);
+                    flux_metal::Model::load(model, config.options())?.profile(&tokens)?
                 }
             };
             result["memory"] = monitor.finish()?;

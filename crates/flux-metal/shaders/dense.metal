@@ -76,31 +76,31 @@ kernel void bf16_eight(device const bfloat *w [[buffer(0)]],
         simdgroup_store(c[j], out + m * shape.x + n + j * 8, shape.x);
 }
 
-// 每个线程组计算 64×64 的完整输出块。
+// 四个 SIMD 组复用同一片权重。每组只保留 16×32 个累加器。
 kernel void bf16_mm(device const bfloat *w [[buffer(0)]],
                     device const float *x [[buffer(1)]],
                     device float *out [[buffer(2)]],
                     constant uint2 &shape [[buffer(3)]],
                     uint2 group [[threadgroup_position_in_grid]],
                     uint sg [[simdgroup_index_in_threadgroup]]) {
-    uint m = group.y * 64 + (sg / 2) * 32;
-    uint n = group.x * 64 + (sg % 2) * 32;
-    simdgroup_float8x8 acc[4][4];
-    for (uint i = 0; i < 4; ++i)
+    uint m = group.y * 64 + sg * 16;
+    uint n = group.x * 32;
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 4; ++j)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
     for (uint k = 0; k < shape.y; k += 8) {
-        simdgroup_float8x8 a[4];
-        simdgroup_bfloat8x8 b[4];
-        for (uint i = 0; i < 4; ++i) {
+        simdgroup_float8x8 a[2];
+        for (uint i = 0; i < 2; ++i)
             simdgroup_load(a[i], x + (m + i * 8) * shape.y + k, shape.y);
-            simdgroup_load(b[i], w + (n + i * 8) * shape.y + k, shape.y, ulong2(0), true);
+        for (uint j = 0; j < 4; ++j) {
+            simdgroup_bfloat8x8 b;
+            simdgroup_load(b, w + (n + j * 8) * shape.y + k, shape.y, ulong2(0), true);
+            for (uint i = 0; i < 2; ++i)
+                simdgroup_multiply_accumulate(acc[i][j], a[i], b, acc[i][j]);
         }
-        for (uint i = 0; i < 4; ++i)
-            for (uint j = 0; j < 4; ++j)
-                simdgroup_multiply_accumulate(acc[i][j], a[i], b[j], acc[i][j]);
     }
-    for (uint i = 0; i < 4; ++i)
+    for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 4; ++j)
             simdgroup_store(acc[i][j], out + (m + i * 8) * shape.x + n + j * 8, shape.x);
 }

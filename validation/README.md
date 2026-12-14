@@ -1,8 +1,9 @@
 # Qwen4 文本前向参考计算
 
-`qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Neutron-Flux 运行时由 Rust 和 Metal 实现。
+`qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 或 MLX 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Neutron Flux 运行时由 Rust 和 Metal 实现。
 
 ```sh
+mkdir -p .work/reference
 export TMPDIR="$PWD/.work"
 python -B validation/qwen4_reference.py \
   --model "$MODEL" --kv bf16 \
@@ -18,7 +19,7 @@ nflux bench --model "$MODEL" --suite trace \
   --trace-output .work/reference/native.safetensors
 ```
 
-`--tokens` 接收原始 tokenizer 产生的 ID 序列，位置从 0 开始。默认 `fp32` 将权重和中间结果用于 FP32 计算。`--dtype bf16` 在各个算子输出处按 PyTorch eager 的语义舍入，矩阵积和 Gated DeltaNet 递归状态采用 FP32 计算。PLE 反量化遵循检查点的 80 字节行格式。QSA 组分数相同且横跨筛选边界时，选择原始位置靠前的组。
+`--tokens` 接收原始 tokenizer 产生的 ID 序列，位置从 0 开始。默认 `fp32` 将权重和中间结果用于 FP32 计算。`--kv bf16` 单独指定键值和压缩索引的存储精度。`--dtype bf16` 在各个算子输出处按 PyTorch eager 的语义舍入，矩阵积和 Gated DeltaNet 递归状态采用 FP32 计算。PLE 反量化分别读取 AutoRound 的 80 字节行和 MLX 的三个仿射张量。QSA 组分数相同且横跨筛选边界时，选择原始位置靠前的组。
 
 | 张量 | 轴和含义 |
 | --- | --- |

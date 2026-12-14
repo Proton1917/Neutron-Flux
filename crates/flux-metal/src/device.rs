@@ -1,4 +1,6 @@
-use std::{ffi::c_void, mem::size_of_val, ptr::NonNull, sync::Arc};
+use std::{
+    cell::RefCell, collections::BTreeMap, ffi::c_void, mem::size_of_val, ptr::NonNull, sync::Arc,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use block2::RcBlock;
@@ -23,6 +25,7 @@ pub struct Gpu {
     device: Handle<dyn MTLDevice>,
     queue: Handle<dyn MTLCommandQueue>,
     pipelines: FxHashMap<String, Handle<dyn MTLComputePipelineState>>,
+    pub(crate) timings: Option<RefCell<BTreeMap<&'static str, f64>>>,
 }
 
 impl Gpu {
@@ -57,6 +60,7 @@ impl Gpu {
             device,
             queue,
             pipelines,
+            timings: None,
         })
     }
 
@@ -220,6 +224,15 @@ pub(crate) struct Encoder<'a> {
 }
 
 impl Encoder<'_> {
+    pub(crate) fn mark(&mut self, name: &'static str, prior: f64) -> Result<f64> {
+        let Some(times) = &self.gpu.timings else {
+            return Ok(prior);
+        };
+        let elapsed = self.synchronize()? + prior;
+        *times.borrow_mut().entry(name).or_default() += elapsed * 1e3;
+        Ok(elapsed)
+    }
+
     pub(crate) fn synchronize(&mut self) -> Result<f64> {
         let next = self.gpu.encoder()?;
         std::mem::replace(self, next).finish()

@@ -20,7 +20,9 @@ mod macos {
     use std::time::{Duration, Instant};
 
     use anyhow::{Context, ensure};
-    use flux_models::ple::{DEFAULT_PLE_CACHE_BYTES, PleMode, PleStats, PleStore, ROW_BYTES};
+    use flux_models::ple::{
+        DEFAULT_PLE_CACHE_BYTES, MLX_ROW_BYTES, PleMode, PleStats, PleStore, ROW_BYTES,
+    };
     use serde_json::json;
 
     use super::*;
@@ -45,7 +47,14 @@ mod macos {
         let tokens = tokens
             .get(..PREFILL_TOKENS + DECODE_TOKENS)
             .context("PLE benchmark documents must span 640 tokens")?;
-        let table_rows = u32::try_from(model.stats.ple / ROW_BYTES)?;
+        let table_rows = u32::try_from(
+            model.stats.ple
+                / if model.mlx() {
+                    MLX_ROW_BYTES
+                } else {
+                    ROW_BYTES
+                },
+        )?;
         let mut modes = Vec::new();
         for (label, mode) in [("direct", PleMode::Direct), ("mmap", PleMode::Mmap)] {
             let uncached = model.ple_store(mode, 0)?;

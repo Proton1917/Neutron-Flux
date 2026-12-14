@@ -7,6 +7,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde_json::{Value, json};
 
 use super::weights::Embedding;
+use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
 use flux_models::qwen4::{HIDDEN, VOCAB};
 
@@ -31,7 +32,7 @@ const MASK: usize = 248_077;
 const MAX_POSITIONS: usize = 1_048_576;
 const ROPE_THETA: f64 = 10_000_000.0;
 const RMS_EPS: f64 = 1e-6;
-const APPEND_ROWS: usize = 64;
+const APPEND_ROWS: usize = 512;
 const ATTENTION_PART: usize = 64;
 const TOPK_TILE: usize = 256;
 const TOPK_TILES: usize = VOCAB.div_ceil(TOPK_TILE);
@@ -155,48 +156,14 @@ pub(crate) struct DFlashSession {
     prefix: Vec<Kv>,
     position: usize,
     length: usize,
-    append: AppendScratch,
-    draft: DraftScratch,
 }
 
 impl DFlashSession {
     pub(super) fn bytes(&self) -> usize {
-        let a = &self.append;
-        let d = &self.draft;
-        let scratch = [
-            &a.features,
-            &a.hidden,
-            &a.kv,
-            &a.rope,
-            &d.residual,
-            &d.normalized,
-            &d.convoluted,
-            &d.coefficients,
-            &d.projection,
-            &d.q_f32,
-            &d.q,
-            &d.kv_f32,
-            &d.kv.key,
-            &d.kv.value,
-            &d.rope,
-            &d.attention_parts,
-            &d.attention,
-            &d.gate,
-            &d.up,
-            &d.logits,
-            &d.topk[0],
-            &d.topk[1],
-            &d.selector_hidden,
-            &d.edges,
-            &d.tokens,
-            &d.probabilities,
-        ];
-        scratch.into_iter().map(Buffer::len).sum::<usize>()
-            + self
-                .prefix
-                .iter()
-                .map(|kv| kv.key.len() + kv.value.len())
-                .sum::<usize>()
+        self.prefix
+            .iter()
+            .map(|kv| kv.key.len() + kv.value.len())
+            .sum::<usize>()
     }
     pub(crate) fn position(&self) -> usize {
         self.position
@@ -223,28 +190,21 @@ impl DFlashSession {
             position <= MAX_POSITIONS,
             "DFlash2 会话起始位置超出模型上限"
         );
-        let floats = |count| gpu.alloc(count * size_of::<f32>());
         Ok(Self {
             prefix: (0..LAYERS)
                 .map(|_| Kv::new(gpu, WINDOW))
                 .collect::<Result<_>>()?,
             position,
             length: 0,
-            append: AppendScratch {
-                features: floats(APPEND_ROWS * FEATURE_WIDTH)?,
-                hidden: floats(APPEND_ROWS * HIDDEN)?,
-                kv: floats(APPEND_ROWS * KV_WIDTH)?,
-                rope: floats(APPEND_ROWS * HEAD_DIM)?,
-            },
-            draft: DraftScratch::new(gpu)?,
         })
     }
 }
 
 pub(crate) struct DFlash {
+    append: AppendScratch,
+    draft: DraftScratch,
     embedding: Embedding,
     input_rows: Buffer,
-    head: Buffer,
     frequencies: Buffer,
     context_projection: Buffer,
     context_norm: Buffer,
@@ -256,17 +216,7 @@ pub(crate) struct DFlash {
 }
 
 impl DFlash {
-    pub(crate) fn load(
-        gpu: &Gpu,
-        directory: &Path,
-        embedding: &Embedding,
-        lm_head: &Buffer,
-    ) -> Result<Self> {
-        let shared_bytes = VOCAB * HIDDEN * size_of::<u16>();
-        ensure!(
-            lm_head.len() == shared_bytes,
-            "DFlash2 需要 Qwen4 的 BF16 Embedding 和 LM Head"
-        );
+    pub(crate) fn load(gpu: &Gpu, directory: &Path, embedding: &Embedding) -> Result<Self> {
         validate_config(directory)?;
         let path = directory.join("model.safetensors");
         let file = File::open(&path).with_context(|| format!("打开 {}", path.display()))?;
@@ -320,10 +270,17 @@ impl DFlash {
             std::array::from_fn(|i| ROPE_THETA.powf(-2.0 * i as f64 / HEAD_DIM as f64) as f32);
         let frequencies = gpu.alloc(size_of::<[f32; HEAD_DIM / 2]>())?;
         frequencies.write(&inverse);
+        let floats = |count| gpu.alloc(count * size_of::<f32>());
         Ok(Self {
+            append: AppendScratch {
+                features: floats(APPEND_ROWS * FEATURE_WIDTH)?,
+                hidden: floats(APPEND_ROWS * HIDDEN)?,
+                kv: floats(APPEND_ROWS * KV_WIDTH)?,
+                rope: floats(APPEND_ROWS * HEAD_DIM)?,
+            },
+            draft: DraftScratch::new(gpu)?,
             embedding: embedding.clone(),
             input_rows: gpu.alloc(2 * HIDDEN * 2)?,
-            head: lm_head.clone(),
             frequencies,
             context_projection: weight("fc.weight", &[HIDDEN, FEATURE_WIDTH])?,
             context_norm: weight("hidden_norm.weight", &[HIDDEN])?,
@@ -367,7 +324,7 @@ impl DFlash {
             features.len() >= rows * row_bytes,
             "DFlash2 目标特征缓冲区过短"
         );
-        let work = &session.append;
+        let work = &self.append;
         // 一个追加批次可以超过窗口。最旧的行直接略过，保留绝对 RoPE 位置。
         for offset in (rows.saturating_sub(WINDOW)..rows).step_by(APPEND_ROWS) {
             let count = APPEND_ROWS.min(rows - offset);
@@ -419,6 +376,7 @@ impl DFlash {
         &self,
         gpu: &Gpu,
         session: &DFlashSession,
+        head: &Matrix,
         anchor: u32,
         temperature: f32,
         uniforms: [f32; PROPOSALS],
@@ -438,17 +396,10 @@ impl DFlash {
         );
 
         let encoder = gpu.encoder()?;
-        let work = &session.draft;
+        let work = &self.draft;
         self.encode_backbone(&encoder, session, anchor);
         let hidden = work.normalized.slice(HIDDEN * size_of::<f32>());
-        encoder.linear(
-            &self.head,
-            &work.normalized,
-            &work.logits,
-            BLOCK_SIZE,
-            VOCAB,
-            HIDDEN,
-        );
+        head.encode(&encoder, &work.normalized, &work.logits, BLOCK_SIZE);
         encoder.linear(
             &self.selector,
             &hidden,
@@ -457,7 +408,7 @@ impl DFlash {
             SELECTOR_RANK,
             HIDDEN,
         );
-        let candidates = topk(&encoder, work);
+        let candidates = topk(&encoder, work, head.outputs);
         encoder.dispatch(
             "dflash_score_edges",
             &[
@@ -506,7 +457,7 @@ impl DFlash {
     }
 
     fn encode_backbone(&self, encoder: &Encoder<'_>, session: &DFlashSession, anchor: u32) {
-        let work = &session.draft;
+        let work = &self.draft;
         self.embedding
             .gather(&[anchor, MASK as u32], &self.input_rows);
         encoder.dispatch(
@@ -806,15 +757,15 @@ fn attend(encoder: &Encoder<'_>, work: &DraftScratch, cache: &Kv, position: usiz
     );
 }
 
-fn topk<'a>(encoder: &Encoder<'_>, work: &'a DraftScratch) -> &'a Buffer {
+fn topk<'a>(encoder: &Encoder<'_>, work: &'a DraftScratch, vocabulary: usize) -> &'a Buffer {
+    let mut tiles = vocabulary.div_ceil(TOPK_TILE);
     encoder.dispatch(
         "dflash_topk_logits",
-        &[&work.logits.slice(VOCAB * 4), &work.topk[0]],
-        &[],
-        [TOPK_TILES, PROPOSALS, 1],
+        &[&work.logits.slice(vocabulary * 4), &work.topk[0]],
+        &[vocabulary as u32],
+        [tiles, PROPOSALS, 1],
         32,
     );
-    let mut tiles = TOPK_TILES;
     let mut input = 0;
     while tiles > 1 {
         let width = tiles * CANDIDATES;

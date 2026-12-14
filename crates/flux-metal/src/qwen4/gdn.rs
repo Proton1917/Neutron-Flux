@@ -4,6 +4,7 @@ use flux_models::qwen4::HIDDEN;
 use super::layers::remember;
 use super::weights::Mapped;
 use super::{Batch, WIDTH, Work};
+use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
 
 pub(super) const STATE_BYTES: usize = 32 * 128 * 128 * 4;
@@ -11,15 +12,15 @@ pub(super) const HISTORY_BYTES: usize = 16 * WIDTH * 4;
 const BLOCK: usize = 8;
 
 pub(super) struct Gdn {
-    qkv: Buffer,
-    z: Buffer,
-    a: Buffer,
-    b: Buffer,
+    qkv: Matrix,
+    z: Matrix,
+    a: Matrix,
+    b: Matrix,
     decay: Buffer,
     bias: Buffer,
     conv: Buffer,
     norm: Buffer,
-    out: Buffer,
+    out: Matrix,
 }
 
 pub(super) struct Verification {
@@ -53,34 +54,35 @@ impl Gdn {
     pub fn load(weights: &Mapped<'_>, prefix: &str) -> Result<Self> {
         let tensor = |name, shape: &[usize]| weights.bf16(&format!("{prefix}.{name}"), shape);
         Ok(Self {
-            qkv: tensor("in_proj_qkv.weight", &[WIDTH, HIDDEN])?,
-            z: tensor("in_proj_z.weight", &[4096, HIDDEN])?,
-            a: tensor("in_proj_a.weight", &[32, HIDDEN])?,
-            b: tensor("in_proj_b.weight", &[32, HIDDEN])?,
+            qkv: weights.matrix(&format!("{prefix}.in_proj_qkv"), WIDTH, HIDDEN)?,
+            z: weights.matrix(&format!("{prefix}.in_proj_z"), 4096, HIDDEN)?,
+            a: weights.matrix(&format!("{prefix}.in_proj_a"), 32, HIDDEN)?,
+            b: weights.matrix(&format!("{prefix}.in_proj_b"), 32, HIDDEN)?,
             decay: tensor("A_log", &[32])?,
             bias: tensor("dt_bias", &[32])?,
-            conv: tensor("conv1d.weight", &[WIDTH, 1, 4])?,
+            conv: weights.conv(&format!("{prefix}.conv1d.weight"), WIDTH)?,
             norm: tensor("norm.weight", &[128])?,
-            out: tensor("out_proj.weight", &[HIDDEN, 4096])?,
+            out: weights.matrix(&format!("{prefix}.out_proj"), HIDDEN, 4096)?,
         })
     }
 
     pub fn encode(
         &self,
-        enc: &Encoder<'_>,
+        enc: &mut Encoder<'_>,
         work: &Work,
         state: &Buffer,
         history: &Buffer,
         layer: usize,
         batch: Batch,
-    ) {
+    ) -> Result<f64> {
         let n = batch.rows;
         let state = state.range(layer * STATE_BYTES, STATE_BYTES);
         let history = history.range(layer * HISTORY_BYTES, HISTORY_BYTES);
-        enc.linear(&self.qkv, &work.mixed, &work.qkv, n, WIDTH, HIDDEN);
-        enc.linear(&self.z, &work.mixed, &work.z, n, 4096, HIDDEN);
-        enc.linear(&self.a, &work.mixed, &work.k, n, 32, HIDDEN);
-        enc.linear(&self.b, &work.mixed, &work.v, n, 32, HIDDEN);
+        self.qkv.encode(enc, &work.mixed, &work.qkv, n);
+        self.z.encode(enc, &work.mixed, &work.z, n);
+        self.a.encode(enc, &work.mixed, &work.k, n);
+        self.b.encode(enc, &work.mixed, &work.v, n);
+        let mut seconds = enc.mark("gdn_input", 0.)?;
 
         let (qkv, params, updates);
         let (projected, gates, delta) = if batch.verify {
@@ -124,6 +126,8 @@ impl Gdn {
             [n * 8, 1, 1],
             128,
         );
-        enc.linear(&self.out, &work.core, &work.block, n, HIDDEN, 4096);
+        seconds += enc.mark("gdn_recurrence", 0.)?;
+        self.out.encode(enc, &work.core, &work.block, n);
+        Ok(seconds)
     }
 }

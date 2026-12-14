@@ -15,7 +15,9 @@
 
 **Neutron Flux is a Rust inference engine for running large language models on local hardware.** Its command line is `nflux`. The first backend targets Apple Silicon with hand-written Metal kernels and direct access to unified memory.
 
-The first test case is a 37.85 GB checkpoint on a Mac with 48 GiB of memory. The interesting question is which bytes have to move for each new token. A 12.80 GB embedding table contributes just **1,280 bytes** to one step. A single projection at the output reads nearly **1 GiB**. Those two operations call for very different memory policies.
+What does it take to fit a 256K conversation on a laptop? For the first model we tested, the sparse embedding table alone occupies 12.80 GB. One token uses only **1,280 bytes** of it. Neutron Flux reads those rows from SSD while the first layer runs, leaving more unified memory for the model and its KV cache.
+
+On an M4 Pro with 48 GiB of memory, the engine has processed **262,016 input tokens and generated 128 more** in a single request. [See the timings and limits of that run.](#on-the-bench)
 
 ## Quick start
 
@@ -31,7 +33,7 @@ export PATH="$PWD/target/release:$PATH"
 Point `MODEL` at a local [supported checkpoint](docs/QWEN4.md). Keep its index, weight shards, configuration and tokenizer together.
 
 ```sh
-export MODEL="$HOME/weights/Qwen4-35B-A3B/4bit"
+export MODEL="$HOME/weights/Qwen4-35B-A3B/Unbound-MLX-4bit"
 nflux inspect --model "$MODEL"
 nflux run --model "$MODEL" --prompt 'Return the capital city of Japan in one word.' --stats
 ```
@@ -63,7 +65,7 @@ for event in client.responses.create(
 | Flag | How it runs |
 | --- | --- |
 | `--decode plain` | The target model generates one token per step. This is the default. |
-| `--decode mtp` | The checkpoint's MTP head proposes one extra token. |
+| `--decode mtp` | The checkpoint's MTP head proposes up to seven tokens. Confidence controls how far it looks ahead. |
 | `--decode dflash2` | A [separate draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) proposes seven tokens at once. Pass its directory with `--draft` or place it in `Dflash2/` beside the target directory. |
 | `--decode auto` | The scheduler compares measured time per committed token and switches between plain decoding and DFlash2 when a draft is present. |
 
@@ -81,7 +83,22 @@ for event in client.responses.create(
 
 Apple M4 Pro · 20 GPU cores · 48 GiB unified memory · macOS 27.2.1
 
-The first checkpoint under test is **Qwen4-35B-A3B**, with [AutoRound W4A16 G128 and INT4 PLE G32](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-INT4PLE-G32). These are component measurements from that checkpoint.
+The table shows **single runs** with [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit v1.4. Each request continues the same Code (Mixed) corpus for 128 tokens using greedy decoding, adaptive MTP and no prefix reuse. Decode speed counts the 127 intervals after the first token. The text after each cutoff changes how many predictions the target accepts.
+
+| Input tokens | KV | Prefill, tok/s | Decode, tok/s | Metal allocation |
+| ---: | :--- | ---: | ---: | ---: |
+| 1,024 | BF16 | 738.6 | 108.5 | 18.88 GiB |
+| 4,096 | BF16 | 724.8 | 164.8 | 18.97 GiB |
+| 8,192 | BF16 | 720.6 | 72.3 | 19.05 GiB |
+| 200,000 | INT8 | 680.0 | 139.7 | 21.12 GiB |
+| 262,016 | INT8 | 673.7 | 156.2 | 21.81 GiB |
+
+The longest prompt took **388.93 seconds** to produce its first token. The two long requests showed normal system memory pressure throughout sampling and no increase in swap. INT8 KV can change predictions. The [benchmark notes](docs/BENCHMARKS.md) include the full command, context limits and comparisons.
+
+<details>
+<summary>Earlier component measurements on the AutoRound checkpoint</summary>
+
+The first checkpoint was [AutoRound W4A16 G128 and INT4 PLE G32](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-INT4PLE-G32).
 
 | Workload | Measurement |
 | --- | ---: |
@@ -92,9 +109,13 @@ The first checkpoint under test is **Qwen4-35B-A3B**, with [AutoRound W4A16 G128
 
 GPU figures use Metal timestamps after two warmups and seven timed runs. The lookup figure is the median request-to-result latency over 896 token lookups. End-to-end generation also includes attention, recurrent updates, synchronization and sampling.
 
+</details>
+
 ## Development status
 
-The first supported configuration is the AutoRound checkpoint above. A 34-token [native vs. CPU comparison](validation/README.md) with BF16 KV matched all 1,360 expert sets, 340 sparse-attention selections and 34 top predictions. The runtime is Rust and Metal. The Python programs in `validation/` exercise the reference model and the public API.
+The engine reads two Qwen4 checkpoint formats directly. The AutoRound checkpoint keeps most dense projections in BF16. [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) uses [MLX 4-bit affine weights](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef) and a separate MTP head. It is a modified model with its own behavior and [attribution terms](THIRD_PARTY.md). Both formats run on the same native Metal backend.
+
+For each checkpoint, a 34-token [native vs. CPU comparison](validation/README.md) with BF16 KV matched all 1,360 expert sets, 340 sparse-attention selections and 34 top predictions. The Python programs in `validation/` exercise the reference model and the public API.
 
 See [benchmark methodology](docs/BENCHMARKS.md) for measured generation speed, cache behavior and memory pressure. The [roadmap](docs/ROADMAP.md) separates current support from long-context and performance targets.
 

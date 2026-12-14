@@ -11,7 +11,7 @@ use safetensors::{Dtype, SafeTensors};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::ple::{PleLookup, PleMode, PlePart, PleStore, ROW_BYTES};
+use crate::ple::{MlxPart, PleLookup, PleMode, PlePart, PleStore, ROW_BYTES};
 
 pub const HIDDEN: usize = 2048;
 pub const STREAMS: usize = 4;
@@ -31,7 +31,7 @@ struct Index {
 
 #[derive(Deserialize)]
 struct IndexInfo {
-    total_shards: usize,
+    total_shards: Option<usize>,
     total_size: usize,
 }
 
@@ -43,12 +43,22 @@ pub enum Component {
     Vision,
 }
 
+fn canonical_name(name: String) -> String {
+    if let Some(tail) = name.strip_prefix("language_model.model.") {
+        format!("{TEXT}.{tail}")
+    } else if let Some(tail) = name.strip_prefix("language_model.lm_head.") {
+        format!("lm_head.{tail}")
+    } else {
+        name
+    }
+}
+
 fn component(name: &str) -> Component {
     if name.starts_with("mtp.") {
         Component::Mtp
-    } else if name.starts_with("model.visual.") {
+    } else if name.starts_with("model.visual.") || name.starts_with("vision_tower.") {
         Component::Vision
-    } else if name.starts_with(PLE) && name.contains(".ngram_embedding.shard_") {
+    } else if name.starts_with(PLE) && name.contains(".ngram_embedding.") {
         Component::Ple
     } else {
         Component::Text
@@ -68,27 +78,25 @@ pub struct Tensor {
     pub bytes: usize,
     pub dtype: Dtype,
     pub shape: Vec<usize>,
+    pub packed_expert: bool,
 }
 
-#[derive(Debug, Default)]
-pub struct WeightStats {
-    pub text: usize,
-    pub ple: usize,
-    pub mtp: usize,
-    pub visual: usize,
-    pub files: usize,
-    pub tensors: usize,
+pub use crate::WeightStats;
+
+enum Parts {
+    SplitHalf(Vec<PlePart>),
+    Affine(Vec<MlxPart>),
 }
 
 pub struct Model {
     pub shards: Vec<Shard>,
     pub stats: WeightStats,
     tensors: HashMap<String, Tensor>,
-    ple_parts: Vec<PlePart>,
+    ple_parts: Parts,
     ple_lookup: PleLookup,
 }
 
-fn check_config(root: &Path) -> Result<u32> {
+fn check_config(root: &Path) -> Result<(u32, bool)> {
     let config: Value = serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
     let text = &config["text_config"];
     let quant = &config["quantization_config"];
@@ -149,25 +157,36 @@ fn check_config(root: &Path) -> Result<u32> {
         "模型归一化、门控或位置编码配置与 Qwen4-35B-A3B 有差异"
     );
     ensure!(
-        quant["bits"] == 4
-            && quant["group_size"] == 128
-            && quant["sym"] == true
-            && quant["packing_format"] == "auto_round:auto_gptq",
-        "需要 AutoRound GPTQ W4A16 G128"
+        text["ple_layer_ids"] == json!([2]),
+        "当前 PLE 执行位置需要第 2 层"
     );
-    let ple = &text["ple_quant_config"];
-    ensure!(
-        text["ple_layer_ids"] == json!([2])
-            && ple["format"] == "int4_asym_g32"
-            && ple["layout"] == "split_half_64b_packed_then_4fp16_scales_4fp16_mins"
-            && ple["group_size"] == 32
-            && ple["row_bytes"] == ROW_BYTES,
-        "需要 PLE INT4 G32 半行布局"
-    );
+    let mlx = quant["mode"] == "affine";
+    if mlx {
+        ensure!(
+            quant["group_size"] == 64 && quant["bits"] == 4,
+            "需要 MLX affine 4bit G64 主权重"
+        );
+    } else {
+        ensure!(
+            quant["bits"] == 4
+                && quant["group_size"] == 128
+                && quant["sym"] == true
+                && quant["packing_format"] == "auto_round:auto_gptq",
+            "需要 AutoRound GPTQ W4A16 G128 或 MLX affine G64"
+        );
+        let ple = &text["ple_quant_config"];
+        ensure!(
+            ple["format"] == "int4_asym_g32"
+                && ple["layout"] == "split_half_64b_packed_then_4fp16_scales_4fp16_mins"
+                && ple["group_size"] == 32
+                && ple["row_bytes"] == ROW_BYTES,
+            "需要 PLE INT4 G32 半行布局"
+        );
+    }
     let eos = text["eos_token_id"]
         .as_u64()
         .context("PLE 需要文本配置中的 EOS")?;
-    Ok(u32::try_from(eos)?)
+    Ok((u32::try_from(eos)?, mlx))
 }
 
 pub fn full_attention(layer: usize) -> bool {
@@ -176,13 +195,16 @@ pub fn full_attention(layer: usize) -> bool {
 
 impl Model {
     pub fn open(root: &Path) -> Result<Self> {
-        let eos =
+        let (eos, mlx) =
             check_config(root).with_context(|| format!("检查 {} 的模型配置", root.display()))?;
         let index: Index =
             serde_json::from_slice(&fs::read(root.join("model.safetensors.index.json"))?)?;
         let files: BTreeSet<_> = index.weight_map.values().collect();
         ensure!(
-            files.len() == index.metadata.total_shards,
+            index
+                .metadata
+                .total_shards
+                .is_none_or(|total| files.len() == total),
             "Safetensors 分片计数与索引有差异"
         );
         let mut tensors = HashMap::with_capacity(index.weight_map.len());
@@ -206,12 +228,16 @@ impl Model {
                     index.weight_map.get(&name) == Some(filename),
                     "{name} 所在的分片与索引有差异"
                 );
+                let name = canonical_name(name);
                 let (start, end) = info.data_offsets;
                 let bytes = end - start;
                 match component(&name) {
                     Component::Text => {
                         text = true;
                         stats.text += bytes;
+                        if name.contains(".embed_tokens.") {
+                            stats.embedding += bytes;
+                        }
                     }
                     Component::Ple => stats.ple += bytes,
                     Component::Mtp => {
@@ -226,6 +252,7 @@ impl Model {
                     bytes,
                     dtype: info.dtype,
                     shape: info.shape.clone(),
+                    packed_expert: mlx && name.contains(".mlp.switch_mlp."),
                 };
                 tensors.insert(name, tensor);
             }
@@ -246,21 +273,43 @@ impl Model {
             stats.text + stats.ple + stats.mtp + stats.visual == index.metadata.total_size,
             "张量总字节数与索引有差异"
         );
-        let mut ple_parts = Vec::with_capacity(128);
-        for i in 0..128 {
-            let name = format!("{PLE}.ngram_embedding.shard_{i}.weight");
+        let part = |name: String, dtype: Dtype, width| -> Result<PlePart> {
             let part = tensors.get(&name).with_context(|| format!("缺少 {name}"))?;
             ensure!(
-                part.dtype == Dtype::U8 && part.shape == [1250028, ROW_BYTES],
+                part.dtype == dtype && part.shape.len() == 2 && part.shape[1] == width,
                 "{name} 的 PLE 行布局有误"
             );
-            ple_parts.push(PlePart {
+            Ok(PlePart {
                 path: shards[part.shard].path.clone(),
                 offset: part.offset as u64,
                 rows: part.shape[0],
-            });
-        }
-        let integers = |field: &str| -> Result<&[i64]> {
+            })
+        };
+        let ple_parts = if mlx {
+            let mut parts = Vec::with_capacity(128);
+            for i in 0..128 {
+                let stem = format!("{PLE}.ngram_embedding.shards.{i}");
+                parts.push(MlxPart {
+                    weights: part(format!("{stem}.weight"), Dtype::U32, 16)?,
+                    scales: part(format!("{stem}.scales"), Dtype::BF16, 2)?,
+                    biases: part(format!("{stem}.biases"), Dtype::BF16, 2)?,
+                });
+            }
+            Parts::Affine(parts)
+        } else {
+            Parts::SplitHalf(
+                (0..128)
+                    .map(|i| {
+                        part(
+                            format!("{PLE}.ngram_embedding.shard_{i}.weight"),
+                            Dtype::U8,
+                            ROW_BYTES,
+                        )
+                    })
+                    .collect::<Result<_>>()?,
+            )
+        };
+        let integers = |field: &str| -> Result<Vec<i64>> {
             let name = format!("{PLE}.{field}");
             let t = tensors.get(&name).with_context(|| format!("缺少 {name}"))?;
             ensure!(t.dtype == Dtype::I64, "{name} 需要 I64 数据");
@@ -268,15 +317,17 @@ impl Model {
                 .map
                 .as_deref()
                 .context("缺少 PLE 索引缓冲区")?;
-            bytemuck::try_cast_slice(&map[t.offset..t.offset + t.bytes])
-                .map_err(|e| anyhow::anyhow!("{name}: {e}"))
+            Ok(map[t.offset..t.offset + t.bytes]
+                .chunks_exact(8)
+                .map(bytemuck::pod_read_unaligned)
+                .collect())
         };
         let ple_lookup = PleLookup::new(
             VOCAB as u32,
             eos,
-            integers("layer_multipliers")?.try_into()?,
-            integers("ngram_heads_offsets")?.try_into()?,
-            integers("ngram_heads_vocab_sizes")?.try_into()?,
+            integers("layer_multipliers")?.as_slice().try_into()?,
+            integers("ngram_heads_offsets")?.as_slice().try_into()?,
+            integers("ngram_heads_vocab_sizes")?.as_slice().try_into()?,
         )?;
         Ok(Self {
             shards,
@@ -287,11 +338,18 @@ impl Model {
         })
     }
 
-    pub fn tensor(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&Tensor> {
-        let t = self
-            .tensors
+    pub fn mlx(&self) -> bool {
+        matches!(self.ple_parts, Parts::Affine(_))
+    }
+
+    pub fn descriptor(&self, name: &str) -> Result<&Tensor> {
+        self.tensors
             .get(name)
-            .with_context(|| format!("缺少权重 {name}"))?;
+            .with_context(|| format!("缺少权重 {name}"))
+    }
+
+    pub fn tensor(&self, name: &str, dtype: Dtype, shape: &[usize]) -> Result<&Tensor> {
+        let t = self.descriptor(name)?;
         ensure!(
             t.dtype == dtype && t.shape == shape,
             "{name} 期望 {dtype:?}{shape:?}，实际为 {:?}{:?}",
@@ -319,10 +377,11 @@ impl Model {
                 Component::Text => {
                     let streamed = name
                         .split_once(".mlp.experts.")
+                        .or_else(|| name.split_once(".mlp.switch_mlp."))
                         .and_then(|(prefix, _)| prefix.rsplit('.').next())
                         .and_then(|layer| layer.parse::<usize>().ok())
                         .is_some_and(|layer| layer >= resident_layers);
-                    !name.ends_with(".embed_tokens.weight") && !name.starts_with(PLE) && !streamed
+                    !name.contains(".embed_tokens.") && !name.starts_with(PLE) && !streamed
                 }
                 Component::Mtp => mtp,
                 Component::Ple | Component::Vision => false,
@@ -332,11 +391,13 @@ impl Model {
     }
 
     pub fn ple_store(&self, mode: PleMode, cache_bytes: usize) -> Result<PleStore> {
-        PleStore::open(
-            self.ple_parts.clone(),
-            self.ple_lookup.clone(),
-            mode,
-            cache_bytes,
-        )
+        match &self.ple_parts {
+            Parts::SplitHalf(parts) => {
+                PleStore::open(parts.clone(), self.ple_lookup.clone(), mode, cache_bytes)
+            }
+            Parts::Affine(parts) => {
+                PleStore::open_mlx(parts.clone(), self.ple_lookup.clone(), mode, cache_bytes)
+            }
+        }
     }
 }

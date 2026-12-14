@@ -12,7 +12,6 @@ constant uint DF_PART_STRIDE = DF_HEAD + 4;
 constant uint DF_GROUP = 16;
 constant uint DF_CONV_GROUPS = DF_HIDDEN / DF_GROUP;
 constant uint DF_CONV_COEFFICIENTS = 4 * DF_CONV_GROUPS;
-constant uint DF_VOCAB = 248320;
 constant uint DF_RANK = 256;
 constant uint DF_TOPK = 16;
 constant uint DF_PROPOSALS = 7;
@@ -265,15 +264,16 @@ inline void df_topk(thread DFlashCandidate *local, device DFlashCandidate *outpu
 
 kernel void dflash_topk_logits(device const float *logits [[buffer(0)]],
                                device DFlashCandidate *output [[buffer(1)]],
+                               constant uint &vocabulary [[buffer(2)]],
                                uint2 g [[threadgroup_position_in_grid]],
                                uint lane [[thread_index_in_simdgroup]]) {
     DFlashCandidate local[DF_TOPK_TILE / 32];
     for (uint i = 0; i < DF_TOPK_TILE / 32; ++i) {
         uint token = g.x * DF_TOPK_TILE + i * 32 + lane;
-        local[i] = token < DF_VOCAB ? DFlashCandidate{df_bf16(logits[g.y * DF_VOCAB + token]), token}
+        local[i] = token < vocabulary ? DFlashCandidate{df_bf16(logits[g.y * vocabulary + token]), token}
                                     : DFlashCandidate{-INFINITY, UINT_MAX};
     }
-    uint tiles = (DF_VOCAB + DF_TOPK_TILE - 1) / DF_TOPK_TILE;
+    uint tiles = (vocabulary + DF_TOPK_TILE - 1) / DF_TOPK_TILE;
     df_topk(local, output + (g.y * tiles + g.x) * DF_TOPK, lane);
 }
 

@@ -16,6 +16,7 @@ use flux_models::{
     qwen4::{HIDDEN, LAYERS, Model as Checkpoint, STREAMS, TEXT, VOCAB, full_attention},
 };
 
+use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
 use crate::{DecodeMode, Forward, Options, Output, Proposal};
 pub(crate) use attention::PAGE_TOKENS;
@@ -63,22 +64,32 @@ impl Layer {
         let mut gpu_time = 0.0;
         self.input
             .mix(enc, work, &work.streams, batch.rows, self.tap);
+        gpu_time += enc.mark("hyper_connections", 0.)?;
         match &self.attention {
             Attention::Linear { layer, slot } => {
-                layer.encode(enc, work, &state.recurrent, &state.conv, *slot, batch)
+                gpu_time += layer.encode(enc, work, &state.recurrent, &state.conv, *slot, batch)?;
             }
-            Attention::Full { layer, slot } => layer.encode(enc, work, &state.kv[*slot], batch),
+            Attention::Full { layer, slot } => {
+                layer.encode(enc, work, &state.kv[*slot], batch, false)
+            }
         }
         inject(enc, work, batch.rows);
+        let kind = match self.attention {
+            Attention::Linear { .. } => "gdn_output",
+            Attention::Full { .. } => "attention",
+        };
+        gpu_time += enc.mark(kind, 0.)?;
         if let Some(t) = trace.as_mut() {
             gpu_time += enc.synchronize()?;
             t.attention(work, state, &self.attention);
         }
         self.post.mix(enc, work, &work.streams, batch.rows, None);
-        gpu_time += self
+        gpu_time += enc.mark("hyper_connections", 0.)?;
+        let routed = self
             .moe
             .encode(enc, &work.moe, &work.mixed, &work.block, batch.rows)?;
         inject(enc, work, batch.rows);
+        gpu_time += enc.mark("moe", routed)?;
         if let Some(t) = trace {
             gpu_time += enc.synchronize()?;
             t.block(work);
@@ -108,6 +119,8 @@ struct Work {
     verify: Verification,
     features: Buffer,
     logits: Buffer,
+    top: Buffer,
+    winners: Buffer,
 }
 
 impl Work {
@@ -134,12 +147,33 @@ impl Work {
             verify: Verification::new(gpu, linear)?,
             features: floats(if features { dflash::FEATURE_WIDTH } else { 1 })?,
             logits: gpu.alloc(dflash::BLOCK_SIZE * VOCAB * 4)?,
+            top: gpu.alloc(dflash::BLOCK_SIZE * VOCAB.div_ceil(2048) * 8)?,
+            winners: gpu.alloc(dflash::BLOCK_SIZE * 4)?,
         })
+    }
+
+    fn greedy(&self, enc: &Encoder<'_>, rows: usize, vocabulary: usize, mask: [u32; 2]) {
+        let blocks = vocabulary.div_ceil(2048);
+        enc.dispatch(
+            "greedy_tiles",
+            &[&self.logits, &self.top],
+            &[vocabulary as u32, blocks as u32, mask[0], mask[1]],
+            [blocks, rows, 1],
+            256,
+        );
+        enc.dispatch(
+            "greedy_tokens",
+            &[&self.top, &self.winners],
+            &[blocks as u32],
+            [rows, 1, 1],
+            32,
+        );
     }
 }
 
 pub struct State {
     pub(crate) tokens: Vec<u32>,
+    pub(crate) prefetch: Option<(Vec<u32>, flux_models::ple::Pending)>,
     recurrent: Buffer,
     conv: Buffer,
     ple_history: Buffer,
@@ -167,6 +201,7 @@ impl State {
         };
         Ok(Self {
             tokens: self.tokens.clone(),
+            prefetch: None,
             recurrent: copy(&self.recurrent)?,
             conv: copy(&self.conv)?,
             ple_history: copy(&self.ple_history)?,
@@ -188,15 +223,17 @@ struct PendingBlock {
 
 pub struct Qwen4 {
     pub(crate) gpu: Gpu,
-    options: Options,
+    pub(crate) options: Options,
     pub(crate) storage: PleStore,
     embedding: Embedding,
     layers: Vec<Layer>,
     ple: Ple,
     mixer: Mixer,
-    head: Buffer,
+    head: Matrix,
+    draft_head: Matrix,
     linear: usize,
     full: usize,
+    pub(crate) resident_expert_layers: usize,
     work: Work,
     draft: Option<DFlash>,
     mtp: Option<Mtp>,
@@ -206,39 +243,61 @@ pub struct Qwen4 {
 impl Qwen4 {
     pub(crate) fn load(root: &Path, gpu: Gpu, options: Options) -> Result<Self> {
         let model = Checkpoint::open(root)?;
-        let memory = crate::Memory::read()?;
         let extra = match options.decode {
             DecodeMode::Mtp => model.stats.mtp,
-            DecodeMode::Dflash2 | DecodeMode::Auto => 800_000_000,
+            DecodeMode::Dflash2 | DecodeMode::Auto => std::fs::metadata(
+                options
+                    .draft
+                    .as_deref()
+                    .context("缺少草稿模型目录")?
+                    .join("model.safetensors"),
+            )?
+            .len() as usize,
             DecodeMode::Plain => 0,
         };
-        let budget = memory.weight_budget();
-        let required = model.stats.text - VOCAB * HIDDEN * 2 + extra;
+        let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count()
+            + usize::from(options.decode == DecodeMode::Mtp);
+        let kv_bytes = kv_layers
+            * options.context_length.div_ceil(PAGE_TOKENS)
+            * attention::page_bytes(options.kv);
+        let reserve =
+            kv_bytes + options.ple_cache_bytes + (1 << 30) + options.chunk_size * (384 << 10);
+        let required = model.stats.text - model.stats.embedding + extra;
+        let budget = crate::Memory::weight_budget(required, reserve)?;
+        let layer_bytes = moe::routed_bytes(model.mlx());
+        ensure!(
+            required.saturating_sub((LAYERS - 1) * layer_bytes) <= budget,
+            "当前内存不足以同时容纳主干、专家暂存区和 KV 缓存，请缩短上下文或选用 INT8 KV"
+        );
         let paged = if required > budget {
-            (required - budget).div_ceil(moe::ROUTED_BYTES) + 1
+            (required - budget).div_ceil(layer_bytes) + 1
         } else {
             0
         };
         let resident = LAYERS.saturating_sub(paged);
         let staging = (resident < LAYERS)
-            .then(|| moe::Staging::new(&gpu))
+            .then(|| moe::Staging::new(&gpu, model.mlx()))
             .transpose()?
             .map(std::rc::Rc::new);
         let weights = Mapped::new(&gpu, &model, options.decode == DecodeMode::Mtp, resident);
         let storage = model.ple_store(options.ple_mode, options.ple_cache_bytes)?;
         let embedding = Embedding::open(&model)?;
-        let head = weights.bf16("lm_head.weight", &[VOCAB, HIDDEN])?;
+        let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
+        // 常用字节序列集中在词表前部。缩小草稿搜索范围时仍共享同一份物理权重。
+        let draft_head = Matrix {
+            outputs: 96 * 1024,
+            ..head.clone()
+        };
         let draft = match options.decode {
             DecodeMode::Dflash2 | DecodeMode::Auto => Some(DFlash::load(
                 &gpu,
                 options.draft.as_deref().context("缺少草稿模型目录")?,
                 &embedding,
-                &head,
             )?),
             DecodeMode::Plain | DecodeMode::Mtp => None,
         };
         let mtp = (options.decode == DecodeMode::Mtp)
-            .then(|| Mtp::load(&gpu, &weights))
+            .then(|| Mtp::load(&gpu, &weights, &embedding))
             .transpose()?;
         let mut layers = Vec::with_capacity(LAYERS);
         let (mut linear, mut full) = (0, 0);
@@ -291,8 +350,10 @@ impl Qwen4 {
             ple,
             mixer,
             head,
+            draft_head,
             linear,
             full,
+            resident_expert_layers: resident,
             work,
             draft,
             mtp,
@@ -306,6 +367,7 @@ impl Qwen4 {
             .collect::<Result<_>>()?;
         Ok(State {
             tokens: Vec::new(),
+            prefetch: None,
             recurrent: self.gpu.alloc(self.linear * gdn::STATE_BYTES)?,
             conv: self.gpu.alloc(self.linear * gdn::HISTORY_BYTES)?,
             ple_history: self.gpu.alloc(32 * WIDTH * 4)?,
@@ -328,10 +390,8 @@ impl Qwen4 {
     }
 
     pub(crate) fn width(&self) -> usize {
-        if self.draft.is_some() {
+        if self.draft.is_some() || self.mtp.is_some() {
             dflash::BLOCK_SIZE
-        } else if self.mtp.is_some() {
-            2
         } else {
             1
         }
@@ -364,9 +424,12 @@ impl Qwen4 {
             rows: n,
             verify,
         };
-        let pending = self
-            .storage
-            .prefetch(&state.tokens[pos.saturating_sub(2)..], tokens)?;
+        let pending = match state.prefetch.take() {
+            Some((planned, ready)) if planned == tokens => ready,
+            _ => self
+                .storage
+                .prefetch(&state.tokens[pos.saturating_sub(2)..], tokens)?,
+        };
         for kv in &mut state.kv {
             kv.prepare(&self.gpu, pos, n)?;
         }
@@ -387,6 +450,7 @@ impl Qwen4 {
         work.ple_rows.write(&ple?);
         let mut enc = self.gpu.encoder()?;
         self.ple.encode(&enc, work, &state.ple_history, batch);
+        gpu_seconds += enc.mark("ple", 0.)?;
         if let Some(t) = trace.as_mut() {
             gpu_seconds += enc.synchronize()?;
             t.ple(work, state);
@@ -400,13 +464,19 @@ impl Qwen4 {
         }
         if !verify && let (Some(model), Some(draft)) = (&self.draft, &mut state.draft) {
             model.encode_append(&enc, draft, pos, &work.features, n)?;
+            gpu_seconds += enc.mark("draft_kv", 0.)?;
+        }
+        if !verify && let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
+            model.encode_extend(&self.gpu, &enc, work, mtp, pos, n)?;
+            gpu_seconds += enc.mark("mtp_kv", 0.)?;
         }
         let rows = match output {
             Output::None => 0,
             Output::Last => 1,
-            Output::All => n,
+            Output::All | Output::Greedy(_) => n,
         };
         let mut logits = Vec::with_capacity(rows);
+        let mut greedy = Vec::new();
         if rows > 0 {
             self.mixer.mix(
                 &enc,
@@ -417,17 +487,23 @@ impl Qwen4 {
             );
             for first in (0..rows).step_by(dflash::BLOCK_SIZE) {
                 let count = (rows - first).min(dflash::BLOCK_SIZE);
-                enc.linear(
-                    &self.head,
+                self.head.encode(
+                    &enc,
                     &work.mixed.slice(first * HIDDEN * 4),
                     &work.logits,
                     count,
-                    VOCAB,
-                    HIDDEN,
                 );
+                if let Output::Greedy(mask) = output {
+                    work.greedy(&enc, count, VOCAB, mask);
+                }
+                gpu_seconds += enc.mark("mixer_and_head", 0.)?;
                 gpu_seconds += enc.finish()?;
-                for t in 0..count {
-                    logits.push(work.logits.slice(t * VOCAB * 4).read(VOCAB));
+                if let Output::Greedy(_) = output {
+                    greedy.extend(work.winners.read::<u32>(count));
+                } else {
+                    for t in 0..count {
+                        logits.push(work.logits.slice(t * VOCAB * 4).read(VOCAB));
+                    }
                 }
                 if first + count == rows {
                     break;
@@ -437,19 +513,18 @@ impl Qwen4 {
         } else {
             gpu_seconds += enc.finish()?;
         }
+        ensure!(!greedy.contains(&u32::MAX), "输出层缺少有限的候选分数");
         if verify {
             self.pending = Some(PendingBlock {
                 state: state.recurrent.gpu_address(),
                 tokens: tokens.to_vec(),
             });
         } else {
-            if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
-                gpu_seconds += model.extend(&self.gpu, work, mtp, pos, n)?;
-            }
             state.tokens.extend_from_slice(tokens);
         }
         Ok(Forward {
             logits,
+            greedy,
             gpu_seconds,
         })
     }
@@ -460,11 +535,25 @@ impl Qwen4 {
         anchor: u32,
         temperature: f32,
         uniforms: &[f32],
+        depth: usize,
     ) -> Result<Proposal> {
+        // 含高位词元的上下文和随机采样都使用完整词表。主模型的验证始终覆盖全部词元。
+        let compact = temperature == 0.0
+            && (anchor as usize) < self.draft_head.outputs
+            && state
+                .tokens
+                .iter()
+                .rev()
+                .take(32)
+                .all(|&id| (id as usize) < self.draft_head.outputs);
+        let head = if compact {
+            &self.draft_head
+        } else {
+            &self.head
+        };
         if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
-            self.embedding.gather(&[anchor], &self.work.embeddings);
-            return model.predict(&self.gpu, &self.work, mtp, state.tokens.len(), &self.head);
+            return model.propose(&self.gpu, &self.work, mtp, head, anchor, depth);
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;
         let draft = state.draft.as_ref().context("会话缺少草稿缓存")?;
@@ -472,8 +561,14 @@ impl Qwen4 {
             draft.position() == state.tokens.len(),
             "草稿缓存与主模型位置有差异"
         );
-        let proposal =
-            model.propose(&self.gpu, draft, anchor, temperature, uniforms.try_into()?)?;
+        let proposal = model.propose(
+            &self.gpu,
+            draft,
+            head,
+            anchor,
+            temperature,
+            uniforms.try_into()?,
+        )?;
         let distributions = proposal
             .candidates
             .into_iter()
@@ -503,10 +598,10 @@ impl Qwen4 {
         for kv in &mut state.kv {
             kv.truncate(pos + accepted)?;
         }
-        let mut gpu_seconds = enc.finish()?;
         if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
-            gpu_seconds += model.extend(&self.gpu, &self.work, mtp, pos, accepted)?;
+            model.encode_extend(&self.gpu, &enc, &self.work, mtp, pos, accepted)?;
         }
+        let gpu_seconds = enc.finish()?;
         state.tokens.extend_from_slice(&block.tokens[..accepted]);
         Ok(gpu_seconds)
     }

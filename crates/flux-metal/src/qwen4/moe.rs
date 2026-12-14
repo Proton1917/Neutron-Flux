@@ -5,15 +5,23 @@ use safetensors::Dtype;
 use std::rc::Rc;
 
 use super::weights::{HostTensor, Mapped};
+use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
 
-const GROUP_SIZE: usize = 128;
+const GPTQ_GROUP: usize = 128;
+const MLX_GROUP: usize = 64;
 const TILE_ROWS: usize = 16;
 const SLOTS: usize = TOP_K + 1;
 const MATRIX_ELEMENTS: usize = HIDDEN * EXPERT_WIDTH;
-const EXPERT_BYTES: usize =
-    3 * (MATRIX_ELEMENTS / 2 + MATRIX_ELEMENTS / GROUP_SIZE / 2 + MATRIX_ELEMENTS / GROUP_SIZE * 2);
-pub(super) const ROUTED_BYTES: usize = EXPERT_BYTES * EXPERTS;
+
+pub(super) fn routed_bytes(mlx: bool) -> usize {
+    let metadata = if mlx {
+        MATRIX_ELEMENTS / MLX_GROUP * 4
+    } else {
+        MATRIX_ELEMENTS / GPTQ_GROUP / 2 + MATRIX_ELEMENTS / GPTQ_GROUP * 2
+    };
+    EXPERTS * 3 * (MATRIX_ELEMENTS / 2 + metadata)
+}
 
 pub(super) struct Staging {
     arena: Buffer,
@@ -21,7 +29,7 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn new(gpu: &Gpu) -> Result<Self> {
+    pub(super) fn new(gpu: &Gpu, mlx: bool) -> Result<Self> {
         let workers = std::thread::available_parallelism()?
             .get()
             .saturating_sub(2)
@@ -31,30 +39,36 @@ impl Staging {
             .thread_name(|i| format!("flux-weights-{i}"))
             .build()?;
         Ok(Self {
-            arena: gpu.alloc(ROUTED_BYTES)?,
+            arena: gpu.alloc(routed_bytes(mlx))?,
             pool,
         })
     }
 
-    fn gather(&self, host: &[HostTensor], routes: &[u32]) {
+    fn gather(&self, host: &[HostTensor], routes: &[u32], mlx: bool) {
         let mut bits = [0u64; EXPERTS / 64];
         for &index in routes {
             bits[index as usize / 64] |= 1 << (index % 64);
         }
         let pool = &self.pool;
+        let expert_bytes = self.arena.len() / EXPERTS;
         // 路由命令已完成。各线程只接收各自专家的独立字节区间，Metal 句柄留在调度线程。
         unsafe {
             self.arena.fill(|bytes| {
                 let selected: Vec<_> = bytes
-                    .chunks_exact_mut(EXPERT_BYTES)
+                    .chunks_exact_mut(expert_bytes)
                     .enumerate()
                     .filter(|(id, _)| bits[*id / 64] & (1 << (*id % 64)) != 0)
                     .collect();
                 pool.install(|| {
                     selected.into_par_iter().for_each(|(id, output)| {
                         let mut offset = 0;
-                        for source in &host[id * 9..id * 9 + 9] {
-                            let data = source.data();
+                        let sources = if mlx { host } else { &host[id * 9..id * 9 + 9] };
+                        for source in sources {
+                            let mut data = source.data();
+                            if mlx {
+                                let stride = data.len() / EXPERTS;
+                                data = &data[id * stride..(id + 1) * stride];
+                            }
                             output[offset..offset + data.len()].copy_from_slice(data);
                             offset += data.len();
                         }
@@ -99,11 +113,12 @@ impl MoeScratch {
 }
 
 pub(crate) struct Moe {
-    router: Buffer,
+    router: Matrix,
     shared_gate: Buffer,
     experts: Buffer,
     shards: Vec<Buffer>,
     mtp: bool,
+    mlx: bool,
     staging: Option<Rc<Staging>>,
     host: Vec<HostTensor>,
 }
@@ -116,65 +131,113 @@ impl Moe {
         mtp: bool,
         staging: Option<&Rc<Staging>>,
     ) -> Result<Self> {
-        let router = weights.bf16(&format!("{prefix}.gate.weight"), &[EXPERTS, HIDDEN])?;
-        let shared_gate =
-            weights.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, HIDDEN])?;
+        let mlx = weights.mlx();
+        let router = weights.matrix(&format!("{prefix}.gate"), EXPERTS, HIDDEN)?;
+        let shared_gate = if mlx {
+            // 门控只有一行。把三个原始张量依次放到同一缓冲区，随 Top-K 一起计算。
+            let gate = gpu.alloc(HIDDEN + HIDDEN / MLX_GROUP * 4)?;
+            let mut offset = 0;
+            for (suffix, dtype, cols) in [
+                ("weight", Dtype::U32, HIDDEN / 4),
+                ("scales", Dtype::BF16, HIDDEN / MLX_GROUP),
+                ("biases", Dtype::BF16, HIDDEN / MLX_GROUP),
+            ] {
+                let name = format!("{prefix}.shared_expert_gate.{suffix}");
+                let tensor = weights.host(&name, dtype, &[1, cols])?;
+                gate.write_at(offset, tensor.data());
+                offset += tensor.data().len();
+            }
+            gate
+        } else {
+            weights.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, HIDDEN])?
+        };
         let mut shards = Vec::<Buffer>::new();
         let mut host = Vec::new();
         let mut offset = 0;
-        let mut address = |name: String, dtype, shape: &[usize]| -> Result<u64> {
-            if let Some(arena) = staging
-                && name.contains(".experts.")
-            {
-                let source = weights.host(&name, dtype, shape)?;
-                let ptr = arena.arena.gpu_address() + offset as u64;
-                offset += source.data().len();
-                host.push(source);
-                return Ok(ptr);
-            }
-            let tensor = weights.get(&name, dtype, shape)?;
-            let ptr = tensor.gpu_address();
-            if !shards
-                .iter()
-                .any(|s| s.resource_id() == tensor.resource_id())
-            {
-                shards.push(tensor);
-            }
-            Ok(ptr)
-        };
-
-        // 与 Metal 的 Expert 逐字段对应。表尾的共享专家和 MTP 使用 BF16 行主序。
-        let mut table = Vec::with_capacity(EXPERTS + 1);
-        for id in 0..=EXPERTS {
-            let name = if id == EXPERTS {
-                format!("{prefix}.shared_expert")
-            } else {
-                format!("{prefix}.experts.{id}")
-            };
-            let mut projection = |kind: &str, k: usize, n: usize| -> Result<[u64; 3]> {
-                let name = format!("{name}.{kind}_proj");
-                if mtp || id == EXPERTS {
-                    let ptr = address(format!("{name}.weight"), Dtype::BF16, &[n, k])?;
-                    return Ok([ptr, 0, 0]);
+        // MLX 沿第 0 维堆放路由专家。暂存区按专家连续排列，常驻模式沿用各原始张量的步长。
+        let mut address =
+            |name: String, dtype, shape: &[usize], routed: bool| -> Result<(u64, usize)> {
+                let count = if routed && mlx { EXPERTS } else { 1 };
+                if let Some(arena) = staging.filter(|_| routed) {
+                    let source = weights.host(&name, dtype, shape)?;
+                    let ptr = arena.arena.gpu_address() + offset as u64;
+                    offset += source.data().len() / count;
+                    host.push(source);
+                    return Ok((ptr, arena.arena.len() / EXPERTS));
                 }
-                let groups = k / GROUP_SIZE;
-                Ok([
-                    address(format!("{name}.qweight"), Dtype::I32, &[k / 8, n])?,
-                    address(format!("{name}.qzeros"), Dtype::I32, &[groups, n / 8])?,
-                    address(format!("{name}.scales"), Dtype::F16, &[groups, n])?,
-                ])
+                let tensor = weights.get(&name, dtype, shape)?;
+                let ptr = tensor.gpu_address();
+                let stride = tensor.len() / count;
+                if !shards
+                    .iter()
+                    .any(|s| s.resource_id() == tensor.resource_id())
+                {
+                    shards.push(tensor);
+                }
+                Ok((ptr, stride))
             };
-            table.push([
-                projection("gate", HIDDEN, EXPERT_WIDTH)?,
-                projection("up", HIDDEN, EXPERT_WIDTH)?,
-                projection("down", EXPERT_WIDTH, HIDDEN)?,
-            ]);
+
+        let dims = [
+            ("gate", HIDDEN, EXPERT_WIDTH),
+            ("up", HIDDEN, EXPERT_WIDTH),
+            ("down", EXPERT_WIDTH, HIDDEN),
+        ];
+        let mut table = vec![[[0u64; 3]; 3]; EXPERTS + 1];
+        if mlx {
+            let (experts, shared) = table.split_at_mut(EXPERTS);
+            for (module, entries) in [("switch_mlp", experts), ("shared_expert", shared)] {
+                let routed = entries.len() == EXPERTS;
+                let wide = mtp && !routed;
+                for (j, (kind, k, n)) in dims.into_iter().enumerate() {
+                    let groups = k / if wide { 128 } else { MLX_GROUP };
+                    let cols = k / if wide { 4 } else { 8 };
+                    let fields = [
+                        ("weight", Dtype::U32, cols),
+                        ("scales", Dtype::BF16, groups),
+                        ("biases", Dtype::BF16, groups),
+                    ];
+                    for (field, (suffix, dtype, width)) in fields.into_iter().enumerate() {
+                        let name = format!("{prefix}.{module}.{kind}_proj.{suffix}");
+                        let shape = [entries.len(), n, width];
+                        let axes = if routed { &shape[..] } else { &shape[1..] };
+                        let (base, stride) = address(name, dtype, axes, routed)?;
+                        for (id, entry) in entries.iter_mut().enumerate() {
+                            entry[j][field] = base + (id * stride) as u64;
+                        }
+                    }
+                }
+            }
+        } else {
+            for (id, entry) in table.iter_mut().enumerate() {
+                let routed = id < EXPERTS;
+                let name = if routed {
+                    format!("{prefix}.experts.{id}")
+                } else {
+                    format!("{prefix}.shared_expert")
+                };
+                for (j, (kind, k, n)) in dims.into_iter().enumerate() {
+                    let mut field = |suffix: &str, dtype, shape: &[usize]| {
+                        let key = format!("{name}.{kind}_proj.{suffix}");
+                        address(key, dtype, shape, routed).map(|(ptr, _)| ptr)
+                    };
+                    if mtp || !routed {
+                        entry[j][0] = field("weight", Dtype::BF16, &[n, k])?;
+                    } else {
+                        let groups = k / GPTQ_GROUP;
+                        entry[j] = [
+                            field("qweight", Dtype::I32, &[k / 8, n])?,
+                            field("qzeros", Dtype::I32, &[groups, n / 8])?,
+                            field("scales", Dtype::F16, &[groups, n])?,
+                        ];
+                    }
+                }
+            }
         }
         let experts = gpu.alloc(size_of_val(table.as_slice()))?;
         experts.write(&table);
         if let Some(arena) = staging {
             anyhow::ensure!(
-                offset == arena.arena.len() && host.len() == EXPERTS * 9,
+                offset * if mlx { EXPERTS } else { 1 } == arena.arena.len(),
                 "专家权重与共享缓冲区的形状有差异"
             );
         }
@@ -184,6 +247,7 @@ impl Moe {
             experts,
             shards,
             mtp,
+            mlx,
             staging: staging.cloned(),
             host,
         })
@@ -199,7 +263,7 @@ impl Moe {
     ) -> Result<f64> {
         debug_assert!(scratch.logits.len() >= rows * EXPERTS * size_of::<f32>());
         debug_assert!(output.len() >= rows * HIDDEN * size_of::<f32>());
-        enc.linear(&self.router, input, &scratch.logits, rows, EXPERTS, HIDDEN);
+        self.router.encode(enc, input, &scratch.logits, rows);
         enc.dispatch(
             "moe_route",
             &[
@@ -211,7 +275,7 @@ impl Moe {
                 &scratch.shared_weights,
                 &scratch.tile_count,
             ],
-            &[],
+            &[self.mlx as u32],
             [rows, 1, 1],
             32,
         );
@@ -219,13 +283,17 @@ impl Moe {
         let mut gpu_time = 0.0;
         if let Some(staging) = &self.staging {
             gpu_time += enc.synchronize()?;
-            staging.gather(&self.host, &scratch.route_indices.read::<u32>(rows * TOP_K));
+            staging.gather(
+                &self.host,
+                &scratch.route_indices.read::<u32>(rows * TOP_K),
+                self.mlx,
+            );
             enc.use_resource(&staging.arena, false);
         }
         for shard in &self.shards {
             enc.use_resource(shard, false);
         }
-        let grouped = rows >= 8 && !self.mtp;
+        let grouped = !self.mtp && rows >= if self.mlx { 2 } else { 8 };
         if grouped {
             enc.dispatch(
                 "moe_group",
@@ -235,33 +303,39 @@ impl Moe {
                 32,
             );
         }
-        for (name, tile_name, x, y, cols) in [
+        let (kernels, tile_cols) = match (self.mlx, grouped) {
+            (false, false) => (["moe_gate_up", "moe_down"], [8, 8]),
+            (false, true) => (["moe_group_gate_up", "moe_group_down"], [16, 32]),
+            (true, false) => (["moe_affine_gate_up", "moe_affine_down"], [8, 8]),
+            (true, true) if rows <= 8 => (
+                ["moe_affine_short_gate_up", "moe_affine_short_down"],
+                [8, 16],
+            ),
+            (true, true) => (
+                ["moe_affine_group_gate_up", "moe_affine_group_down"],
+                [16, 32],
+            ),
+        };
+        for (name, x, y, blocks) in [
             (
-                "moe_gate_up",
-                "moe_group_gate_up",
+                kernels[0],
                 input,
                 &scratch.hidden,
-                EXPERT_WIDTH,
+                EXPERT_WIDTH / tile_cols[0],
             ),
             (
-                "moe_down",
-                "moe_group_down",
+                kernels[1],
                 &scratch.hidden,
                 &scratch.projected,
-                HIDDEN,
+                HIDDEN / tile_cols[1],
             ),
         ] {
             if grouped {
-                let tile_cols = if cols == EXPERT_WIDTH { 16 } else { 32 };
                 enc.dispatch(
-                    tile_name,
+                    name,
                     &[&self.experts, &scratch.tile_count, &scratch.tiles, x, y],
                     &[rows as u32],
-                    [
-                        cols / tile_cols,
-                        rows.div_ceil(TILE_ROWS) + tile_capacity(rows),
-                        1,
-                    ],
+                    [blocks, rows.div_ceil(TILE_ROWS) + tile_capacity(rows), 1],
                     32,
                 );
             } else {
@@ -269,7 +343,7 @@ impl Moe {
                     name,
                     &[&self.experts, &scratch.route_indices, x, y],
                     &[self.mtp as u32],
-                    [cols / 8, SLOTS, rows],
+                    [blocks, SLOTS, rows],
                     256,
                 );
             }

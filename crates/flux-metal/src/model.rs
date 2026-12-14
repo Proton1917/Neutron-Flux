@@ -43,8 +43,14 @@ impl Default for Options {
 }
 
 impl Options {
-    pub fn resolve(mut self, root: &Path) -> Result<Self> {
-        let info = ModelInfo::open(root)?;
+    pub fn draft_path(&self, root: &Path) -> Result<PathBuf> {
+        match &self.draft {
+            Some(path) => Ok(path.clone()),
+            None => Ok(root.canonicalize()?.with_file_name("Dflash2")),
+        }
+    }
+
+    fn resolve(mut self, root: &Path, info: &ModelInfo) -> Result<Self> {
         let max = info.text.max_position_embeddings;
         if self.context_length == 0 {
             self.context_length = max.min(256 * 1024);
@@ -59,10 +65,7 @@ impl Options {
         );
         self.chunk_size = self.chunk_size.min(self.context_length);
         if matches!(self.decode, DecodeMode::Auto | DecodeMode::Dflash2) {
-            let path = match self.draft.take() {
-                Some(path) => path,
-                None => root.canonicalize()?.with_file_name("Dflash2"),
-            };
+            let path = self.draft_path(root)?;
             if self.decode == DecodeMode::Auto && !path.join("config.json").is_file() {
                 self.decode = DecodeMode::Plain;
             } else {
@@ -78,10 +81,12 @@ pub enum Output {
     None,
     Last,
     All,
+    Greedy([u32; 2]),
 }
 
 pub struct Forward {
     pub logits: Vec<Vec<f32>>,
+    pub greedy: Vec<u32>,
     pub gpu_seconds: f64,
 }
 
@@ -119,23 +124,22 @@ impl Session {
 
 impl Model {
     pub fn load(root: &Path, options: Options) -> Result<Self> {
-        let options = options.resolve(root)?;
-        let arch = ModelInfo::open(root)?.architecture;
-        let memory = Memory::read()?;
-        ensure!(memory.pressure == 1, "系统内存压力较高，已暂停加载模型");
+        let info = ModelInfo::open(root)?;
+        let options = options.resolve(root, &info)?;
+        ensure!(
+            Memory::pressure_level()? == 1,
+            "系统内存压力较高，已暂停加载模型"
+        );
         autoreleasepool(|_| {
             let gpu = Gpu::new()?;
-            let model = match arch {
+            let model = match info.architecture {
                 Architecture::Qwen4Moe => {
                     Self::Qwen4(Box::new(qwen4::Qwen4::load(root, gpu, options)?))
                 }
             };
-            let planned = model.info().allocated_bytes;
             ensure!(
-                planned <= memory.headroom(),
-                "模型计划分配 {:.2} GiB，当前估算的低压力余量为 {:.2} GiB",
-                planned as f64 / 1073741824.0,
-                memory.headroom() as f64 / 1073741824.0
+                Memory::pressure_level()? == 1,
+                "模型加载期间系统内存压力升高"
             );
             Ok(model)
         })
@@ -144,6 +148,18 @@ impl Model {
     pub fn info(&self) -> DeviceInfo {
         match self {
             Self::Qwen4(model) => model.gpu.info(),
+        }
+    }
+
+    pub fn resident_expert_layers(&self) -> Option<usize> {
+        match self {
+            Self::Qwen4(model) => Some(model.resident_expert_layers),
+        }
+    }
+
+    pub fn options(&self) -> &Options {
+        match self {
+            Self::Qwen4(model) => &model.options,
         }
     }
 
@@ -198,26 +214,78 @@ impl Model {
         })
     }
 
+    pub fn prefill(
+        &mut self,
+        session: &mut Session,
+        tokens: &[u32],
+        end: usize,
+        output: Output,
+    ) -> Result<Forward> {
+        let start = session.len();
+        ensure!(start < end && end <= tokens.len(), "无效的预填充范围");
+        autoreleasepool(|_| match (self, session) {
+            (Self::Qwen4(model), Session::Qwen4(state)) => {
+                let current = &tokens[start..end];
+                let next_end = (end + model.options.chunk_size).min(tokens.len());
+                if next_end > end {
+                    if state
+                        .prefetch
+                        .as_ref()
+                        .is_none_or(|(ids, _)| ids != current)
+                    {
+                        let query = model
+                            .storage
+                            .prefetch(&state.tokens[start.saturating_sub(2)..], current)?;
+                        state.prefetch = Some((current.to_vec(), query));
+                    }
+                    let next = &tokens[end..next_end];
+                    let query = model
+                        .storage
+                        .prefetch(&tokens[end.saturating_sub(2)..end], next)?;
+                    let result = model.forward(state, current, output, false, None)?;
+                    state.prefetch = Some((next.to_vec(), query));
+                    Ok(result)
+                } else {
+                    model.forward(state, current, output, false, None)
+                }
+            }
+        })
+    }
+
     pub fn propose(
         &mut self,
         session: &mut Session,
         anchor: u32,
         temperature: f32,
         uniforms: &[f32],
+        depth: usize,
     ) -> Result<Proposal> {
+        ensure!(
+            depth > 0 && depth < self.draft_width(),
+            "候选深度超出草稿块"
+        );
         autoreleasepool(|_| match (self, session) {
             (Self::Qwen4(model), Session::Qwen4(state)) => {
-                model.propose(state, anchor, temperature, uniforms)
+                model.propose(state, anchor, temperature, uniforms, depth)
             }
         })
     }
 
-    pub fn verify(&mut self, session: &mut Session, tokens: &[u32]) -> Result<Forward> {
+    pub fn verify(
+        &mut self,
+        session: &mut Session,
+        tokens: &[u32],
+        mask: Option<[u32; 2]>,
+    ) -> Result<Forward> {
         ensure!(tokens.len() <= self.draft_width(), "候选块超过当前草稿宽度");
         autoreleasepool(|_| match (self, session) {
-            (Self::Qwen4(model), Session::Qwen4(state)) => {
-                model.forward(state, tokens, Output::All, true, None)
-            }
+            (Self::Qwen4(model), Session::Qwen4(state)) => model.forward(
+                state,
+                tokens,
+                mask.map_or(Output::All, Output::Greedy),
+                true,
+                None,
+            ),
         })
     }
 
@@ -235,6 +303,12 @@ impl Model {
         );
         autoreleasepool(|_| match self {
             Self::Qwen4(model) => model.trace(input, destination),
+        })
+    }
+
+    pub fn profile(&mut self, tokens: &[u32]) -> Result<serde_json::Value> {
+        autoreleasepool(|_| match self {
+            Self::Qwen4(model) => model.profile(tokens),
         })
     }
 }

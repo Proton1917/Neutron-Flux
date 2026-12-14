@@ -4,13 +4,14 @@ use flux_models::qwen4::{HIDDEN, STREAMS};
 use super::attention::AttentionState;
 use super::weights::Mapped;
 use super::{Batch, WIDTH, Work};
+use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder};
 
 pub(super) struct Mixer {
     norm: Buffer,
-    down: Buffer,
-    up: Buffer,
-    inject: Option<Buffer>,
+    down: Matrix,
+    up: Matrix,
+    inject: Option<Matrix>,
 }
 
 impl Mixer {
@@ -19,10 +20,10 @@ impl Mixer {
             |name, shape: &[usize]| weights.bf16(&format!("{prefix}.{name}.weight"), shape);
         Ok(Self {
             norm: weight("hc_norm", &[WIDTH])?,
-            down: weight("input_mix_weight_down", &[256, WIDTH])?,
-            up: weight("input_mix_weight_up", &[WIDTH, 256])?,
+            down: weights.matrix(&format!("{prefix}.input_mix_weight_down"), 256, WIDTH)?,
+            up: weights.matrix(&format!("{prefix}.input_mix_weight_up"), WIDTH, 256)?,
             inject: residual
-                .then(|| weight("block_inject_weight", &[STREAMS, WIDTH]))
+                .then(|| weights.matrix(&format!("{prefix}.block_inject_weight"), STREAMS, WIDTH))
                 .transpose()?,
         })
     }
@@ -42,12 +43,12 @@ impl Mixer {
             [rows * STREAMS, 1, 1],
             256,
         );
-        enc.linear(&self.down, &work.normalized, &work.low, rows, 256, WIDTH);
+        self.down.encode(enc, &work.normalized, &work.low, rows);
         if let Some(weight) = self.inject.as_ref() {
-            enc.linear(weight, &work.normalized, &work.gains, rows, STREAMS, WIDTH);
+            weight.encode(enc, &work.normalized, &work.gains, rows);
         }
         enc.dispatch("hc_silu", &[&work.low], &[], [rows, 1, 1], 64);
-        enc.linear(&self.up, &work.low, &work.gates, rows, WIDTH, 256);
+        self.up.encode(enc, &work.low, &work.gates, rows);
         enc.dispatch(
             "hc_mix",
             &[&work.normalized, &work.gates, &work.mixed, &work.features],
@@ -87,8 +88,9 @@ pub(super) fn remember(enc: &Encoder<'_>, source: &Buffer, ring: &Buffer, batch:
 }
 
 pub(super) struct Ple {
-    key: Buffer,
-    value: Buffer,
+    key: Matrix,
+    value: Matrix,
+    mlx: bool,
     norm_query: Buffer,
     norm_key: Buffer,
     norm_conv: Buffer,
@@ -100,26 +102,31 @@ impl Ple {
         let weight =
             |name, shape: &[usize]| weights.bf16(&format!("{prefix}.{name}.weight"), shape);
         Ok(Self {
-            key: weight("key_proj", &[WIDTH, HIDDEN])?,
-            value: weight("value_proj", &[HIDDEN, HIDDEN])?,
+            key: weights.matrix(&format!("{prefix}.key_proj"), WIDTH, HIDDEN)?,
+            value: weights.matrix(&format!("{prefix}.value_proj"), HIDDEN, HIDDEN)?,
+            mlx: weights.mlx(),
             norm_query: weight("norm_query", &[WIDTH])?,
             norm_key: weight("norm_key", &[WIDTH])?,
             norm_conv: weight("norm_conv", &[WIDTH])?,
-            conv: weight("conv1d", &[WIDTH, 1, 4])?,
+            conv: weights.conv(&format!("{prefix}.conv1d.weight"), WIDTH)?,
         })
     }
 
     pub fn encode(&self, enc: &Encoder<'_>, work: &Work, history: &Buffer, batch: Batch) {
         let n = batch.rows;
         enc.dispatch(
-            "ple_unpack",
+            if self.mlx {
+                "ple_affine_unpack"
+            } else {
+                "ple_unpack"
+            },
             &[&work.ple_rows, &work.mixed],
             &[],
             [n * 4, 1, 1],
             256,
         );
-        enc.linear(&self.key, &work.mixed, &work.qkv, n, WIDTH, HIDDEN);
-        enc.linear(&self.value, &work.mixed, &work.block, n, HIDDEN, HIDDEN);
+        self.key.encode(enc, &work.mixed, &work.qkv, n);
+        self.value.encode(enc, &work.mixed, &work.block, n);
         enc.dispatch(
             "ple_gate",
             &[
@@ -154,11 +161,11 @@ impl Ple {
 }
 
 pub(super) struct FullAttention {
-    q: Buffer,
-    k: Buffer,
-    v: Buffer,
-    index: Buffer,
-    out: Buffer,
+    q: Matrix,
+    k: Matrix,
+    v: Matrix,
+    index: Matrix,
+    out: Matrix,
     q_norm: Buffer,
     k_norm: Buffer,
     index_q: Buffer,
@@ -170,11 +177,11 @@ impl FullAttention {
         let weight =
             |name, shape: &[usize]| weights.bf16(&format!("{prefix}.{name}.weight"), shape);
         Ok(Self {
-            q: weight("q_proj", &[8192, HIDDEN])?,
-            k: weight("k_proj", &[512, HIDDEN])?,
-            v: weight("v_proj", &[512, HIDDEN])?,
-            out: weight("o_proj", &[HIDDEN, 4096])?,
-            index: weight("indexer.index_qk_proj", &[640, HIDDEN])?,
+            q: weights.matrix(&format!("{prefix}.q_proj"), 8192, HIDDEN)?,
+            k: weights.matrix(&format!("{prefix}.k_proj"), 512, HIDDEN)?,
+            v: weights.matrix(&format!("{prefix}.v_proj"), 512, HIDDEN)?,
+            out: weights.matrix(&format!("{prefix}.o_proj"), HIDDEN, 4096)?,
+            index: weights.matrix(&format!("{prefix}.indexer.index_qk_proj"), 640, HIDDEN)?,
             q_norm: weight("q_norm", &[256])?,
             k_norm: weight("k_norm", &[256])?,
             index_q: weight("indexer.q_layernorm", &[128])?,
@@ -182,12 +189,21 @@ impl FullAttention {
         })
     }
 
-    pub fn encode(&self, enc: &Encoder<'_>, work: &Work, state: &AttentionState, batch: Batch) {
+    pub fn encode(
+        &self,
+        enc: &Encoder<'_>,
+        work: &Work,
+        state: &AttentionState,
+        batch: Batch,
+        cache_only: bool,
+    ) {
         let n = batch.rows;
-        enc.linear(&self.q, &work.mixed, &work.qkv, n, 8192, HIDDEN);
-        enc.linear(&self.k, &work.mixed, &work.k, n, 512, HIDDEN);
-        enc.linear(&self.v, &work.mixed, &work.v, n, 512, HIDDEN);
-        enc.linear(&self.index, &work.mixed, &work.index, n, 640, HIDDEN);
+        if !cache_only {
+            self.q.encode(enc, &work.mixed, &work.qkv, n);
+        }
+        self.k.encode(enc, &work.mixed, &work.k, n);
+        self.v.encode(enc, &work.mixed, &work.v, n);
+        self.index.encode(enc, &work.mixed, &work.index, n);
         state.encode(
             enc,
             &work.attention,
@@ -201,8 +217,10 @@ impl FullAttention {
             &self.k_norm,
             &self.index_q,
             &self.index_k,
-            &work.core,
+            (!cache_only).then_some(&work.core),
         );
-        enc.linear(&self.out, &work.core, &work.block, n, HIDDEN, 4096);
+        if !cache_only {
+            self.out.encode(enc, &work.core, &work.block, n);
+        }
     }
 }

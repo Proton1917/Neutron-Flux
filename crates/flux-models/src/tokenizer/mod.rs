@@ -14,8 +14,6 @@ use tiktoken_rs::CoreBPE;
 pub use chat::{ChatOptions, ReasoningEffort};
 pub use decode::Decoder;
 
-const BASE_VOCAB_SIZE: u32 = 248_044;
-const VOCAB_SIZE: u32 = 248_320;
 const PATTERN: &str = concat!(
     r"(?i:'s|'t|'re|'ve|'m|'ll|'d)",
     r"|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+",
@@ -59,6 +57,7 @@ pub struct Tokenizer {
     bpe: CoreBPE,
     controls: Controls,
     stop_ids: Vec<u32>,
+    vocab_size: usize,
 }
 
 struct Controls {
@@ -70,9 +69,22 @@ struct Controls {
 
 impl Tokenizer {
     pub fn open(root: &Path) -> Result<Self> {
-        let ranks = read_ranks(&root.join("tiktoken.model"))?;
+        let vocab_size = crate::ModelInfo::open(root)?.text.vocab_size;
         let config: TokenizerConfig = read_json(&root.join("tokenizer_config.json"))?;
-        let specials: FxHashMap<_, _> = (BASE_VOCAB_SIZE..VOCAB_SIZE)
+        let base = *config
+            .added_tokens_decoder
+            .keys()
+            .min()
+            .context("词表缺少控制符")?;
+        let limit = u32::try_from(vocab_size)?;
+        ensure!(base >= 256 && base < limit, "基础词表与控制符边界有误");
+        let original = root.join("tiktoken.model");
+        let ranks = if original.is_file() {
+            read_ranks(&original, base)?
+        } else {
+            read_byte_level(&root.join("vocab.json"), base)?
+        };
+        let specials: FxHashMap<_, _> = (base..limit)
             .map(|id| {
                 let text = config.added_tokens_decoder.get(&id).map_or_else(
                     || format!("<|reserved_token_{id}|>"),
@@ -82,7 +94,7 @@ impl Tokenizer {
             })
             .collect();
         ensure!(
-            specials.len() == (VOCAB_SIZE - BASE_VOCAB_SIZE) as usize,
+            specials.len() == (limit - base) as usize,
             "duplicate Qwen4 special tokens"
         );
         let control = |name: &str| {
@@ -118,7 +130,7 @@ impl Tokenizer {
             EosTokenIds::Many(ids) => ids,
         };
         ensure!(
-            !stop_ids.is_empty() && stop_ids.iter().all(|&id| id < VOCAB_SIZE),
+            !stop_ids.is_empty() && stop_ids.iter().all(|&id| id < limit),
             "invalid Qwen4 EOS token IDs"
         );
 
@@ -126,6 +138,7 @@ impl Tokenizer {
             bpe: CoreBPE::new(ranks, specials, PATTERN)?,
             controls,
             stop_ids,
+            vocab_size,
         })
     }
 
@@ -151,7 +164,7 @@ impl Tokenizer {
     }
 
     pub fn vocab_size(&self) -> usize {
-        VOCAB_SIZE as usize
+        self.vocab_size
     }
 
     pub fn tool_open_id(&self) -> Option<u32> {
@@ -173,11 +186,47 @@ fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
         .with_context(|| format!("read {}", path.display()))
 }
 
-fn read_ranks(path: &Path) -> Result<FxHashMap<Vec<u8>, u32>> {
+fn read_byte_level(path: &Path, base: u32) -> Result<FxHashMap<Vec<u8>, u32>> {
+    let vocab: FxHashMap<String, u32> = read_json(path)?;
+    ensure!(
+        vocab.len() == base as usize,
+        "ByteLevel 词表数量与分词配置有差异"
+    );
+    // Qwen4 的 ByteLevel 文件沿用 GPT-2 的前 256 个字节秩，随后各项直接给出 BPE 秩。
+    let bytes = tiktoken_rs::r50k_base_singleton();
+    let mut alphabet = FxHashMap::default();
+    for (symbol, &id) in &vocab {
+        if id < 256 {
+            let mut chars = symbol.chars();
+            let key = chars.next().context("ByteLevel 字母表含空符号")?;
+            ensure!(chars.next().is_none(), "ByteLevel 单字节项含多个字符");
+            alphabet.insert(key, bytes.decode_bytes(&[id])?[0]);
+        }
+    }
+    ensure!(alphabet.len() == 256, "ByteLevel 字母表缺少字节");
+    let mut ranks = FxHashMap::with_capacity_and_hasher(vocab.len(), Default::default());
+    let mut seen = vec![false; base as usize];
+    for (symbol, id) in vocab {
+        ensure!(id < base && !seen[id as usize], "BPE 秩冲突或越界 {id}");
+        seen[id as usize] = true;
+        let data = symbol
+            .chars()
+            .map(|c| {
+                alphabet
+                    .get(&c)
+                    .copied()
+                    .context("词表中存在字母表以外的字符")
+            })
+            .collect::<Result<Vec<_>>>()?;
+        ranks.insert(data, id);
+    }
+    Ok(ranks)
+}
+
+fn read_ranks(path: &Path, base: u32) -> Result<FxHashMap<Vec<u8>, u32>> {
     let file = File::open(path).with_context(|| format!("open {}", path.display()))?;
-    let mut ranks =
-        FxHashMap::with_capacity_and_hasher(BASE_VOCAB_SIZE as usize, Default::default());
-    let mut seen = vec![false; BASE_VOCAB_SIZE as usize];
+    let mut ranks = FxHashMap::with_capacity_and_hasher(base as usize, Default::default());
+    let mut seen = vec![false; base as usize];
     let mut reader = BufReader::new(file);
     let mut line = String::new();
     let mut number = 0;
@@ -193,7 +242,7 @@ fn read_ranks(path: &Path) -> Result<FxHashMap<Vec<u8>, u32>> {
                 .parse()
                 .with_context(|| format!("invalid Qwen4 rank on line {number}"))?;
             ensure!(
-                rank < BASE_VOCAB_SIZE && !seen[rank as usize],
+                rank < base && !seen[rank as usize],
                 "duplicate or out-of-range Qwen4 rank {rank} on line {number}"
             );
             seen[rank as usize] = true;
@@ -207,8 +256,8 @@ fn read_ranks(path: &Path) -> Result<FxHashMap<Vec<u8>, u32>> {
         line.clear();
     }
     ensure!(
-        ranks.len() == BASE_VOCAB_SIZE as usize,
-        "expected {BASE_VOCAB_SIZE} Qwen4 BPE ranks, got {}",
+        ranks.len() == base as usize,
+        "expected {base} Qwen4 BPE ranks, got {}",
         ranks.len()
     );
     ensure!(

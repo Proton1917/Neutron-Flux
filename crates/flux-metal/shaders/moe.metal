@@ -28,17 +28,30 @@ inline float gated(float gate, float up) {
 }
 
 kernel void moe_route(device const float *logits [[buffer(0)]],
-                      device const bfloat4 *shared_gate [[buffer(1)]],
+                      device const uint *shared_gate [[buffer(1)]],
                       device const float4 *input [[buffer(2)]],
                       device uint *indices [[buffer(3)]],
                       device float *weights [[buffer(4)]],
                       device float *shared_weights [[buffer(5)]],
                       device uint *tile_count [[buffer(6)]],
+                      constant uint &mlx [[buffer(7)]],
                       uint row [[threadgroup_position_in_grid]],
                       uint lane [[thread_index_in_simdgroup]]) {
     float4 dot4 = 0;
-    for (uint k = lane; k < hidden / 4; k += 32) {
-        dot4 = fma(float4(shared_gate[k]), input[row * (hidden / 4) + k], dot4);
+    input += row * (hidden / 4);
+    if (mlx) {
+        device const bfloat *scales = (device const bfloat *)(shared_gate + hidden / 4);
+        device const bfloat *biases = scales + hidden / 64;
+        for (uint k = lane; k < hidden / 4; k += 32) {
+            float4 q = float4(as_type<uchar4>(shared_gate[k]));
+            float4 w = fma(q, float(scales[k / 16]), float(biases[k / 16]));
+            dot4 = fma(w, input[k], dot4);
+        }
+    } else {
+        device const bfloat4 *w = (device const bfloat4 *)shared_gate;
+        for (uint k = lane; k < hidden / 4; k += 32) {
+            dot4 = fma(float4(w[k]), input[k], dot4);
+        }
     }
     float shared_logit = simd_sum(dot(dot4, float4(1)));
     if (lane == 0) {
@@ -197,6 +210,103 @@ struct Tile {
     uint positions[tile_rows];
 };
 
+struct AffineProjection {
+    device const packed_uchar4 *words;
+    device const packed_uchar2 *scales;
+    device const packed_uchar2 *biases;
+};
+
+static_assert(alignof(packed_uchar4) == 1 && alignof(packed_uchar2) == 1, "MLX storage alignment");
+
+inline float load_coefficient(device const packed_uchar2 *values, uint index) {
+    return float(as_type<bfloat>(uchar2(values[index])));
+}
+
+struct AffineExpert {
+    AffineProjection gate;
+    AffineProjection up;
+    AffineProjection down;
+};
+
+// MLX 沿输入维按低位优先打包。每个线程读取 16 或 64 个值，范围落在同一量化组内。
+template<uint K, bool Wide>
+inline float affine_dot(device const AffineProjection &proj, device const float *x,
+                        uint col, uint lane) {
+    constexpr uint values = K / 32;
+    constexpr uint group_size = Wide ? 128 : 64;
+    uint start = col * K + lane * values;
+    float scale = load_coefficient(proj.scales, start / group_size);
+    float bias = load_coefficient(proj.biases, start / group_size);
+    device const float4 *v = (device const float4 *)x + lane * (values / 4);
+    float4 acc = 0;
+    if (Wide) {
+        device const packed_uchar4 *w = proj.words + start / 4;
+        #pragma unroll
+        for (uint i = 0; i < values / 4; ++i) {
+            float4 q = float4(uchar4(w[i]));
+            acc = fma(fma(q, scale, bias), v[i], acc);
+        }
+    } else {
+        device const packed_uchar4 *w = proj.words + start / 8;
+        #pragma unroll
+        for (uint i = 0; i < values / 8; ++i) {
+            uint word = as_type<uint>(uchar4(w[i]));
+            float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
+            float4 hi = float4(as_type<uchar4>((word >> 4) & 0x0f0f0f0fu));
+            float4 a = v[i * 2], b = v[i * 2 + 1];
+            acc = fma(fma(lo, scale, bias), float4(a.xz, b.xz), acc);
+            acc = fma(fma(hi, scale, bias), float4(a.yw, b.yw), acc);
+        }
+    }
+    return simd_sum(dot(acc, float4(1)));
+}
+
+template<bool Gate, bool Wide>
+inline float affine_mv(device const AffineExpert &expert, device const float *x,
+                       uint col, uint lane) {
+    if (Gate) {
+        float gate = affine_dot<hidden, Wide>(expert.gate, x, col, lane);
+        float up = affine_dot<hidden, Wide>(expert.up, x, col, lane);
+        return gated(gate, up);
+    }
+    return affine_dot<width, Wide>(expert.down, x, col, lane);
+}
+
+template<bool Gate>
+inline void affine_direct(device const AffineExpert *table, device const uint *indices,
+                          device const float *input, device float *out,
+                          uint mtp, uint3 group, uint tid) {
+    uint id = group.y == topk ? experts : indices[group.z * topk + group.y];
+    uint slot = group.z * slots + group.y;
+    uint col = group.x * 8 + tid / 32;
+    uint lane = tid % 32;
+    input += Gate ? group.z * hidden : slot * width;
+    float result = mtp && id == experts ?
+        affine_mv<Gate, true>(table[id], input, col, lane) :
+        affine_mv<Gate, false>(table[id], input, col, lane);
+    if (lane == 0) out[slot * (Gate ? width : hidden) + col] = result;
+}
+
+kernel void moe_affine_gate_up(device const AffineExpert *table [[buffer(0)]],
+                               device const uint *indices [[buffer(1)]],
+                               device const float *input [[buffer(2)]],
+                               device float *out [[buffer(3)]],
+                               constant uint &mtp [[buffer(4)]],
+                               uint3 group [[threadgroup_position_in_grid]],
+                               uint tid [[thread_index_in_threadgroup]]) {
+    affine_direct<true>(table, indices, input, out, mtp, group, tid);
+}
+
+kernel void moe_affine_down(device const AffineExpert *table [[buffer(0)]],
+                            device const uint *indices [[buffer(1)]],
+                            device const float *input [[buffer(2)]],
+                            device float *out [[buffer(3)]],
+                            constant uint &mtp [[buffer(4)]],
+                            uint3 group [[threadgroup_position_in_grid]],
+                            uint tid [[thread_index_in_threadgroup]]) {
+    affine_direct<false>(table, indices, input, out, mtp, group, tid);
+}
+
 // 同一专家的路由位置按输入顺序排成块，保留原位置供下投影和最终加权使用。
 kernel void moe_group(device const uint *indices [[buffer(0)]],
                       device atomic_uint *tile_count [[buffer(1)]],
@@ -230,6 +340,12 @@ kernel void moe_group(device const uint *indices [[buffer(0)]],
 }
 
 // Apple GPU 的 8×8 矩阵按硬件分片分配给 32 个线程，每个线程取相邻两列。
+inline uint2 matrix_coordinates(uint lane) {
+    uint row = ((lane & 16) >> 2) + ((lane & 4) >> 1) + ((lane & 2) >> 1);
+    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    return uint2(row, col);
+}
+
 template<bool Gate, bool Shared, uint M>
 inline void project_tile(device const Expert *table, device const Tile *tiles, uint block, uint count,
                          device const float *input, device float *out, uint start, uint lane) {
@@ -238,8 +354,8 @@ inline void project_tile(device const Expert *table, device const Tile *tiles, u
     constexpr uint projections = Gate ? 2 : 1;
     constexpr uint columns = 4 / projections;
     device const Expert &expert = table[Shared ? experts : tiles[block].id];
-    uint row = ((lane & 16) >> 2) + ((lane & 4) >> 1) + ((lane & 2) >> 1);
-    uint col = ((lane & 8) >> 1) + ((lane & 1) << 1);
+    uint2 coord = matrix_coordinates(lane);
+    uint row = coord.x, col = coord.y;
     uint pos[M];
     simdgroup_float8x8 acc[projections][M][columns];
     for (uint m = 0; m < M; ++m) {
@@ -358,6 +474,132 @@ kernel void moe_group_down(device const Expert *table [[buffer(0)]],
                            uint lane [[thread_index_in_simdgroup]]) {
     grouped<false>(table, tile_count, tiles, input, out, rows, group, lane);
 }
+
+// W × Xᵀ。将同一组 64 个输入分两次送入 SIMD，每次处理 32 个。
+// 一个线程按列读取一个打包字，按行读取四个激活。第 i 轮选这个字的
+// 第 i 和 i+4 个四位数，输入通道的顺序同步变成 i, i+4, …, i+28。
+template<bool Gate, uint Cols, uint Rows>
+inline void affine_tile(device const AffineExpert &expert, device const Tile *tiles,
+                        bool shared, uint block, uint count, device const float4 *input,
+                        device float *out, uint start, uint lane) {
+    constexpr uint K = Gate ? hidden : width;
+    constexpr uint N = Gate ? width : hidden;
+    constexpr uint projections = Gate ? 2 : 1;
+    constexpr uint groups = K / 64;
+    uint2 coord = matrix_coordinates(lane);
+    uint first = start + coord.x;
+    uint pos[Rows][2], source[Rows][2];
+    simdgroup_float8x8 acc[projections][Cols][Rows];
+    for (uint m = 0; m < Rows; ++m) {
+        for (uint i = 0; i < 2; ++i) {
+            uint r = min(m * 8 + coord.y + i, count - 1);
+            pos[m][i] = shared ? (block * tile_rows + r) * slots + topk :
+                                 tiles[block].positions[r];
+            uint row = Gate ? pos[m][i] / slots : pos[m][i];
+            source[m][i] = row * (K / 4) + coord.x;
+        }
+        for (uint p = 0; p < projections; ++p)
+            for (uint j = 0; j < Cols; ++j)
+                acc[p][j][m] = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    }
+    for (uint g = 0; g < groups; ++g) {
+        float scale[projections][Cols], bias[projections][Cols];
+        for (uint p = 0; p < projections; ++p) {
+            device const auto &proj = Gate ? (p ? expert.up : expert.gate) : expert.down;
+            for (uint j = 0; j < Cols; ++j) {
+                uint id = (first + j * 8) * groups + g;
+                scale[p][j] = load_coefficient(proj.scales, id);
+                bias[p][j] = load_coefficient(proj.biases, id);
+            }
+        }
+        #pragma unroll
+        for (uint half_group = 0; half_group < 2; ++half_group) {
+            uint words[projections][Cols];
+            for (uint p = 0; p < projections; ++p) {
+                device const auto &proj = Gate ? (p ? expert.up : expert.gate) : expert.down;
+                for (uint j = 0; j < Cols; ++j) {
+                    uint id = (first + j * 8) * groups + g;
+                    uint index = id * 8 + half_group * 4 + coord.y / 2;
+                    words[p][j] = as_type<uint>(uchar4(proj.words[index]));
+                }
+            }
+            float4 x[Rows][2];
+            for (uint m = 0; m < Rows; ++m)
+                for (uint i = 0; i < 2; ++i)
+                    x[m][i] = input[source[m][i] + g * 16 + half_group * 8];
+            #pragma unroll
+            for (uint i = 0; i < 4; ++i) {
+                simdgroup_float8x8 a[Rows];
+                for (uint m = 0; m < Rows; ++m) {
+                    a[m].thread_elements()[0] = x[m][0][i];
+                    a[m].thread_elements()[1] = x[m][1][i];
+                }
+                for (uint p = 0; p < projections; ++p) {
+                    for (uint j = 0; j < Cols; ++j) {
+                        uint2 bits = uint2(words[p][j]) >> uint2(4 * i, 4 * (i + 4));
+                        float2 values = fma(float2(bits & 15u), scale[p][j], bias[p][j]);
+                        simdgroup_float8x8 w;
+                        w.thread_elements()[0] = values.x;
+                        w.thread_elements()[1] = values.y;
+                        for (uint m = 0; m < Rows; ++m)
+                            simdgroup_multiply_accumulate(acc[p][j][m], w, a[m], acc[p][j][m]);
+                    }
+                }
+            }
+        }
+    }
+    for (uint m = 0; m < Rows; ++m) {
+        for (uint j = 0; j < Cols; ++j) {
+            for (uint i = 0; i < 2; ++i) {
+                if (m * 8 + coord.y + i >= count) continue;
+                float y = acc[0][j][m].thread_elements()[i];
+                if (Gate) y = gated(y, acc[1][j][m].thread_elements()[i]);
+                out[pos[m][i] * N + first + j * 8] = y;
+            }
+        }
+    }
+}
+
+template<bool Gate, uint Cols>
+kernel void affine_experts(device const AffineExpert *table [[buffer(0)]],
+                           device const uint *tile_count [[buffer(1)]],
+                           device const Tile *tiles [[buffer(2)]],
+                           device const float4 *input [[buffer(3)]],
+                           device float *out [[buffer(4)]],
+                           constant uint &rows [[buffer(5)]],
+                           uint2 group [[threadgroup_position_in_grid]],
+                           uint lane [[thread_index_in_simdgroup]]) {
+    uint shared_tiles = (rows + tile_rows - 1) / tile_rows;
+    bool shared = group.y < shared_tiles;
+    uint block = shared ? group.y : group.y - shared_tiles;
+    if (!shared && block >= *tile_count) return;
+    uint count = shared ? min(tile_rows, rows - block * tile_rows) : tiles[block].count;
+    uint id = shared ? experts : tiles[block].id;
+    uint start = group.x * Cols * 8;
+    if (!shared && count == 1) {
+        uint pos = tiles[block].positions[0];
+        uint offset = Gate ? pos / slots * hidden : pos * width;
+        device const float *x = (device const float *)input + offset;
+        #pragma clang loop unroll(disable)
+        for (uint col = start; col < start + Cols * 8; ++col) {
+            float y = affine_mv<Gate, false>(table[id], x, col, lane);
+            if (lane == 0) out[pos * (Gate ? width : hidden) + col] = y;
+        }
+    } else if (count <= 8) {
+        affine_tile<Gate, Cols, 1>(table[id], tiles, shared, block, count, input, out, start, lane);
+    } else {
+        affine_tile<Gate, Cols, 2>(table[id], tiles, shared, block, count, input, out, start, lane);
+    }
+}
+
+#define AFFINE_EXPERTS(NAME, GATE, COLS) \
+    template [[host_name(NAME)]] kernel void affine_experts<GATE, COLS>( \
+        device const AffineExpert *, device const uint *, device const Tile *, \
+        device const float4 *, device float *, constant uint &, uint2, uint);
+AFFINE_EXPERTS("moe_affine_short_gate_up", true, 1)
+AFFINE_EXPERTS("moe_affine_short_down", false, 2)
+AFFINE_EXPERTS("moe_affine_group_gate_up", true, 2)
+AFFINE_EXPERTS("moe_affine_group_down", false, 4)
 
 kernel void moe_combine(device const float *weights [[buffer(0)]],
                         device const float *shared_weights [[buffer(1)]],

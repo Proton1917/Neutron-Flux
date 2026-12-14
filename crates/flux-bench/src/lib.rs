@@ -1,12 +1,33 @@
+mod full;
 pub mod memory;
 pub mod ple;
 mod prompt;
 
+pub use full::full;
 pub use prompt::{continuation, prefix};
 
+use anyhow::Result;
 use flux_core::Usage;
+use flux_metal::Gpu;
+use flux_models::{Architecture, ModelInfo, tokenizer::Tokenizer};
 use flux_runtime::Metrics;
 use serde_json::{Value, json};
+use std::path::Path;
+
+pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
+    let tokenizer = Tokenizer::open(root)?;
+    match ModelInfo::open(root)?.architecture {
+        Architecture::Qwen4Moe => {
+            let model = flux_models::qwen4::Model::open(root)?;
+            if ple_only {
+                ple::bench(&model, &tokenizer)
+            } else {
+                let text = include_str!("../../flux-runtime/src/cache.rs");
+                Gpu::new()?.benchmark(&model, &tokenizer.encode_ordinary(text))
+            }
+        }
+    }
+}
 
 pub fn summary(m: &Metrics, usage: &Usage) -> Value {
     let new_input = usage.prompt_tokens - usage.cached_tokens;
@@ -26,6 +47,7 @@ pub fn summary(m: &Metrics, usage: &Usage) -> Value {
         "prefill_tps":(new_input>0 && m.prefill_seconds>0.0).then(|| new_input as f64/m.prefill_seconds),
         "decode_tps":(duration>0.0).then(|| (m.output_tokens-1) as f64/duration),
         "total_s":m.elapsed_seconds,"gpu_s":m.gpu_seconds,"metal_bytes":m.allocated_bytes,
+        "resident_expert_layers": m.resident_expert_layers, "plain_steps": m.plain_steps,
         "p95_token_ms":intervals.get((intervals.len()*95).div_ceil(100).saturating_sub(1)),
         "tokens_per_round": (m.rounds>0).then(|| 1.0 + m.accepted as f64 / m.rounds as f64),
         "drafted":m.drafted,"accepted":m.accepted,"rounds":m.rounds,

@@ -1,7 +1,7 @@
 use crate::KvFormat;
 use crate::device::{Buffer, Encoder, Gpu};
 use anyhow::{Result, ensure};
-use std::sync::Arc;
+use std::rc::Rc;
 
 const ATTENTION_HEADS: usize = 16;
 const KV_HEADS: usize = 2;
@@ -16,10 +16,11 @@ const SIMDGROUP_SIZE: usize = 32;
 const SIMDGROUPS_PER_TILE: usize = 8;
 const TILE_THREADS: usize = SIMDGROUP_SIZE * SIMDGROUPS_PER_TILE;
 const SCORE_TILE_ROWS: usize = 64;
-const SPLIT_ROWS: usize = 8;
+const SPLIT_ROWS: usize = 3;
 const SPLIT_TOKENS: usize = 128;
 const PARTIAL_STRIDE: usize = 260;
 const MAX_ATTENDED: usize = GROUP_BUDGET * GROUP_TOKENS + GROUP_TOKENS - 1;
+const ATTENTION_PITCH: usize = MAX_ATTENDED.next_multiple_of(32);
 const MAX_SPLITS: usize = MAX_ATTENDED.div_ceil(SPLIT_TOKENS);
 const INDEX_BYTES_PER_GROUP: usize = INDEX_DIM * size_of::<u16>();
 const HISTORY_BYTES: usize = HISTORY_TOKENS * INDEX_DIM * size_of::<f32>();
@@ -29,9 +30,9 @@ pub(crate) struct AttentionState {
     context: usize,
     format: KvFormat,
     len: usize,
-    pages: Vec<Arc<Buffer>>,
+    pages: Vec<Rc<Buffer>>,
     page_table: Buffer,
-    history: Arc<Buffer>,
+    history: Rc<Buffer>,
     history_start: usize,
 }
 
@@ -49,7 +50,8 @@ impl AttentionScratch {
     pub(crate) fn new(gpu: &Gpu, rows: usize, context: usize) -> Result<Self> {
         ensure!((1..=context).contains(&rows), "无效的注意力分块长度");
         let group_capacity = context / GROUP_TOKENS;
-        let score_rows = rows.min(SCORE_TILE_ROWS);
+        let padded = rows.next_multiple_of(8);
+        let score_rows = padded.min(SCORE_TILE_ROWS);
         let score_elements = if group_capacity > GROUP_BUDGET {
             score_rows * group_capacity
         } else {
@@ -59,14 +61,13 @@ impl AttentionScratch {
             rows,
             group_capacity,
             query: gpu.alloc(rows * ATTENTION_HEADS * HEAD_DIM * size_of::<f32>())?,
-            index_query: gpu.alloc(rows * INDEX_HEADS * INDEX_DIM * size_of::<f32>())?,
+            index_query: gpu.alloc(padded * INDEX_HEADS * INDEX_DIM * size_of::<f32>())?,
             scores: gpu.alloc(score_elements * size_of::<u32>())?,
             selected: gpu.alloc(rows * GROUP_BUDGET * size_of::<u32>())?,
             partial: gpu.alloc(
-                rows.min(SPLIT_ROWS)
+                (rows.min(SPLIT_ROWS) * MAX_SPLITS * PARTIAL_STRIDE)
+                    .max(score_rows * ATTENTION_PITCH)
                     * ATTENTION_HEADS
-                    * MAX_SPLITS
-                    * PARTIAL_STRIDE
                     * size_of::<f32>(),
             )?,
         })
@@ -91,7 +92,7 @@ impl AttentionState {
             len: 0,
             pages: Vec::new(),
             page_table: gpu.alloc(size_of::<u64>())?,
-            history: Arc::new(gpu.alloc(HISTORY_BYTES)?),
+            history: Rc::new(gpu.alloc(HISTORY_BYTES)?),
             history_start: 0,
         })
     }
@@ -104,7 +105,7 @@ impl AttentionState {
         ensure!(len <= self.len, "注意力截断位置超过缓存长度");
         let group_start = len / GROUP_TOKENS * GROUP_TOKENS;
         ensure!(
-            len % GROUP_TOKENS == 0 || group_start >= self.history_start,
+            len.is_multiple_of(GROUP_TOKENS) || group_start >= self.history_start,
             "截断位置的 QSA 尾组已超出保留范围"
         );
         self.pages.truncate(len.div_ceil(PAGE_TOKENS));
@@ -122,12 +123,11 @@ impl AttentionState {
         let end = pos + count;
         let page_count = end.div_ceil(PAGE_TOKENS);
         let page_slot = pos % PAGE_TOKENS;
-        let copy_last_page =
-            page_slot != 0 && Arc::strong_count(&self.pages[pos / PAGE_TOKENS]) > 1;
-        let history = if Arc::strong_count(&self.history) > 1 {
+        let copy_last_page = page_slot != 0 && Rc::strong_count(&self.pages[pos / PAGE_TOKENS]) > 1;
+        let history = if Rc::strong_count(&self.history) > 1 {
             let copy = gpu.alloc(HISTORY_BYTES)?;
             copy.copy_from(&self.history, HISTORY_BYTES);
-            Some(Arc::new(copy))
+            Some(Rc::new(copy))
         } else {
             None
         };
@@ -143,10 +143,10 @@ impl AttentionState {
                     page.slice(offset)
                         .copy_from(&prior.slice(offset), index_prefix);
                 }
-                pages[pos / PAGE_TOKENS] = Arc::new(page);
+                pages[pos / PAGE_TOKENS] = Rc::new(page);
             }
             while pages.len() < page_count {
-                pages.push(Arc::new(gpu.alloc(self.page_bytes())?));
+                pages.push(Rc::new(gpu.alloc(self.page_bytes())?));
             }
             let addresses: Vec<_> = pages.iter().map(|page| page.gpu_address()).collect();
             let table = gpu.alloc(addresses.len() * size_of::<u64>())?;
@@ -177,13 +177,16 @@ impl AttentionState {
         k_norm: &Buffer,
         index_q_norm: &Buffer,
         index_k_norm: &Buffer,
-        output: &Buffer,
+        output: Option<&Buffer>,
     ) {
         debug_assert_eq!(pos + count, self.len);
         debug_assert!(count <= scratch.rows && self.len / GROUP_TOKENS <= scratch.group_capacity);
         let quantized = u32::from(self.format == KvFormat::Int8);
-        let append = [pos as u32, quantized];
+        let append = [pos as u32, quantized, u32::from(output.is_none())];
         for (page_index, page) in self.pages.iter().enumerate() {
+            if output.is_none() && page_index < pos / PAGE_TOKENS {
+                continue;
+            }
             enc.use_resource(page, page_index >= pos / PAGE_TOKENS);
         }
         enc.dispatch(
@@ -223,6 +226,7 @@ impl AttentionState {
             SIMDGROUP_SIZE,
         );
 
+        let Some(output) = output else { return };
         for first_row in (0..count).step_by(SCORE_TILE_ROWS) {
             let rows = (count - first_row).min(SCORE_TILE_ROWS);
             let visible = pos + first_row + rows;
@@ -249,12 +253,25 @@ impl AttentionState {
                 quantized,
             ];
             if groups > GROUP_BUDGET {
+                let (kernel, grid, threads) = if rows > SPLIT_ROWS {
+                    (
+                        "attention_index_qk",
+                        [rows.div_ceil(8), groups.div_ceil(128), 1],
+                        128,
+                    )
+                } else {
+                    (
+                        "attention_index_score",
+                        [groups.div_ceil(SIMDGROUPS_PER_TILE), rows, 1],
+                        TILE_THREADS,
+                    )
+                };
                 enc.dispatch(
-                    "attention_index_score",
+                    kernel,
                     &[&scratch.index_query, &self.page_table, &scratch.scores],
                     &tile,
-                    [groups.div_ceil(SIMDGROUPS_PER_TILE), rows, 1],
-                    TILE_THREADS,
+                    grid,
+                    threads,
                 );
                 enc.dispatch(
                     "attention_index_topk",
@@ -263,6 +280,45 @@ impl AttentionState {
                     [rows, 1, 1],
                     TILE_THREADS,
                 );
+            }
+            if count > SPLIT_ROWS {
+                let (score, value) = match self.format {
+                    KvFormat::Bf16 => ("sparse_score_bf16", "sparse_value_bf16"),
+                    KvFormat::Int8 => ("sparse_score_int8", "sparse_value_int8"),
+                };
+                enc.dispatch(
+                    score,
+                    &[
+                        &scratch.query,
+                        &self.page_table,
+                        &scratch.selected,
+                        &scratch.partial,
+                    ],
+                    &tile,
+                    [visible.min(MAX_ATTENDED).div_ceil(32), KV_HEADS, rows],
+                    SIMDGROUP_SIZE,
+                );
+                enc.dispatch(
+                    "sparse_softmax",
+                    &[&scratch.partial],
+                    &tile,
+                    [ATTENTION_HEADS, rows, 1],
+                    SIMDGROUP_SIZE,
+                );
+                enc.dispatch(
+                    value,
+                    &[
+                        &scratch.partial,
+                        &self.page_table,
+                        &scratch.selected,
+                        q,
+                        output,
+                    ],
+                    &tile,
+                    [HEAD_DIM / 64, KV_HEADS, rows],
+                    SIMDGROUP_SIZE,
+                );
+                continue;
             }
             enc.dispatch(
                 "attention_apply",

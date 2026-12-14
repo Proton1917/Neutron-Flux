@@ -80,6 +80,16 @@ kernel void hc_inject(device float4 *x [[buffer(0)]],
     }
 }
 
+kernel void ple_affine_unpack(device const uchar *bytes [[buffer(0)]],
+                              device float2 *output [[buffer(1)]],
+                              uint i [[thread_position_in_grid]]) {
+    device const uchar *row = bytes + (i / 64) * 80;
+    device const bfloat *meta = (device const bfloat *)(row + 64);
+    uint group = (i % 64) / 32;
+    uint word = row[i % 64];
+    output[i] = float2(word & 15, word >> 4) * float(meta[group]) + float(meta[2 + group]);
+}
+
 kernel void ple_unpack(device const uchar *bytes [[buffer(0)]],
                         device float *output [[buffer(1)]],
                         uint i [[thread_position_in_grid]]) {
@@ -157,6 +167,12 @@ kernel void save_history(device const float4 *x [[buffer(0)]],
 }
 
 // MTP 在投影前对整个四分支向量归一化，主干的 HC 在各分支内部归一化。
+kernel void mtp_remember(device const float4 *source [[buffer(0)]],
+                         device float4 *previous [[buffer(1)]],
+                         uint i [[thread_position_in_grid]]) {
+    previous[i] = source[i];
+}
+
 kernel void mtp_prepare(device const bfloat4 *embedding [[buffer(0)]],
                         device const float4 *prior [[buffer(1)]],
                         device const float4 *streams_in [[buffer(2)]],

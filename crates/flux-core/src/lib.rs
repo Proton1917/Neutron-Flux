@@ -40,6 +40,8 @@ pub enum ToolChoice {
 #[derive(Clone, Debug)]
 pub struct GenerateRequest {
     pub messages: Vec<Value>,
+    /// 将提示和结果都视为原始 token 序列，控制符也作为续写内容保留。
+    pub raw_completion: bool,
     pub tools: Vec<Value>,
     pub tool_choice: ToolChoice,
     pub parallel_tool_calls: bool,
@@ -54,6 +56,7 @@ impl Default for GenerateRequest {
     fn default() -> Self {
         Self {
             messages: Vec::new(),
+            raw_completion: false,
             tools: Vec::new(),
             tool_choice: ToolChoice::Auto,
             parallel_tool_calls: true,

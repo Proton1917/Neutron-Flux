@@ -1,5 +1,7 @@
 mod cache;
 mod direct;
+#[cfg(test)]
+mod mlx_test;
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -12,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, ensure};
 use half::f16;
-use memmap2::{Mmap, MmapOptions};
+use memmap2::{Advice, Mmap, MmapOptions};
 
 use self::cache::RowCache;
 use self::direct::DirectReads;
@@ -23,13 +25,24 @@ pub const ROWS_PER_TOKEN: usize = 16;
 pub const BYTES_PER_TOKEN: usize = ROWS_PER_TOKEN * ROW_BYTES;
 pub const DEFAULT_PLE_CACHE_BYTES: usize = 512 * 1024 * 1024;
 const HEADS_PER_NGRAM: usize = ROWS_PER_TOKEN / 2;
-const MAX_ROWS_PER_READ: usize = 1024 * 1024 / ROW_BYTES;
+const MAX_READ_BYTES: usize = 1024 * 1024;
+const MLX_QUANT_BYTES: usize = ROW_FEATURES / 2;
+const MLX_PAIR_BYTES: usize = 2 * size_of::<u16>();
+/// MLX 磁盘上每行的权重、比例和偏置总字节数。设备输入步长为 ROW_BYTES。
+pub const MLX_ROW_BYTES: usize = MLX_QUANT_BYTES + 2 * MLX_PAIR_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct PlePart {
     pub path: PathBuf,
     pub offset: u64,
     pub rows: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct MlxPart {
+    pub weights: PlePart,
+    pub scales: PlePart,
+    pub biases: PlePart,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -177,36 +190,45 @@ impl PleStore {
         mode: PleMode,
         cache_bytes: usize,
     ) -> Result<Self> {
-        let storage = Arc::new(Storage::open(parts, mode)?);
+        let packed = parts.into_iter().map(|part| (part, None));
+        let storage = Storage::open(packed, ROW_BYTES, mode)?;
+        Self::start(storage, lookup, mode, cache_bytes)
+    }
+
+    /// MLX G64 的三组张量分别定位。上传时依次放入权重、比例、偏置和八个零字节。
+    pub fn open_mlx(
+        parts: Vec<MlxPart>,
+        lookup: PleLookup,
+        mode: PleMode,
+        cache_bytes: usize,
+    ) -> Result<Self> {
+        let storage = Storage::open_mlx(parts, mode)?;
+        Self::start(storage, lookup, mode, cache_bytes)
+    }
+
+    fn start(
+        storage: Storage,
+        lookup: PleLookup,
+        mode: PleMode,
+        cache_bytes: usize,
+    ) -> Result<Self> {
         ensure!(
             storage.rows >= lookup.table_rows,
             "PLE file ranges contain {} rows, lookup requires {}",
             storage.rows,
             lookup.table_rows
         );
-        let cache = RowCache::new(cache_bytes, storage.rows as usize);
-        let parallel = match mode {
-            PleMode::Direct => Some(DirectReads::new(&storage)?),
-            PleMode::Mmap => None,
-        };
+        let mut reader = Reader::new(storage, lookup.clone(), mode, cache_bytes)?;
         let mut state = PleStats {
-            cache_capacity_bytes: cache.capacity_bytes(),
+            cache_capacity_bytes: reader.cache.capacity_bytes(),
             ..PleStats::default()
         };
         let stats = Arc::new(Mutex::new(state));
         let worker_stats = Arc::clone(&stats);
-        let worker_lookup = lookup.clone();
         let (sender, receiver) = mpsc::sync_channel::<Request>(2);
         let thread = thread::Builder::new()
             .name("flux-ple-io".into())
             .spawn(move || {
-                let mut reader = Reader {
-                    lookup: worker_lookup,
-                    storage,
-                    cache,
-                    scratch: Vec::new(),
-                    parallel,
-                };
                 while let Ok(Request { query, reply }) = receiver.recv() {
                     let start = Instant::now();
                     state.requests += 1;
@@ -237,7 +259,7 @@ impl PleStore {
         })
     }
 
-    /// 读取指定逻辑行，按调用者给出的次序返回原始字节。
+    /// 读取指定逻辑行，按调用者给出的次序返回设备输入字节。
     pub fn read_rows(&self, rows: &[u32]) -> Result<Pending> {
         self.enqueue(Query::Rows(rows.to_vec()))
     }
@@ -283,12 +305,59 @@ struct Storage {
     files: Vec<Shard>,
     ranges: Vec<PartRange>,
     rows: u32,
+    stride: usize,
 }
 
 struct PartRange {
     start: u32,
     file_index: usize,
     offset: u64,
+    affine: Option<[Mmap; 2]>,
+}
+
+#[derive(Clone, Copy)]
+struct Location {
+    file_index: usize,
+    offset: u64,
+    part: usize,
+}
+
+impl PlePart {
+    fn check_range(&self, rows: u32, stride: usize, file_len: u64) -> Result<()> {
+        ensure!(
+            self.rows == rows as usize,
+            "inconsistent PLE row count in {}",
+            self.path.display()
+        );
+        let end = self
+            .offset
+            .checked_add(u64::from(rows) * stride as u64)
+            .context("PLE part offset overflow")?;
+        ensure!(
+            end <= file_len,
+            "PLE part at {} extends past {}",
+            self.offset,
+            self.path.display()
+        );
+        Ok(())
+    }
+
+    fn map_pairs(&self, rows: u32) -> Result<Mmap> {
+        // 比例和偏置按张量范围只读映射。量化权重单独打开，沿用 Direct 或 Mmap 策略。
+        let file = File::open(&self.path)
+            .with_context(|| format!("open PLE coefficients {}", self.path.display()))?;
+        self.check_range(rows, MLX_PAIR_BYTES, file.metadata()?.len())?;
+        // SAFETY: 范围已按分片大小验证，运行期间原始权重以只读方式保留。
+        let map = unsafe {
+            MmapOptions::new()
+                .offset(self.offset)
+                .len(self.rows * MLX_PAIR_BYTES)
+                .map(&file)
+        }
+        .with_context(|| format!("map PLE coefficients {}", self.path.display()))?;
+        map.advise(Advice::Random)?;
+        Ok(map)
+    }
 }
 
 struct Shard {
@@ -303,38 +372,47 @@ enum Backing {
 }
 
 impl Storage {
-    fn open(parts: Vec<PlePart>, mode: PleMode) -> Result<Self> {
+    fn open_mlx(parts: Vec<MlxPart>, mode: PleMode) -> Result<Self> {
+        let planes = parts
+            .into_iter()
+            .map(|part| (part.weights, Some([part.scales, part.biases])));
+        Self::open(planes, MLX_QUANT_BYTES, mode)
+    }
+
+    fn open(
+        parts: impl ExactSizeIterator<Item = (PlePart, Option<[PlePart; 2]>)>,
+        stride: usize,
+        mode: PleMode,
+    ) -> Result<Self> {
         let mut files = Vec::new();
         let mut indices = HashMap::new();
         let mut ranges = Vec::with_capacity(parts.len());
         let mut rows = 0u32;
-        for part in parts {
+        for (part, planes) in parts {
             let file_index = match indices.get(&part.path) {
                 Some(&file_index) => file_index,
                 None => {
                     let file_index = files.len();
                     files.push(Shard::open(&part.path, mode)?);
-                    indices.insert(part.path, file_index);
+                    indices.insert(part.path.clone(), file_index);
                     file_index
                 }
             };
             let file = &files[file_index];
             let part_rows = u32::try_from(part.rows).context("PLE part exceeds u32 row index")?;
             ensure!(part_rows > 0, "empty PLE part in {}", file.path.display());
-            let end = part
-                .offset
-                .checked_add(u64::from(part_rows) * ROW_BYTES as u64)
-                .context("PLE part offset overflow")?;
-            ensure!(
-                end <= file.len,
-                "PLE part at {} extends past {}",
-                part.offset,
-                file.path.display()
-            );
+            part.check_range(part_rows, stride, file.len)?;
+            let affine = match planes {
+                Some([scales, biases]) => {
+                    Some([scales.map_pairs(part_rows)?, biases.map_pairs(part_rows)?])
+                }
+                None => None,
+            };
             ranges.push(PartRange {
                 start: rows,
                 file_index,
                 offset: part.offset,
+                affine,
             });
             rows = rows
                 .checked_add(part_rows)
@@ -344,15 +422,38 @@ impl Storage {
             files,
             ranges,
             rows,
+            stride,
         })
     }
 
-    fn location(&self, row: u32) -> (usize, u64) {
-        let range = &self.ranges[self.ranges.partition_point(|range| range.start <= row) - 1];
-        (
-            range.file_index,
-            range.offset + u64::from(row - range.start) * ROW_BYTES as u64,
-        )
+    fn location(&self, row: u32) -> Location {
+        let part = self.ranges.partition_point(|range| range.start <= row) - 1;
+        let range = &self.ranges[part];
+        Location {
+            file_index: range.file_index,
+            offset: range.offset + u64::from(row - range.start) * self.stride as u64,
+            part,
+        }
+    }
+
+    fn pack(&self, location: Location, data: &[u8], row: &mut [u8; ROW_BYTES]) {
+        row[..self.stride].copy_from_slice(data);
+        let part = &self.ranges[location.part];
+        if let Some([scales, biases]) = &part.affine {
+            let index = (location.offset - part.offset) as usize / MLX_QUANT_BYTES;
+            let range = index * MLX_PAIR_BYTES..(index + 1) * MLX_PAIR_BYTES;
+            let bias_start = MLX_QUANT_BYTES + MLX_PAIR_BYTES;
+            row[MLX_QUANT_BYTES..bias_start].copy_from_slice(&scales[range.clone()]);
+            row[bias_start..MLX_ROW_BYTES].copy_from_slice(&biases[range]);
+            row[MLX_ROW_BYTES..].fill(0);
+        }
+    }
+
+    fn count_coefficients(&self, count: usize, stats: &mut PleStats) {
+        if self.stride == MLX_QUANT_BYTES {
+            stats.storage_reads += 2 * count as u64;
+            stats.storage_bytes += (2 * count * MLX_PAIR_BYTES) as u64;
+        }
     }
 }
 
@@ -425,11 +526,26 @@ struct Reader {
 
 struct Miss<'a> {
     requests: &'a [(u32, usize)],
-    file_index: usize,
-    offset: u64,
+    location: Location,
 }
 
 impl Reader {
+    fn new(storage: Storage, lookup: PleLookup, mode: PleMode, cache_bytes: usize) -> Result<Self> {
+        let storage = Arc::new(storage);
+        let cache = RowCache::new(cache_bytes, storage.rows as usize);
+        let parallel = match mode {
+            PleMode::Direct => Some(DirectReads::new(&storage)?),
+            PleMode::Mmap => None,
+        };
+        Ok(Self {
+            lookup,
+            storage,
+            cache,
+            scratch: Vec::new(),
+            parallel,
+        })
+    }
+
     fn read(&mut self, query: Query, stats: &mut PleStats) -> Result<Vec<u8>> {
         let mut requests: Vec<(u32, usize)> = match query {
             Query::Tokens {
@@ -467,16 +583,14 @@ impl Reader {
                 stats.cache_hit_rows += 1;
                 copy_row(&mut output, requests, data);
             } else {
-                let (file_index, offset) = self.storage.location(row);
                 misses.push(Miss {
                     requests,
-                    file_index,
-                    offset,
+                    location: self.storage.location(row),
                 });
             }
         }
         // 同一物理文件内的 tensor 次序可以不同于逻辑分片次序。
-        misses.sort_unstable_by_key(|miss| (miss.file_index, miss.offset));
+        misses.sort_unstable_by_key(|miss| (miss.location.file_index, miss.location.offset));
         if let Some(parallel) = &mut self.parallel
             && misses.len() > 1
         {
@@ -484,31 +598,37 @@ impl Reader {
                 self.cache.insert(miss.requests[0].0, data);
                 copy_row(&mut output, miss.requests, data);
             })?;
+            self.storage.count_coefficients(misses.len(), stats);
             return Ok(output);
         }
         let mut remaining = misses.as_slice();
+        let stride = self.storage.stride;
         while let Some(first) = remaining.first() {
             let rows = 1 + remaining[1..]
                 .iter()
-                .take(MAX_ROWS_PER_READ - 1)
+                .take(MAX_READ_BYTES / stride - 1)
                 .enumerate()
                 .take_while(|(index, miss)| {
-                    miss.file_index == first.file_index
-                        && miss.offset == first.offset + ((*index + 1) * ROW_BYTES) as u64
+                    miss.location.file_index == first.location.file_index
+                        && miss.location.offset
+                            == first.location.offset + ((*index + 1) * stride) as u64
                 })
                 .count();
             let (run, rest) = remaining.split_at(rows);
-            let bytes = rows * ROW_BYTES;
-            let data = self.storage.files[first.file_index].read(
-                first.offset,
+            let bytes = rows * stride;
+            let data = self.storage.files[first.location.file_index].read(
+                first.location.offset,
                 bytes,
                 &mut self.scratch,
             )?;
             stats.storage_reads += 1;
             stats.storage_bytes += bytes as u64;
-            for (miss, data) in run.iter().zip(data.chunks_exact(ROW_BYTES)) {
-                self.cache.insert(miss.requests[0].0, data);
-                copy_row(&mut output, miss.requests, data);
+            self.storage.count_coefficients(rows, stats);
+            let mut row = [0; ROW_BYTES];
+            for (miss, data) in run.iter().zip(data.chunks_exact(stride)) {
+                self.storage.pack(miss.location, data, &mut row);
+                self.cache.insert(miss.requests[0].0, &row);
+                copy_row(&mut output, miss.requests, &row);
             }
             remaining = rest;
         }

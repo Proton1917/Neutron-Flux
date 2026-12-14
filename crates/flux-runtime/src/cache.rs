@@ -156,14 +156,16 @@ impl PrefixCache {
                 None => (model.borrow().new_session()?, Vec::new()),
             };
             let additional = self.reserved.get() + pages * self.page_bytes;
-            while cache.len() > usize::from(cached != 0)
-                && model.borrow().info().allocated_bytes + additional > self.limit
-            {
+            let fits = || -> Result<bool> {
+                let memory = flux_metal::Memory::read()?;
+                Ok(memory.pressure == 1
+                    && additional <= memory.headroom()
+                    && model.borrow().info().allocated_bytes + additional <= self.limit)
+            };
+            while cache.len() > usize::from(cached != 0) && !fits()? {
                 cache.pop_front();
             }
-            if self.reserved.get() == 0
-                || model.borrow().info().allocated_bytes + additional <= self.limit
-            {
+            if fits()? {
                 metrics.queue_seconds = start.duration_since(job.start).as_secs_f64();
                 let reservation = (total_pages - tokens.len() / self.page_tokens) * self.page_bytes;
                 self.reserved.update(|bytes| bytes + reservation);
@@ -175,6 +177,10 @@ impl PrefixCache {
                     owner: self,
                 };
             }
+            anyhow::ensure!(
+                self.reserved.get() != 0,
+                "当前可用内存不足以为请求预留 KV 缓存"
+            );
             drop(session);
             self.released.notified().await;
         };
@@ -204,10 +210,9 @@ impl PrefixCache {
             } else {
                 Output::None
             };
-            let result =
-                model
-                    .borrow_mut()
-                    .forward(&mut active.session, &tokens[offset..end], output)?;
+            let result = model
+                .borrow_mut()
+                .prefill(&mut active.session, tokens, end, output)?;
             metrics.gpu_seconds += result.gpu_seconds;
             offset = end;
             job.check()?;
@@ -225,7 +230,9 @@ impl PrefixCache {
                         cache.pop_front();
                     }
                     let needed = active.session.private_bytes() + future + self.reserved.get();
-                    if model.info().allocated_bytes + needed <= self.limit {
+                    if model.info().allocated_bytes + needed <= self.limit
+                        && needed <= flux_metal::Memory::read()?.headroom()
+                    {
                         cache.push_back(Snapshot {
                             tokens: tokens[..offset].to_vec(),
                             session: model.fork(&active.session)?,

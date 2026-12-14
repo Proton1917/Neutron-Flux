@@ -199,9 +199,11 @@ impl Qwen4 {
             .flatten()
             .map(i64::from)
             .collect();
-        capture.layer = super::PLE_LAYER;
-        capture.layer("ple_ids", &[n, 16], Values::Integers(ple_ids));
-        capture.layer = 0;
+        capture.add(
+            &format!("layers.{}.ple_ids", super::PLE_LAYER),
+            &[n, 16],
+            Values::Integers(ple_ids),
+        );
         let mut session = self.session()?;
         let result = self.forward(
             &mut session,

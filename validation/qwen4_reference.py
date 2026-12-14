@@ -20,6 +20,8 @@ class Checkpoint:
         self.directory = directory
         index = json.loads((directory / "model.safetensors.index.json").read_text())
         self.weight_map = index["weight_map"]
+        self.quantization = json.loads((directory / "config.json").read_text())["quantization_config"]
+        self.mlx = self.quantization.get("mode") == "affine"
         self.files = files
         self.open_shards = {}
 
@@ -31,11 +33,42 @@ class Checkpoint:
             )
         return self.open_shards[name]
 
+    def name(self, key):
+        if self.mlx and key.startswith(TEXT_PREFIX + "."):
+            return "language_model.model." + key[len(TEXT_PREFIX) + 1:]
+        if self.mlx and (key == "lm_head" or key.startswith("lm_head.")):
+            return "language_model." + key
+        return key
+
     def tensor(self, key):
-        return self.shard(key).get_tensor(key)
+        name = self.name(key)
+        base = name.removesuffix(".weight")
+        if self.mlx and name.endswith(".weight") and base + ".scales" in self.weight_map:
+            return self.affine(base, slice(None))
+        values = self.shard(name).get_tensor(name)
+        if self.mlx and name.endswith(".conv1d.weight"):
+            return values.transpose(1, 2)
+        return values
 
     def slice(self, key):
-        return self.shard(key).get_slice(key)
+        name = self.name(key)
+        return self.shard(name).get_slice(name)
+
+    def affine(self, base, rows):
+        base = self.name(base)
+        params = self.quantization.get(base, self.quantization)
+        bits = params["bits"]
+        group = params["group_size"]
+        def select(field):
+            name = base + "." + field
+            return self.shard(name).get_slice(name)[rows]
+
+        packed = select("weight").to(torch.int64)
+        shifts = torch.arange(0, 32, bits, dtype=torch.int64)
+        quantized = ((packed[..., None] >> shifts) & ((1 << bits) - 1)).flatten(-2)
+        scale, bias = select("scales").float(), select("biases").float()
+        dense = quantized.unflatten(-1, (-1, group)).float() * scale[..., None] + bias[..., None]
+        return dense.flatten(-2)
 
 
 def linear(x, weight):
@@ -126,18 +159,22 @@ class Qwen4Reference:
             group_ids.append(mixed[:, None].remainder(sizes[head_slice]) + offsets[head_slice])
         ngram_ids = torch.cat(group_ids, dim=1)
 
-        table = emb + ".ngram_embedding.shard_{}.weight"
-        shard_rows, row_bytes = self.weights.slice(table.format(0)).get_shape()
-        rows = torch.empty((ngram_ids.numel(), row_bytes), dtype=torch.uint8)
+        table = emb + (".ngram_embedding.shards.{}" if self.weights.mlx else ".ngram_embedding.shard_{}")
+        shard_rows, row_bytes = self.weights.slice(table.format(0) + ".weight").get_shape()
+        if self.weights.mlx:
+            rows = torch.empty((ngram_ids.numel(), row_bytes * 8), dtype=torch.float32)
+        else:
+            rows = torch.empty((ngram_ids.numel(), row_bytes), dtype=torch.uint8)
         requests = defaultdict(list)
         for i, row in enumerate(ngram_ids.flatten().tolist()):
             shard, row_in_shard = divmod(row, shard_rows)
             requests[shard].append((i, row_in_shard))
         for shard, request in requests.items():
-            view = self.weights.slice(table.format(shard))
+            name = table.format(shard)
+            view = self.weights.slice(name + ".weight")
             for i, row_in_shard in request:
-                rows[i] = view[row_in_shard]
-        embedding = dequantize_ple(rows, conf["ple_quant_config"]["group_size"])
+                rows[i] = self.weights.affine(name, row_in_shard) if self.weights.mlx else view[row_in_shard]
+        embedding = rows if self.weights.mlx else dequantize_ple(rows, conf["ple_quant_config"]["group_size"])
         embedding = embedding.reshape(len(ids), -1).to(self.dtype)
 
         keys = self.project(embedding, prefix + ".key_proj").reshape_as(streams)
@@ -272,6 +309,10 @@ class Qwen4Reference:
         return output, {"key": k, "value": v, "qsa_indices": indices, **qsa_state}
 
     def expert_linear(self, x, prefix):
+        if self.weights.mlx:
+            layer, rest = prefix.split(".experts.")
+            index, projection = rest.split(".")
+            return linear(x, self.weights.affine(f"{layer}.switch_mlp.{projection}", int(index)))
         qweight = self.weights.tensor(prefix + ".qweight")
         qzeros = self.weights.tensor(prefix + ".qzeros")
         scales = self.weights.tensor(prefix + ".scales")
@@ -307,8 +348,12 @@ class Qwen4Reference:
         }
 
     def forward(self, ids):
-        token_embeddings = self.weights.slice(TEXT_PREFIX + ".embed_tokens.weight")
-        x = torch.stack([token_embeddings[i] for i in ids.tolist()]).to(self.dtype)
+        if self.weights.mlx:
+            gathered = [self.weights.affine(TEXT_PREFIX + ".embed_tokens", i) for i in ids.tolist()]
+            x = torch.stack(gathered).to(torch.bfloat16).to(self.dtype)
+        else:
+            token_embeddings = self.weights.slice(TEXT_PREFIX + ".embed_tokens.weight")
+            x = torch.stack([token_embeddings[i] for i in ids.tolist()]).to(self.dtype)
         streams = x[:, None, :].expand(-1, self.hc_count, -1).contiguous()
         cos, sin = self.rope(len(ids))
         trace = {"input_ids": ids, "input_embeddings": x}
@@ -340,16 +385,19 @@ class Qwen4Reference:
 
         hidden = self.hyper_connection(streams, TEXT_PREFIX + ".hyper_connection_mixer", inject=False)
         lm_head = self.weights.slice("lm_head.weight")
-        logits = torch.cat(
-            [linear(hidden, lm_head[i : i + 4096]) for i in range(0, lm_head.get_shape()[0], 4096)], dim=-1
-        )
+        blocks = []
+        for i in range(0, lm_head.get_shape()[0], 4096):
+            rows = slice(i, i + 4096)
+            weight = self.weights.affine("lm_head", rows) if self.weights.mlx else lm_head[rows]
+            blocks.append(linear(hidden, weight))
+        logits = torch.cat(blocks, dim=-1)
         trace.update(last_hidden=hidden, logits=logits)
         return trace
 
 
 @torch.inference_mode()
 def main():
-    parser = argparse.ArgumentParser(description="使用本机 Qwen4 AutoRound 权重计算文本参考输出")
+    parser = argparse.ArgumentParser(description="使用本机 Qwen4 AutoRound 或 MLX 权重计算文本参考输出")
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--tokens", type=int, nargs="+", required=True)
     parser.add_argument("--out", type=Path, required=True)
