@@ -1,5 +1,11 @@
 # Qwen4 文本前向参考计算
 
+在安装好 Rust 和 Metal 工具链的 Mac 上，可直接用真实 MLX MoE 权重检查单步计算、分块验证和部分提交。该检查比较每一行的全部 logits。
+
+```sh
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test verify -- --ignored
+```
+
 `qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 或 MLX 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Neutron Flux 运行时由 Rust 和 Metal 实现。
 
 ```sh
@@ -43,3 +49,25 @@ python -B validation/compare_qwen4_traces.py \
 ```
 
 模型计算语义来自 Transformers 的 Qwen4-MoE 实现，PLE 行反量化来自同一检查点发布的加载器。 [Qwen4-MoE 源码](https://github.com/huggingface/transformers/blob/2b15259ebc1d85032c9b0e8b80a18e71e7199dcc/src/transformers/models/qwen4_moe/modeling_qwen4_moe.py) · [INT4 PLE 加载器](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-INT4PLE-G32/blob/7bf468bc8df3e49adc741a2d6cd613205e55f68b/qwen4_exp_int4_ple.py#L1055)
+
+## 实际服务与长文档
+
+在仓库根目录运行。服务使用本机 Qwen4 权重，`CORPUS` 指向[基准语料](../docs/BENCHMARKS.md)。客户端依赖 OpenAI Python SDK、HTTPX 和 Hugging Face Tokenizers。长文验证会把三段来自本仓库的真实文本放在给定语料的开头、中部和末尾。
+
+```sh
+nflux serve --model "$MODEL" --context-length 262144 --decode mtp --kv int8 --stats
+```
+
+在另一个终端依次运行下列命令。客户端会实际调用工具、回传结果并核对用量。两次长文验证采用不同的服务输入，都会产生预填充开销。
+
+```sh
+python -B validation/openai_sdk.py
+python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS"
+python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS" --pro
+```
+
+普通模式检查三处独立检索、两路并发共享、函数工具、断流后恢复、跨段联合提取和 `previous_response_id` 续答。Pro 模式要求两条探索路线和一次汇总的总输入量达到三份文档的规模，且至少复用一份文档的 token。实际共享量来自响应的 Usage 字段。
+
+## 稠密 Llama
+
+`llama_reference.py` 读取本地 MLX 仿射张量，用 PyTorch 在 CPU 上展开权重并加载到 Transformers 的 `LlamaForCausalLM`。它检查原生对话编码、英文回答与 Python 续写，依赖 PyTorch、Safetensors、Transformers 和已构建的 `nflux`。详见[已验证配置](../docs/LLAMA.md)。

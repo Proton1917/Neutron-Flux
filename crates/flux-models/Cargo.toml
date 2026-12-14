@@ -20,5 +20,7 @@ bytemuck.workspace = true
 base64 = "0.22"
 regex = "1"
 tiktoken-rs = "0.12"
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"] }
+minijinja = { version = "2.24", features = ["json", "loop_controls"] }
 rustc-hash = "2"
 ryu = "1"

@@ -27,6 +27,17 @@ kernel void embed_streams(device const bfloat4 *weights [[buffer(0)]],
     }
 }
 
+inline void normalize_branch(float4 a, float4 b, device const bfloat4 *weight,
+                             device float4 *output, uint branch, uint tid, uint lane,
+                             uint sg, threadgroup float *scratch) {
+    uint i = branch * 512 + tid;
+    uint w = (branch % 4) * 512 + tid;
+    float sum = streams::reduce_sum(dot(a, a) + dot(b, b), scratch, lane, sg);
+    float inv = rsqrt(sum * (1.0f / 2048.0f) + 1e-6f);
+    output[i] = a * inv * (1.0f + float4(weight[w]));
+    output[i + 256] = b * inv * (1.0f + float4(weight[w + 256]));
+}
+
 kernel void hc_rms(device const float4 *input [[buffer(0)]],
                    device const bfloat4 *weight [[buffer(1)]],
                    device float4 *output [[buffer(2)]],
@@ -36,12 +47,28 @@ kernel void hc_rms(device const float4 *input [[buffer(0)]],
                    uint sg [[simdgroup_index_in_threadgroup]]) {
     threadgroup float scratch[8];
     uint i = branch * 512 + tid;
-    uint w = (branch % 4) * 512 + tid;
-    float4 a = input[i], b = input[i + 256];
-    float sum = streams::reduce_sum(dot(a, a) + dot(b, b), scratch, lane, sg);
-    float inv = rsqrt(sum * (1.0f / 2048.0f) + 1e-6f);
-    output[i] = a * inv * (1.0f + float4(weight[w]));
-    output[i + 256] = b * inv * (1.0f + float4(weight[w + 256]));
+    normalize_branch(input[i], input[i+256], weight, output, branch, tid, lane, sg, scratch);
+}
+
+// 残差更新后立即按分支归一化，省去下一层重新读取四路残差。
+kernel void hc_residual_rms(device float4 *x [[buffer(0)]],
+                            device const bfloat4 *weight [[buffer(1)]],
+                            device float4 *output [[buffer(2)]],
+                            device const float4 *block [[buffer(3)]],
+                            device const float *gate [[buffer(4)]],
+                            uint branch [[threadgroup_position_in_grid]],
+                            uint tid [[thread_position_in_threadgroup]],
+                            uint lane [[thread_index_in_simdgroup]],
+                            uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    uint i = branch * 512 + tid;
+    uint j = (branch / 4) * 512 + tid;
+    float gain = 2.0f * (1.0f / (1.0f + exp(-gate[branch] * .25f)));
+    float4 a = fma(block[j], gain, x[i]);
+    float4 b = fma(block[j + 256], gain, x[i + 256]);
+    x[i] = a;
+    x[i+256] = b;
+    normalize_branch(a, b, weight, output, branch, tid, lane, sg, scratch);
 }
 
 kernel void hc_silu(device float4 *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {

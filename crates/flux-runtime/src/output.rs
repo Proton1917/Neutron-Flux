@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use flux_core::{Delta, Event, FinishReason, GenerateRequest, ToolChoice, Usage};
-use flux_models::tokenizer::{ChatOptions, Decoder, Tokenizer};
+use flux_models::text::{ChatOptions, Decoder, Tokenizer};
 
 pub(crate) fn prepare(
     request: &mut GenerateRequest,

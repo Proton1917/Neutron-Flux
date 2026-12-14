@@ -13,11 +13,9 @@
 
 # Neutron Flux（中子流）
 
-**Neutron Flux 是用 Rust 编写的本地大模型推理引擎，命令行为 `nflux`。** 首个后端面向 Apple Silicon，使用手写 Metal 内核，直接访问统一内存。
+**Neutron Flux 是用 Rust 编写的本地大模型推理引擎。** 用同一个 `nflux` 程序就能在终端对话，或启动兼容 OpenAI Chat Completions 和 Responses 的服务。Apple Silicon 后端使用手写 Metal 内核，直接读取量化权重。
 
-怎样在笔记本上容纳 256K 上下文？首个测试模型的稀疏嵌入表有 12.80 GB，每个 token 只用到其中的 **1,280 字节**。Neutron Flux 在 GPU 计算第一层时从 SSD 读取所需的行，把更多统一内存留给主干权重和 KV 缓存。
-
-在配备 48 GiB 统一内存的 M4 Pro 上，引擎已用一次请求处理 **262,016 个输入 token，并生成 128 个 token**。[查看实测速度和条件](#真机测量)。
+在配备 48 GiB 统一内存的 M4 Pro 上，引擎已用一次请求处理 **262,016 个输入 token，并生成 128 个 token**。多个请求可以[共享长文档的前缀缓存](#共享前缀)，主模型也可以[一次验证多个草稿 token](docs/SPECULATIVE.md)。
 
 ## 快速开始
 
@@ -30,15 +28,20 @@ cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
-将 `MODEL` 指向本机的[模型目录](docs/QWEN4.md)。权重分片、索引、配置与分词器放在一起。
+将 `MODEL` 指向本机模型目录。权重分片、索引、配置与分词器放在一起。引擎从 `config.json` 读取模型架构，推理时无需安装 Python 或 MLX。
+
+| 架构 | 已实测权重 | 生成方式 |
+| --- | --- | --- |
+| [Qwen4 MoE](docs/QWEN4.md) | AutoRound W4A16、[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit | 普通解码、MTP、DFlash2 和自动选择验证长度 |
+| [稠密 Llama](docs/LLAMA.md) | SmolLM2 135M Instruct，MLX 8bit | 普通解码、文本对话、前缀复用 |
 
 ```sh
-export MODEL="$HOME/weights/Qwen4-35B-A3B/Unbound-MLX-4bit"
+export MODEL="/path/to/your/checkpoint"
 nflux inspect --model "$MODEL"
 nflux run --model "$MODEL" --prompt '1+1 等于几？只回答数字。' --stats
 ```
 
-这条提示在本机 SDK 测试中返回 `2`。省略 `--prompt` 进入多轮会话，用 `/clear` 清空当前对话，`/exit` 退出。
+省略 `--prompt` 进入多轮会话，用 `/clear` 清空当前对话，`/exit` 退出。
 
 ### 本地服务
 
@@ -64,10 +67,10 @@ for event in client.responses.create(
 
 | 参数 | 工作方式 |
 | --- | --- |
-| `--decode plain` | 默认模式，主模型每步生成一个 token。 |
+| `--decode auto` | 默认优先使用模型自带的 MTP。显式指定 `--draft` 时采用自适应 DFlash2。两者都缺少时使用普通解码。 |
+| `--decode plain` | 主模型每步生成一个 token。 |
 | `--decode mtp` | 使用随模型提供的 MTP 预测头，根据置信度决定预测长度，每轮最多提出七个候选。 |
 | `--decode dflash2` | [草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)同时预测七个候选。通过 `--draft` 指定目录，或将草稿放在主模型目录旁的 `Dflash2/` 中。 |
-| `--decode auto` | 找到草稿模型后，调度器根据每个已提交 token 的平均耗时选择普通解码或 DFlash2。 |
 
 ## 引擎设计
 
@@ -79,21 +82,32 @@ for event in client.responses.create(
 | **文本生成** | 草稿模型提出候选，主模型决定接受哪些 token，并把对应状态写入会话。 |
 | **推理服务** | Chat Completions、Responses 和 [Pro-API](https://github.com/Proton1917/Pro-API) 协作推理共用一个调度器。 |
 
+### 共享前缀
+
+在一次[长文档测试](validation/long_context.py)中，首个请求输入 258,577 个 token，耗时 389.13 秒，返回了许可证年份。随后两个并发请求分别检索文档的不同部分，每个请求都复用了 **258,551 个 token**，其中有 126 个完整的 KV 页，尾页还有 503 个 token。分支开始写入时，只需复制未满的尾页。
+
+<p align="center">
+  <img src="docs/assets/shared-prefix.svg" width="100%" alt="两个请求各复用 258,551 个 token。查询 Rust 版本年份耗时 0.376 秒，查询页大小耗时 0.424 秒。">
+</p>
+
+图中时间从客户端发出请求一直计到接收完回复。两次回答分别输出 9 和 5 个 token，测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai)、INT8 KV 和 MTP。要复用缓存，请把共用文档放在前面，把不同的问题放在末尾。系统消息或工具列表变化时，编码后的前缀也可能变化。[查看 API 示例和缓存统计](docs/API.md)。
+
 ## 真机测量
 
 Apple M4 Pro · 20 核 GPU · 48 GiB 统一内存 · macOS 27.2.1
 
-下表是 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) 的 MLX 4bit v1.4 **单次实测**。每个请求都从同一份 Code (Mixed) 语料截取输入，关闭前缀复用，用自适应 MTP 贪心续写 128 个 token。解码速度按首个 token 后的 127 个间隔计算。截断位置不同，续写内容和草稿接受率也会变化。
+测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit v1.4、默认解码器、BF16 KV 和 1,024 行分块。每个请求都从头处理 Code (Mixed) 语料，关闭前缀复用，用 MTP 贪心续写 128 个 token。每档**预热两次，正式测七次**。解码速度按首个 token 后的 127 个间隔计算。
 
-| 输入 token | KV | 预填充 tok/s | 解码 tok/s | Metal 分配量 |
-| ---: | :--- | ---: | ---: | ---: |
-| 1,024 | BF16 | 738.6 | 108.5 | 18.88 GiB |
-| 4,096 | BF16 | 724.8 | 164.8 | 18.97 GiB |
-| 8,192 | BF16 | 720.6 | 72.3 | 19.05 GiB |
-| 200,000 | INT8 | 680.0 | 139.7 | 21.12 GiB |
-| 262,016 | INT8 | 673.7 | 156.2 | 21.81 GiB |
+| 输入 token | 预填充中位数 tok/s | 解码中位数 tok/s | 解码范围 tok/s | Metal 分配量 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 913.06 | 109.48 | 106.45–111.83 | 19.04 GiB |
+| 4,096 | 883.70 | 150.30 | 144.93–154.05 | 19.13 GiB |
+| 8,192 | 875.81 | 99.02 | 97.85–102.65 | 19.21 GiB |
+| 16,384 | 869.94 | 103.63 | 103.05–106.28 | 19.39 GiB |
 
-最长输入的首个 token 用时 **388.93 秒**。两次长请求的系统内存压力采样均正常，交换空间未增加。INT8 KV 可能改变生成结果。[测试说明](docs/BENCHMARKS.md)列出了复现命令、上下文上限和对照数据。
+4,096 个 token 后续写的 C++ 绑定代码重复较多，主模型每轮平均提交 5.52 个 token。8,192 个 token 后续写的是压缩过的 JavaScript，每轮只提交 1.98 个。测试期间 6,202 次内存压力采样均正常，交换空间没有增长。Metal 分配量包含映射的模型权重。
+
+在另一组 **256K 整窗口**测试中，使用 BF16 KV 处理 262,016 个输入 token，首个 token 等待时间为 343.36 秒。[基准测试](docs/BENCHMARKS.md)列出了语料、固定前缀、计时方法、长短输入结果及 oMLX 对照。
 
 <details>
 <summary>AutoRound 权重的早期组件实测</summary>
@@ -115,7 +129,7 @@ GPU 数据取自 Metal 时间戳，预热两次后测七次，取中位数。查
 
 引擎直接读取两种 Qwen4 权重。上面的 AutoRound 权重保留了大部分 BF16 稠密投影。[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) 采用 [MLX 4bit 仿射量化](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)，附带独立的 MTP 预测头。Unbound 调整了原模型的回答行为，使用时请参阅[署名条款](THIRD_PARTY.md)。两套权重使用同一套原生 Metal 后端。
 
-两套权重分别用 34 个真实输入 token、BF16 KV [对照独立 CPU 参考计算](validation/README.md)。各自的 1,360 组专家选择、340 组稀疏注意力选择以及 34 个位置的最高分 token 全部一致。开发验证程序使用 Python，推理运行时使用 Rust 和 Metal。
+两套 Qwen4 权重分别用 34 个真实输入 token、BF16 KV [对照独立 CPU 参考计算](validation/README.md)。各自的 1,360 组专家选择、340 组稀疏注意力选择以及 34 个位置的最高分 token 全部一致。SmolLM2 的英文问答和 Python 代码续写与 Transformers 独立计算的文本一致。开发验证程序使用 Python，推理运行时使用 Rust 和 Metal。
 
 [基准测试](docs/BENCHMARKS.md)记录生成速度、前缀缓存和内存压力。[开发进度](docs/ROADMAP.md)列出当前支持范围与长上下文验收目标。
 

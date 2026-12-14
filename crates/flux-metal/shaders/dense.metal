@@ -48,7 +48,7 @@ kernel void bf16_block(device const bfloat *w [[buffer(0)]],
     }
 }
 
-// 每个 SIMD 组把同一组输入片段用于 32 行 BF16 权重。
+// 八行验证按八个输出通道分配 SIMD 组，沿连续输入维读取四个矩阵片段。
 kernel void bf16_eight(device const bfloat *w [[buffer(0)]],
                        device const float *x [[buffer(1)]],
                        device float *out [[buffer(2)]],
@@ -56,24 +56,19 @@ kernel void bf16_eight(device const bfloat *w [[buffer(0)]],
                        uint2 group [[threadgroup_position_in_grid]],
                        uint sg [[simdgroup_index_in_threadgroup]]) {
     uint m = group.y * 8;
-    uint n = group.x * 128 + sg * 32;
-    if (n >= shape.x) return;
-    simdgroup_float8x8 c[4];
-    #pragma unroll
-    for (uint j = 0; j < 4; ++j)
-        c[j] = make_filled_simdgroup_matrix<float, 8, 8>(0);
-    for (uint k = 0; k < shape.y; k += 8) {
-        simdgroup_float8x8 a;
-        simdgroup_load(a, x + m * shape.y + k, shape.y);
+    uint n = group.x * 16 + sg * 8;
+    simdgroup_float8x8 c = make_filled_simdgroup_matrix<float, 8, 8>(0);
+    for (uint k = 0; k < shape.y; k += 32) {
         #pragma unroll
         for (uint j = 0; j < 4; ++j) {
+            simdgroup_float8x8 a;
             simdgroup_bfloat8x8 b;
-            simdgroup_load(b, w + (n + j * 8) * shape.y + k, shape.y, ulong2(0), true);
-            simdgroup_multiply_accumulate(c[j], a, b, c[j]);
+            simdgroup_load(a, x + m * shape.y + k + j * 8, shape.y, ulong2(0), true);
+            simdgroup_load(b, w + n * shape.y + k + j * 8, shape.y);
+            simdgroup_multiply_accumulate(c, b, a, c);
         }
     }
-    for (uint j = 0; j < 4; ++j)
-        simdgroup_store(c[j], out + m * shape.x + n + j * 8, shape.x);
+    simdgroup_store(c, out + m * shape.x + n, shape.x, ulong2(0), true);
 }
 
 // 四个 SIMD 组复用同一片权重。每组只保留 16×32 个累加器。

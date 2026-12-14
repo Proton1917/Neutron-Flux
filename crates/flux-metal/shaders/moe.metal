@@ -576,16 +576,8 @@ kernel void affine_experts(device const AffineExpert *table [[buffer(0)]],
     uint count = shared ? min(tile_rows, rows - block * tile_rows) : tiles[block].count;
     uint id = shared ? experts : tiles[block].id;
     uint start = group.x * Cols * 8;
-    if (!shared && count == 1) {
-        uint pos = tiles[block].positions[0];
-        uint offset = Gate ? pos / slots * hidden : pos * width;
-        device const float *x = (device const float *)input + offset;
-        #pragma clang loop unroll(disable)
-        for (uint col = start; col < start + Cols * 8; ++col) {
-            float y = affine_mv<Gate, false>(table[id], x, col, lane);
-            if (lane == 0) out[pos * (Gate ? width : hidden) + col] = y;
-        }
-    } else if (count <= 8) {
+    // 单次命中也使用矩阵分片，避免路由的批内命中数改变归约顺序。
+    if (count <= 8) {
         affine_tile<Gate, Cols, 1>(table[id], tiles, shared, block, count, input, out, start, lane);
     } else {
         affine_tile<Gate, Cols, 2>(table[id], tiles, shared, block, count, input, out, start, lane);
@@ -596,7 +588,6 @@ kernel void affine_experts(device const AffineExpert *table [[buffer(0)]],
     template [[host_name(NAME)]] kernel void affine_experts<GATE, COLS>( \
         device const AffineExpert *, device const uint *, device const Tile *, \
         device const float4 *, device float *, constant uint &, uint2, uint);
-AFFINE_EXPERTS("moe_affine_short_gate_up", true, 1)
 AFFINE_EXPERTS("moe_affine_short_down", false, 2)
 AFFINE_EXPERTS("moe_affine_group_gate_up", true, 2)
 AFFINE_EXPERTS("moe_affine_group_down", false, 4)

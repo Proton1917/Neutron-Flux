@@ -13,11 +13,9 @@
 
 # Neutron Flux
 
-**Neutron Flux is a Rust inference engine for running large language models on local hardware.** Its command line is `nflux`. The first backend targets Apple Silicon with hand-written Metal kernels and direct access to unified memory.
+**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. Its Apple Silicon backend uses hand-written Metal kernels and reads quantized checkpoints directly.
 
-What does it take to fit a 256K conversation on a laptop? For the first model we tested, the sparse embedding table alone occupies 12.80 GB. One token uses only **1,280 bytes** of it. Neutron Flux reads those rows from SSD while the first layer runs, leaving more unified memory for the model and its KV cache.
-
-On an M4 Pro with 48 GiB of memory, the engine has processed **262,016 input tokens and generated 128 more** in a single request. [See the timings and limits of that run.](#on-the-bench)
+On a 48 GiB M4 Pro, Neutron Flux processed **262,016 input tokens and generated 128 more** in a single request. It can also [share a long document between independent requests](#shared-prefixes) and [verify several draft tokens in one pass](docs/SPECULATIVE.md).
 
 ## Quick start
 
@@ -30,15 +28,20 @@ cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 ```
 
-Point `MODEL` at a local [supported checkpoint](docs/QWEN4.md). Keep its index, weight shards, configuration and tokenizer together.
+Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuration and tokenizer together. The architecture comes from `config.json`. Inference runs without Python or the MLX runtime.
+
+| Architecture | Tested weights | Decoder support |
+| --- | --- | --- |
+| [Qwen4 MoE](docs/QWEN4.md) | AutoRound W4A16 and [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) in MLX 4-bit | Plain, MTP, DFlash2 and automatic depth selection |
+| [Dense Llama](docs/LLAMA.md) | SmolLM2 135M Instruct, MLX 8-bit | Plain text generation, chat and prefix reuse |
 
 ```sh
-export MODEL="$HOME/weights/Qwen4-35B-A3B/Unbound-MLX-4bit"
+export MODEL="/path/to/your/checkpoint"
 nflux inspect --model "$MODEL"
 nflux run --model "$MODEL" --prompt 'Return the capital city of Japan in one word.' --stats
 ```
 
-The model returned `Tokyo` in the local SDK test. Omit `--prompt` for an interactive session. Use `/clear` to start a fresh conversation and `/exit` to quit.
+Omit `--prompt` for an interactive session. Use `/clear` to start a fresh conversation and `/exit` to quit.
 
 ### Serve locally
 
@@ -64,10 +67,10 @@ for event in client.responses.create(
 
 | Flag | How it runs |
 | --- | --- |
-| `--decode plain` | The target model generates one token per step. This is the default. |
+| `--decode auto` | Default. Use an available native MTP head first. An explicit `--draft` selects adaptive DFlash2. If the checkpoint has neither option, use plain decoding. |
+| `--decode plain` | The target model generates one token per step. |
 | `--decode mtp` | The checkpoint's MTP head proposes up to seven tokens. Confidence controls how far it looks ahead. |
 | `--decode dflash2` | A [separate draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) proposes seven tokens at once. Pass its directory with `--draft` or place it in `Dflash2/` beside the target directory. |
-| `--decode auto` | The scheduler compares measured time per committed token and switches between plain decoding and DFlash2 when a draft is present. |
 
 ## Inside the engine
 
@@ -75,25 +78,36 @@ for event in client.responses.create(
 | --- | --- |
 | **Model loading** | Reads the checkpoint configuration and Safetensors index. Model-specific code interprets tensor layouts, tokenization and attention rules. |
 | **Metal execution** | Uses SIMD reductions for single-token projections and matrix instructions for prompt blocks. Weights keep their original precision. |
-| **Memory** | Maps dense weights into shared Metal buffers. A dedicated I/O worker fetches sparse embedding rows while the GPU computes the preceding layer. |
+| **Memory** | Maps dense weights into shared Metal buffers. I/O workers fetch sparse embedding rows from SSD while the GPU computes the preceding layer. |
 | **Generation** | Separates the target model from draft proposals. The target decides which tokens become part of the session. |
 | **Serving** | Connects Chat Completions, Responses and [Pro-API](https://github.com/Proton1917/Pro-API) to a shared inference scheduler. |
+
+### Shared prefixes
+
+In a [long-document test](validation/long_context.py), a first request with 258,577 input tokens took 389.13 seconds to return the license year. Two concurrent queries then read different passages from the same document. Each reused **258,551 tokens**, including 126 full KV pages and 503 tokens in the last page. Each branch copies the partial page when it starts to write.
+
+<p align="center">
+  <img src="docs/assets/shared-prefix.svg" width="100%" alt="Two queries shared 258,551 tokens. The Rust edition query took 0.376 seconds and the page size query took 0.424 seconds.">
+</p>
+
+These are complete client timings for two short answers, nine and five tokens respectively. The run used [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), INT8 KV and MTP. To reuse a prefix, put the shared material first and the question last. Changes to the system message or tool list can change the encoded prefix. [API examples and cache accounting](docs/API.md)
 
 ## On the bench
 
 Apple M4 Pro · 20 GPU cores · 48 GiB unified memory · macOS 27.2.1
 
-The table shows **single runs** with [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit v1.4. Each request continues the same Code (Mixed) corpus for 128 tokens using greedy decoding, adaptive MTP and no prefix reuse. Decode speed counts the 127 intervals after the first token. The text after each cutoff changes how many predictions the target accepts.
+We ran [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit v1.4, with the default decoder, BF16 KV and 1,024-token prefill chunks. Each request read the Code (Mixed) corpus from scratch and continued it for 128 tokens using greedy MTP. Each row reports **seven timed runs after two warmups**. Decode speed counts the 127 intervals after the first token.
 
-| Input tokens | KV | Prefill, tok/s | Decode, tok/s | Metal allocation |
-| ---: | :--- | ---: | ---: | ---: |
-| 1,024 | BF16 | 738.6 | 108.5 | 18.88 GiB |
-| 4,096 | BF16 | 724.8 | 164.8 | 18.97 GiB |
-| 8,192 | BF16 | 720.6 | 72.3 | 19.05 GiB |
-| 200,000 | INT8 | 680.0 | 139.7 | 21.12 GiB |
-| 262,016 | INT8 | 673.7 | 156.2 | 21.81 GiB |
+| Input tokens | Median prefill, tok/s | Median decode, tok/s | Decode range | Metal allocation |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 913.06 | 109.48 | 106.45–111.83 | 19.04 GiB |
+| 4,096 | 883.70 | 150.30 | 144.93–154.05 | 19.13 GiB |
+| 8,192 | 875.81 | 99.02 | 97.85–102.65 | 19.21 GiB |
+| 16,384 | 869.94 | 103.63 | 103.05–106.28 | 19.39 GiB |
 
-The longest prompt took **388.93 seconds** to produce its first token. The two long requests showed normal system memory pressure throughout sampling and no increase in swap. INT8 KV can change predictions. The [benchmark notes](docs/BENCHMARKS.md) include the full command, context limits and comparisons.
+At 4,096 tokens the model continued repetitive C++ bindings and committed 5.52 tokens per verification round. At 8,192 it continued minified JavaScript and committed 1.98. All 6,202 memory-pressure samples were normal, with no increase in swap. Metal allocation includes mapped weights.
+
+In a separate **256K window** run with BF16 KV, the first token took 343.36 seconds for 262,016 input tokens. [Benchmark notes](docs/BENCHMARKS.md) cover the input file, fixed prefix, timing boundaries, short and long runs, and comparisons with oMLX.
 
 <details>
 <summary>Earlier component measurements on the AutoRound checkpoint</summary>
@@ -113,9 +127,9 @@ GPU figures use Metal timestamps after two warmups and seven timed runs. The loo
 
 ## Development status
 
-The engine reads two Qwen4 checkpoint formats directly. The AutoRound checkpoint keeps most dense projections in BF16. [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) uses [MLX 4-bit affine weights](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef) and a separate MTP head. It is a modified model with its own behavior and [attribution terms](THIRD_PARTY.md). Both formats run on the same native Metal backend.
+The AutoRound checkpoint keeps most dense projections in BF16. [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) uses [MLX 4-bit affine weights](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef) and a separate MTP head. It is a modified model with its own behavior and [attribution terms](THIRD_PARTY.md). Both formats run on the same native Metal backend.
 
-For each checkpoint, a 34-token [native vs. CPU comparison](validation/README.md) with BF16 KV matched all 1,360 expert sets, 340 sparse-attention selections and 34 top predictions. The Python programs in `validation/` exercise the reference model and the public API.
+For each Qwen4 checkpoint, a 34-token [native vs. CPU comparison](validation/README.md) with BF16 KV matched all 1,360 expert sets, 340 sparse-attention selections and 34 top predictions. For SmolLM2, an English answer and a Python continuation matched an independent Transformers run. The Python programs in `validation/` exercise the reference models and the public API.
 
 See [benchmark methodology](docs/BENCHMARKS.md) for measured generation speed, cache behavior and memory pressure. The [roadmap](docs/ROADMAP.md) separates current support from long-context and performance targets.
 

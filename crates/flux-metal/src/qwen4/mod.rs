@@ -18,7 +18,7 @@ use flux_models::{
 
 use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
-use crate::{DecodeMode, Forward, Options, Output, Proposal};
+use crate::{DecodeMode, DraftPlan, Forward, Options, Output, Proposal};
 pub(crate) use attention::PAGE_TOKENS;
 use attention::{AttentionScratch, AttentionState};
 use dflash::{DFlash, DFlashSession};
@@ -59,21 +59,21 @@ impl Layer {
         work: &Work,
         state: &State,
         batch: Batch,
+        next: Option<&Mixer>,
         mut trace: Option<&mut Trace>,
     ) -> Result<f64> {
         let mut gpu_time = 0.0;
-        self.input
-            .mix(enc, work, &work.streams, batch.rows, self.tap);
+        self.input.mix_normalized(enc, work, batch.rows, self.tap);
         gpu_time += enc.mark("hyper_connections", 0.)?;
         match &self.attention {
             Attention::Linear { layer, slot } => {
-                gpu_time += layer.encode(enc, work, &state.recurrent, &state.conv, *slot, batch)?;
+                gpu_time += layer.encode(enc, work, state, *slot, batch)?;
             }
             Attention::Full { layer, slot } => {
                 layer.encode(enc, work, &state.kv[*slot], batch, false)
             }
         }
-        inject(enc, work, batch.rows);
+        self.post.inject_normalize(enc, work, batch.rows);
         let kind = match self.attention {
             Attention::Linear { .. } => "gdn_output",
             Attention::Full { .. } => "attention",
@@ -83,12 +83,16 @@ impl Layer {
             gpu_time += enc.synchronize()?;
             t.attention(work, state, &self.attention);
         }
-        self.post.mix(enc, work, &work.streams, batch.rows, None);
+        self.post.mix_normalized(enc, work, batch.rows, None);
         gpu_time += enc.mark("hyper_connections", 0.)?;
         let routed = self
             .moe
             .encode(enc, &work.moe, &work.mixed, &work.block, batch.rows)?;
-        inject(enc, work, batch.rows);
+        if let Some(next) = next {
+            next.inject_normalize(enc, work, batch.rows);
+        } else {
+            inject(enc, work, batch.rows);
+        }
         gpu_time += enc.mark("moe", routed)?;
         if let Some(t) = trace {
             gpu_time += enc.synchronize()?;
@@ -151,30 +155,13 @@ impl Work {
             winners: gpu.alloc(dflash::BLOCK_SIZE * 4)?,
         })
     }
-
-    fn greedy(&self, enc: &Encoder<'_>, rows: usize, vocabulary: usize, mask: [u32; 2]) {
-        let blocks = vocabulary.div_ceil(2048);
-        enc.dispatch(
-            "greedy_tiles",
-            &[&self.logits, &self.top],
-            &[vocabulary as u32, blocks as u32, mask[0], mask[1]],
-            [blocks, rows, 1],
-            256,
-        );
-        enc.dispatch(
-            "greedy_tokens",
-            &[&self.top, &self.winners],
-            &[blocks as u32],
-            [rows, 1, 1],
-            32,
-        );
-    }
 }
 
 pub struct State {
     pub(crate) tokens: Vec<u32>,
     pub(crate) prefetch: Option<(Vec<u32>, flux_models::ple::Pending)>,
     recurrent: Buffer,
+    deferred: Option<Verification>,
     conv: Buffer,
     ple_history: Buffer,
     kv: Vec<AttentionState>,
@@ -185,6 +172,7 @@ pub struct State {
 impl State {
     pub(crate) fn private_bytes(&self) -> usize {
         self.recurrent.len()
+            + self.deferred.as_ref().map_or(0, |v| v.data.len())
             + self.conv.len()
             + self.ple_history.len()
             + self.kv.len() * (12 * 128 * 4 + self.tokens.len().div_ceil(PAGE_TOKENS) * 8)
@@ -203,6 +191,13 @@ impl State {
             tokens: self.tokens.clone(),
             prefetch: None,
             recurrent: copy(&self.recurrent)?,
+            deferred: match &self.deferred {
+                Some(v) if v.accepted > 0 => Some(Verification {
+                    data: copy(&v.data)?,
+                    accepted: v.accepted,
+                }),
+                _ => None,
+            },
             conv: copy(&self.conv)?,
             ple_history: copy(&self.ple_history)?,
             kv: self.kv.clone(),
@@ -230,10 +225,12 @@ pub struct Qwen4 {
     ple: Ple,
     mixer: Mixer,
     head: Matrix,
+    small_head: Matrix,
     draft_head: Matrix,
     linear: usize,
     full: usize,
     pub(crate) resident_expert_layers: usize,
+    staging: Option<std::rc::Rc<moe::Staging>>,
     work: Work,
     draft: Option<DFlash>,
     mtp: Option<Mtp>,
@@ -243,6 +240,7 @@ pub struct Qwen4 {
 impl Qwen4 {
     pub(crate) fn load(root: &Path, gpu: Gpu, options: Options) -> Result<Self> {
         let model = Checkpoint::open(root)?;
+        let use_mtp = options.decode == DecodeMode::Mtp;
         let extra = match options.decode {
             DecodeMode::Mtp => model.stats.mtp,
             DecodeMode::Dflash2 | DecodeMode::Auto => std::fs::metadata(
@@ -255,8 +253,7 @@ impl Qwen4 {
             .len() as usize,
             DecodeMode::Plain => 0,
         };
-        let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count()
-            + usize::from(options.decode == DecodeMode::Mtp);
+        let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count() + usize::from(use_mtp);
         let kv_bytes = kv_layers
             * options.context_length.div_ceil(PAGE_TOKENS)
             * attention::page_bytes(options.kv);
@@ -279,13 +276,17 @@ impl Qwen4 {
             .then(|| moe::Staging::new(&gpu, model.mlx()))
             .transpose()?
             .map(std::rc::Rc::new);
-        let weights = Mapped::new(&gpu, &model, options.decode == DecodeMode::Mtp, resident);
+        let weights = Mapped::new(&gpu, &model, use_mtp, resident);
         let storage = model.ple_store(options.ple_mode, options.ple_cache_bytes)?;
         let embedding = Embedding::open(&model)?;
         let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
         // 常用字节序列集中在词表前部。缩小草稿搜索范围时仍共享同一份物理权重。
         let draft_head = Matrix {
             outputs: 96 * 1024,
+            ..head.clone()
+        };
+        let small_head = Matrix {
+            outputs: 64 * 1024,
             ..head.clone()
         };
         let draft = match options.decode {
@@ -296,7 +297,7 @@ impl Qwen4 {
             )?),
             DecodeMode::Plain | DecodeMode::Mtp => None,
         };
-        let mtp = (options.decode == DecodeMode::Mtp)
+        let mtp = use_mtp
             .then(|| Mtp::load(&gpu, &weights, &embedding))
             .transpose()?;
         let mut layers = Vec::with_capacity(LAYERS);
@@ -350,15 +351,58 @@ impl Qwen4 {
             ple,
             mixer,
             head,
+            small_head,
             draft_head,
             linear,
             full,
             resident_expert_layers: resident,
+            staging,
             work,
             draft,
             mtp,
             pending: None,
         })
+    }
+
+    pub(crate) fn balance(
+        &mut self,
+        headroom: usize,
+        remaining: usize,
+        allow_growth: bool,
+    ) -> Result<()> {
+        ensure!(self.pending.is_none(), "当前还有未提交的验证块");
+        if self.head.affine.is_none() {
+            return Ok(());
+        }
+        let bytes = moe::routed_bytes(true);
+        // 保留至少两个专家层的余量，避免系统压缩增长时连续换入换出。
+        let current = self.resident_expert_layers;
+        if headroom < remaining + bytes && current > 0 {
+            let drop = (remaining + 2 * bytes - headroom).div_ceil(bytes)
+                + usize::from(self.staging.is_none());
+            if self.staging.is_none() {
+                self.staging = Some(std::rc::Rc::new(moe::Staging::new(&self.gpu, true)?));
+            }
+            let target = current.saturating_sub(drop);
+            while self.resident_expert_layers > target {
+                let i = self.resident_expert_layers - 1;
+                self.layers[i].moe.place(&self.gpu, self.staging.as_ref())?;
+                self.resident_expert_layers = i;
+            }
+        } else if allow_growth && current < LAYERS && headroom > remaining + 4 * bytes {
+            let count = (headroom - remaining - 3 * bytes) / bytes;
+            let target = LAYERS.min(current + count);
+            while self.resident_expert_layers < target {
+                self.layers[self.resident_expert_layers]
+                    .moe
+                    .place(&self.gpu, None)?;
+                self.resident_expert_layers += 1;
+            }
+            if target == LAYERS {
+                self.staging = None;
+            }
+        }
+        Ok(())
     }
 
     pub(crate) fn session(&self) -> Result<State> {
@@ -369,6 +413,7 @@ impl Qwen4 {
             tokens: Vec::new(),
             prefetch: None,
             recurrent: self.gpu.alloc(self.linear * gdn::STATE_BYTES)?,
+            deferred: None,
             conv: self.gpu.alloc(self.linear * gdn::HISTORY_BYTES)?,
             ple_history: self.gpu.alloc(32 * WIDTH * 4)?,
             kv,
@@ -442,12 +487,14 @@ impl Qwen4 {
             [n, 1, 1],
             256,
         );
+        self.layers[0]
+            .input
+            .normalize(&first, work, &work.streams, n);
         let mut gpu_seconds =
-            self.layers[0].encode(&mut first, work, state, batch, trace.as_deref_mut())?;
-        let start = first.submit();
-        let ple = pending.wait();
-        gpu_seconds += start.wait()?;
-        work.ple_rows.write(&ple?);
+            self.layers[0].encode(&mut first, work, state, batch, None, trace.as_deref_mut())?;
+        let mut submitted = vec![first.submit()];
+        // 首层不访问 PLE 行。上传完成便可继续编码，同一队列按提交顺序执行。
+        work.ple_rows.write(&pending.wait()?);
         let mut enc = self.gpu.encoder()?;
         self.ple.encode(&enc, work, &state.ple_history, batch);
         gpu_seconds += enc.mark("ple", 0.)?;
@@ -455,10 +502,17 @@ impl Qwen4 {
             gpu_seconds += enc.synchronize()?;
             t.ple(work, state);
         }
-        for (index, layer) in self.layers.iter().enumerate().skip(1) {
-            gpu_seconds += layer.encode(&mut enc, work, state, batch, trace.as_deref_mut())?;
-            if n > 256 && index % (8192 / n) == 0 && index + 1 < LAYERS {
-                gpu_seconds += enc.finish()?;
+        self.layers[PLE_LAYER]
+            .input
+            .normalize(&enc, work, &work.streams, n);
+        for (index, layer) in self.layers.iter().enumerate().skip(PLE_LAYER) {
+            let next = self.layers.get(index + 1).map(|layer| &layer.input);
+            gpu_seconds +=
+                layer.encode(&mut enc, work, state, batch, next, trace.as_deref_mut())?;
+            let early = n <= dflash::BLOCK_SIZE && index == 4;
+            let chunk = n > 256 && index % (8192 / n) == 0 && index + 1 < LAYERS;
+            if early || chunk {
+                submitted.push(enc.submit());
                 enc = self.gpu.encoder()?;
             }
         }
@@ -494,7 +548,7 @@ impl Qwen4 {
                     count,
                 );
                 if let Output::Greedy(mask) = output {
-                    work.greedy(&enc, count, VOCAB, mask);
+                    enc.greedy(&work.logits, &work.top, &work.winners, count, VOCAB, mask);
                 }
                 gpu_seconds += enc.mark("mixer_and_head", 0.)?;
                 gpu_seconds += enc.finish()?;
@@ -513,7 +567,13 @@ impl Qwen4 {
         } else {
             gpu_seconds += enc.finish()?;
         }
+        for command in submitted {
+            gpu_seconds += command.wait()?;
+        }
         ensure!(!greedy.contains(&u32::MAX), "输出层缺少有限的候选分数");
+        if let Some(previous) = &mut state.deferred {
+            previous.accepted = 0;
+        }
         if verify {
             self.pending = Some(PendingBlock {
                 state: state.recurrent.gpu_address(),
@@ -535,25 +595,31 @@ impl Qwen4 {
         anchor: u32,
         temperature: f32,
         uniforms: &[f32],
-        depth: usize,
+        plan: DraftPlan,
     ) -> Result<Proposal> {
         // 含高位词元的上下文和随机采样都使用完整词表。主模型的验证始终覆盖全部词元。
-        let compact = temperature == 0.0
-            && (anchor as usize) < self.draft_head.outputs
-            && state
-                .tokens
-                .iter()
-                .rev()
-                .take(32)
-                .all(|&id| (id as usize) < self.draft_head.outputs);
-        let head = if compact {
+        let high = state
+            .tokens
+            .iter()
+            .rev()
+            .take(32)
+            .copied()
+            .fold(anchor, u32::max) as usize;
+        let head = if temperature != 0.0 || high >= self.draft_head.outputs {
+            &self.head
+        } else if self.mtp.is_none() || high >= self.small_head.outputs {
             &self.draft_head
         } else {
-            &self.head
+            &self.small_head
         };
-        if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
+        if let Some(model) = &self.mtp {
+            let mtp = state.mtp.as_mut().context("当前会话没有 MTP 缓存")?;
+            ensure!(
+                mtp.position() == state.tokens.len(),
+                "MTP 缓存与主模型位置有差异"
+            );
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
-            return model.propose(&self.gpu, &self.work, mtp, head, anchor, depth);
+            return model.propose(&self.gpu, &self.work, mtp, head, anchor, plan);
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;
         let draft = state.draft.as_ref().context("会话缺少草稿缓存")?;
@@ -590,18 +656,33 @@ impl Qwen4 {
             "会话或接受长度与验证块有差异"
         );
         let pos = state.tokens.len();
-        let enc = self.gpu.encoder()?;
-        self.work.verify.commit(&enc, &state.recurrent, accepted);
-        if let (Some(model), Some(draft)) = (&self.draft, &mut state.draft) {
-            model.encode_append(&enc, draft, pos, &self.work.features, accepted)?;
-        }
         for kv in &mut state.kv {
             kv.truncate(pos + accepted)?;
         }
-        if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
-            model.encode_extend(&self.gpu, &enc, &self.work, mtp, pos, accepted)?;
+        let gpu_seconds = if let (Some(model), Some(draft)) = (&self.draft, &mut state.draft) {
+            let enc = self.gpu.encoder()?;
+            model.encode_append(&enc, draft, pos, &self.work.features, accepted)?;
+            enc.finish()?
+        } else if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
+            if accepted == 1 && mtp.position() == pos + 1 {
+                // 锚点的 KV 已在草拟时形成，验证命令已完成，只需复制四路隐藏状态。
+                mtp.remember_anchor(&self.work.streams);
+                0.
+            } else {
+                let enc = self.gpu.encoder()?;
+                model.encode_extend(&self.gpu, &enc, &self.work, mtp, pos, accepted)?;
+                enc.finish()?
+            }
+        } else {
+            0.
+        };
+        // 增量属于当前会话。下次扫描在寄存器内更新初态，省去整份递归矩阵的读写。
+        if state.deferred.is_none() {
+            state.deferred = Some(Verification::new(&self.gpu, self.linear)?);
         }
-        let gpu_seconds = enc.finish()?;
+        let previous = state.deferred.as_mut().unwrap();
+        std::mem::swap(&mut previous.data, &mut self.work.verify.data);
+        previous.accepted = accepted;
         state.tokens.extend_from_slice(&block.tokens[..accepted]);
         Ok(gpu_seconds)
     }

@@ -3,7 +3,7 @@ use flux_models::qwen4::HIDDEN;
 
 use super::layers::remember;
 use super::weights::Mapped;
-use super::{Batch, WIDTH, Work};
+use super::{Batch, State, WIDTH, Work};
 use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
 
@@ -24,29 +24,18 @@ pub(super) struct Gdn {
 }
 
 pub(super) struct Verification {
-    qkv: Buffer,
-    gates: Buffer,
-    updates: Buffer,
+    pub(super) data: Buffer,
+    pub(super) accepted: usize,
 }
 
 impl Verification {
-    pub fn new(gpu: &Gpu, layers: usize) -> Result<Self> {
-        let floats = |width| gpu.alloc(layers * BLOCK * width * 4);
-        Ok(Self {
-            qkv: floats(WIDTH)?,
-            gates: floats(64)?,
-            updates: floats(4096)?,
-        })
-    }
+    const STRIDE: usize = BLOCK * (2048 + 64 + 4096) * size_of::<f32>();
 
-    pub fn commit(&self, enc: &Encoder<'_>, state: &Buffer, count: usize) {
-        enc.dispatch(
-            "gdn_commit",
-            &[&self.qkv, &self.gates, state, &self.updates],
-            &[count as u32],
-            [state.len() / (16 * 256), 1, 1],
-            256,
-        );
+    pub fn new(gpu: &Gpu, layers: usize) -> Result<Self> {
+        Ok(Self {
+            data: gpu.alloc(layers * Self::STRIDE)?,
+            accepted: 0,
+        })
     }
 }
 
@@ -70,62 +59,93 @@ impl Gdn {
         &self,
         enc: &mut Encoder<'_>,
         work: &Work,
-        state: &Buffer,
-        history: &Buffer,
+        session: &State,
         layer: usize,
         batch: Batch,
     ) -> Result<f64> {
         let n = batch.rows;
-        let state = state.range(layer * STATE_BYTES, STATE_BYTES);
-        let history = history.range(layer * HISTORY_BYTES, HISTORY_BYTES);
+        let state = session.recurrent.range(layer * STATE_BYTES, STATE_BYTES);
+        let history = session.conv.range(layer * HISTORY_BYTES, HISTORY_BYTES);
         self.qkv.encode(enc, &work.mixed, &work.qkv, n);
         self.z.encode(enc, &work.mixed, &work.z, n);
         self.a.encode(enc, &work.mixed, &work.k, n);
         self.b.encode(enc, &work.mixed, &work.v, n);
         let mut seconds = enc.mark("gdn_input", 0.)?;
-
-        let (qkv, params, updates);
-        let (projected, gates, delta) = if batch.verify {
-            let scratch = &work.verify;
-            qkv = scratch.qkv.slice(layer * BLOCK * WIDTH * 4);
-            params = scratch.gates.slice(layer * BLOCK * 64 * 4);
-            updates = scratch.updates.slice(layer * BLOCK * 4096 * 4);
-            (&qkv, &params, &updates)
+        let offset = layer * Verification::STRIDE;
+        let prior = session.deferred.as_ref().unwrap_or(&work.verify);
+        if n <= BLOCK {
+            enc.dispatch(
+                "gdn_short",
+                &[
+                    &work.qkv,
+                    &self.conv,
+                    &history,
+                    &work.k,
+                    &work.v,
+                    &self.decay,
+                    &self.bias,
+                    &work.z,
+                    &self.norm,
+                    &state,
+                    &work.core,
+                    &prior.data.slice(offset),
+                    &work.verify.data.slice(offset),
+                ],
+                &[
+                    batch.position as u32,
+                    n as u32,
+                    u32::from(batch.verify),
+                    prior.accepted as u32,
+                ],
+                [32, 1, 1],
+                512,
+            );
         } else {
-            (&work.normalized, &work.index, &work.verify.updates)
-        };
-        enc.dispatch(
-            "gdn_conv",
-            &[
-                &work.qkv,
-                &self.conv,
-                &history,
-                &work.k,
-                &work.v,
-                &self.decay,
-                &self.bias,
-                projected,
-                gates,
-            ],
-            &[batch.position as u32],
-            [16, n, 1],
-            128,
-        );
-        remember(enc, &work.qkv, &history, batch);
-        enc.dispatch(
-            "gdn_scan",
-            &[projected, gates, &state, &work.core, delta],
-            &[n as u32, u32::from(batch.verify)],
-            [1024, 1, 1],
-            128,
-        );
-        enc.dispatch(
-            "gdn_gate",
-            &[&work.core, &work.z, &self.norm],
-            &[],
-            [n * 8, 1, 1],
-            128,
-        );
+            debug_assert!(!batch.verify);
+            enc.dispatch(
+                "gdn_conv",
+                &[
+                    &work.qkv,
+                    &self.conv,
+                    &history,
+                    &work.k,
+                    &work.v,
+                    &self.decay,
+                    &self.bias,
+                    &work.normalized,
+                    &work.index,
+                ],
+                &[batch.position as u32],
+                [16, n, 1],
+                128,
+            );
+            remember(enc, &work.qkv, &history, batch);
+            let (scan, columns) = if n >= 32 {
+                ("gdn_scan_four", 4)
+            } else {
+                ("gdn_scan", 1)
+            };
+            enc.dispatch(
+                scan,
+                &[
+                    &work.normalized,
+                    &work.index,
+                    &state,
+                    &work.core,
+                    &prior.data.slice(offset),
+                ],
+                &[n as u32, prior.accepted as u32],
+                [1024 / columns, 1, 1],
+                128,
+            );
+            enc.dispatch(
+                "gdn_gate",
+                &[&work.core, &work.z, &self.norm],
+                &[],
+                [n * 8, 1, 1],
+                128,
+            );
+        }
         seconds += enc.mark("gdn_recurrence", 0.)?;
         self.out.encode(enc, &work.core, &work.block, n);
         Ok(seconds)

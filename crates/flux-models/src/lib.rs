@@ -1,6 +1,8 @@
 mod config;
+pub mod llama;
 pub mod ple;
 pub mod qwen4;
+pub mod text;
 pub mod tokenizer;
 
 pub use config::{Architecture, ModelInfo};

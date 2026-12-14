@@ -15,10 +15,13 @@ use serde_json::{Value, json};
 use std::path::Path;
 
 pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
-    let tokenizer = Tokenizer::open(root)?;
     match ModelInfo::open(root)?.architecture {
+        Architecture::Llama => {
+            anyhow::bail!("此模型不支持这些单层测试，请使用 corpus、prefix 或 full")
+        }
         Architecture::Qwen4Moe => {
             let model = flux_models::qwen4::Model::open(root)?;
+            let tokenizer = Tokenizer::open(root)?;
             if ple_only {
                 ple::bench(&model, &tokenizer)
             } else {
@@ -47,10 +50,13 @@ pub fn summary(m: &Metrics, usage: &Usage) -> Value {
         "prefill_tps":(new_input>0 && m.prefill_seconds>0.0).then(|| new_input as f64/m.prefill_seconds),
         "decode_tps":(duration>0.0).then(|| (m.output_tokens-1) as f64/duration),
         "total_s":m.elapsed_seconds,"gpu_s":m.gpu_seconds,"metal_bytes":m.allocated_bytes,
+        "prefill_gpu_s":m.prefill_gpu_seconds,"decode_gpu_s":m.gpu_seconds-m.prefill_gpu_seconds,
         "resident_expert_layers": m.resident_expert_layers, "plain_steps": m.plain_steps,
         "p95_token_ms":intervals.get((intervals.len()*95).div_ceil(100).saturating_sub(1)),
+        "max_token_ms":intervals.last(),
         "tokens_per_round": (m.rounds>0).then(|| 1.0 + m.accepted as f64 / m.rounds as f64),
         "drafted":m.drafted,"accepted":m.accepted,"rounds":m.rounds,
+        "mtp_rounds":m.mtp_rounds,"dflash2_rounds":m.rounds-m.mtp_rounds,
         "draft_s":m.draft_seconds,"verify_s":m.verify_seconds,"commit_s":m.commit_seconds,
         "ple_worker_s_total":m.ple.worker_time.as_secs_f64(),"ple_rows_total":m.ple.requested_rows,
         "ple_cache_hits_total":m.ple.cache_hit_rows

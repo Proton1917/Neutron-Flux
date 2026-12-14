@@ -9,7 +9,7 @@ use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
 use flux_metal::{DecodeMode, Gpu, KvFormat, Options};
-use flux_models::{ModelInfo, ple::PleMode, tokenizer::Tokenizer};
+use flux_models::{ModelInfo, ple::PleMode, text::Tokenizer};
 use flux_runtime::Runtime;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
@@ -86,12 +86,13 @@ struct Config {
     backend: String,
     #[arg(long, value_parser=clap::value_parser!(u32).range(2..))]
     context_length: Option<u32>,
-    #[arg(long, default_value_t = 512)]
+    #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
     #[arg(long,default_value="bf16", value_parser=["bf16","int8"])]
     kv: String,
     #[arg(long,default_value="direct",value_parser=["direct","mmap"])]
     ple: String,
+    /// 默认自动选择。完整基准未指定此项时依次测量所有可用方式
     #[arg(long,value_parser=["plain","dflash2","mtp","auto"])]
     decode: Option<String>,
     #[arg(long)]
@@ -113,7 +114,7 @@ impl Config {
             } else {
                 PleMode::Mmap
             },
-            decode: match self.decode.as_deref().unwrap_or("plain") {
+            decode: match self.decode.as_deref().unwrap_or("auto") {
                 "dflash2" => DecodeMode::Dflash2,
                 "auto" => DecodeMode::Auto,
                 "mtp" => DecodeMode::Mtp,
@@ -153,7 +154,7 @@ fn inspect(root: &Path) -> Result<()> {
             "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
             "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
             "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
-            "dflash2": draft.join("model.safetensors").exists().then_some(draft),
+            "dflash2": (metadata.supports_dflash2() && draft.join("model.safetensors").is_file()).then_some(draft),
             "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
             "inspect_ms": start.elapsed().as_secs_f64() * 1e3
         }))?
@@ -226,7 +227,12 @@ async fn main() -> Result<()> {
             let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
             let runtime = Runtime::load(&config.model, config.options())?;
             if stats {
-                eprintln!("load {:.3} s", runtime.load_seconds());
+                eprintln!(
+                    "load {:.3} s · {:?} · {:?} KV",
+                    runtime.load_seconds(),
+                    runtime.options().decode,
+                    runtime.options().kv
+                );
             }
             let mut messages = Vec::new();
             if let Some(prompt) = prompt {
@@ -287,9 +293,11 @@ async fn main() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
             let runtime = Runtime::load(&config.model, config.options())?;
             eprintln!(
-                "{id} · http://{} · {:.3} s",
+                "{id} · http://{} · {:.3} s · {:?} · {:?} KV",
                 listener.local_addr()?,
-                runtime.load_seconds()
+                runtime.load_seconds(),
+                runtime.options().decode,
+                runtime.options().kv
             );
             flux_server::serve(
                 listener,
@@ -330,12 +338,18 @@ async fn main() -> Result<()> {
                 Suite::Full => {
                     let metadata = ModelInfo::open(model)?;
                     let mut options = config.options();
-                    let mut modes = vec![options.decode];
+                    let mut modes = vec![if config.decode.is_none() {
+                        DecodeMode::Plain
+                    } else {
+                        options.decode
+                    }];
                     if config.decode.is_none() {
-                        if metadata.text.mtp_num_hidden_layers > 0 {
+                        if metadata.supports_mtp() {
                             modes.push(DecodeMode::Mtp);
                         }
-                        if options.draft_path(model)?.join("config.json").is_file() {
+                        if metadata.supports_dflash2()
+                            && options.draft_path(model)?.join("config.json").is_file()
+                        {
                             modes.push(DecodeMode::Dflash2);
                         }
                     }
@@ -353,7 +367,8 @@ async fn main() -> Result<()> {
                             id,
                         )
                         .await?;
-                        report["decode"] = json!(format!("{mode:?}").to_lowercase());
+                        report["decode"] =
+                            json!(format!("{:?}", runtime.options().decode).to_lowercase());
                         report["memory"] = mode_monitor.finish()?;
                         reports.push(report);
                     }
@@ -386,7 +401,7 @@ async fn main() -> Result<()> {
                         Some(path) => std::fs::read_to_string(path)?,
                         None => include_str!("../../flux-runtime/src/cache.rs").to_owned(),
                     };
-                    let tokens = Tokenizer::open(model)?.encode_ordinary(&text);
+                    let tokens = Tokenizer::open(model)?.encode_ordinary(&text)?;
                     flux_metal::Model::load(model, config.options())?.profile(&tokens)?
                 }
             };

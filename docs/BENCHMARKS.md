@@ -2,9 +2,31 @@
 
 以下实测使用 Apple M4 Pro，20 核 GPU，48 GiB 统一内存，macOS 27.2.1 和 Rust 1.96.0。测试模型、KV 精度、语料、计时与重复次数分别列出。图表中的 tok/s 均按实际输入或最终输出计数。
 
-## MLX 4bit 整模型续写
+## 默认解码器与公开基线
 
-测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) v1.4、检查点自带的 MTP、512 行分块和按需读取的 PLE。草稿和主模型共享输出权重。每个长度关闭前缀复用，采用贪心解码。语料中的控制符按分词器定义编码，生成期间保留 EOS，达到 128 个 token 后停止。每行是一次完整请求。
+测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) 的 [MLX 4bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)。`auto` 选择原生 MTP，使用 BF16 KV、1,024 行分块和 262,144 个位置。编译环境为 Xcode 27.3 和 Metal 32023.928。每个请求从头预填充，按贪心方式续写 128 个 token。输入长度交替出现，各预热两次、正式测七次。
+
+| 输入 | 预填充 | 相对 oMLX | 解码 | 相对 oMLX | 首 token 等待 | 间隔 P95 | 请求总耗时 | 每轮提交 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,024 | 913.06 | +33.1% | 109.48 | +40.0% | 1.122 s | 22.76 ms | 2.29 s | 1.98 |
+| 4,096 | 883.70 | +8.0% | 150.30 | +33.7% | 4.636 s | 48.10 ms | 5.48 s | 5.52 |
+| 8,192 | 875.81 | +0.3% | 99.02 | +54.0% | 9.354 s | 27.75 ms | 10.65 s | 1.98 |
+| 16,384 | 869.94 | +1.2% | 103.63 | +22.9% | 18.834 s | 32.79 ms | 20.07 s | 2.27 |
+
+每一列取各次请求的中位数，间隔 P95 也先在请求内计算。四档解码速度都超过[公开基线](#m4-pro-对照与验收目标)的 1.2 倍，8,192 档低于额外的 100 tok/s 下限。预填充达到 1.2 倍的只有 1,024 档。各档重复生成的 ID 完全一致，并逐个对照了普通解码的 512 个输出 token。该次模型加载耗时 0.328 秒。6,202 次采样的内存压力均正常，最小内存余量为 8.11 GiB，交换空间峰值增量为 0。系统热状态峰值为 `fair`，结束时恢复到 `nominal`。
+
+令 `MODEL` 指向本地模型目录，`CORPUS` 指向 oMLX v0.8.6rc1 的 [Code (Mixed) 原始文件](https://raw.githubusercontent.com/jundot/omlx/v0.8.6rc1/omlx/admin/bench_corpora/code_mixed.txt)。下列编号固定分词前的前缀，省略时使用随机编号。
+
+```sh
+ID=3b3ba19b-a662-4d83-9339-6a365328364b
+L=1024,4096,8192,16384
+nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
+  --benchmark-id "$ID" --lengths "$L,$L,$L,$L,$L,$L,$L,$L,$L" --output-tokens 128
+```
+
+## 首次发布的 MLX 4bit 续写结果
+
+首轮测试使用 [b53b97a](https://github.com/Proton1917/Neutron-Flux/tree/b53b97a058a72bd4d49669d4fdce54df8a324f0c)、[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) v1.4、检查点自带的 MTP、512 行分块和按需读取的 PLE。草稿和主模型共享输出权重。每个长度关闭前缀复用，采用贪心解码。语料中的控制符按分词器定义编码，生成期间保留 EOS，达到 128 个 token 后停止。每行是一次完整请求。
 
 | 输入 | KV | Prefill | Decode | 验证轮数 | Metal 分配量 |
 | ---: | --- | ---: | ---: | ---: | ---: |
@@ -18,18 +40,32 @@
 
 同一份语料在不同位置的续写难度相差很大。4K 的 C++ 绑定代码包含多段相似的参数清单，8K 之后是压缩过的 JavaScript。长请求末尾的代码也具有重复结构。结果同时受输入内容、草稿接受率和内存状态影响。
 
-### 复现
-
-将 `MODEL` 指向本地权重，将 `CORPUS` 指向 oMLX v0.8.6rc1 的 [Code (Mixed) 原始文件](https://raw.githubusercontent.com/jundot/omlx/v0.8.6rc1/omlx/admin/bench_corpora/code_mixed.txt)。以下 ID 固定分词前的前缀，省略时使用随机 ID。
+复现首轮数据时切换到表中注明的提交，沿用上文的模型、语料和编号。
 
 ```sh
-ID=3b3ba19b-a662-4d83-9339-6a365328364b
 nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
   --benchmark-id "$ID" --lengths 1024,4096,8192 --output-tokens 128 \
-  --decode mtp --kv bf16 --context-length 16384
+  --decode mtp --kv bf16 --chunk-size 512 --context-length 16384
 nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
   --benchmark-id "$ID" --lengths 200000,262016 --output-tokens 128 \
-  --decode mtp --kv int8 --context-length 262144
+  --decode mtp --kv int8 --chunk-size 512 --context-length 262144
+```
+
+## BF16 KV 整窗口检查
+
+另一次开发测试在同一进程内连续执行两次长请求。使用相同的主模型、语料前缀与输出长度，采用 1,024 行分块、MTP 和 BF16 KV。两个请求均未复用前缀。下表记录引入新的草稿截断策略之前的单次测量。
+
+| 输入 token | 输出 token | 首 token 等待 | 预填充 tok/s | 解码 tok/s | Metal 分配量 |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 200,000 | 128 | 259.70 s | 770.11 | 139.50 | 23.34 GiB |
+| 262,016 | 128 | 343.36 s | 763.11 | 147.65 | 24.81 GiB |
+
+共采样 10,635 次，内存压力均正常，交换空间峰值增量为 0。40 层路由专家全部常驻。两次请求之间，旧会话释放的固定页由系统逐步收回。缓存管理器在分配新页前检查余量，必要时降低常驻层数。两组整窗口记录的分块、计算内核和草稿策略都有变化，不能单独用来估计 KV 精度的影响。
+
+```sh
+nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
+  --benchmark-id "$ID" --lengths 200000,262016 --output-tokens 128 \
+  --decode mtp --kv bf16 --chunk-size 1024 --context-length 262144
 ```
 
 ## 统计方法
@@ -38,18 +74,36 @@ nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
 
 首 token 等待时间含排队和预填充。持续解码以首个输出至最后一个输出的时间为分母，分子为输出数减一。一次验证释放的同批 token 使用同一时间戳。oMLX v0.8.6rc1 的公开生成速度分子使用完整输出数，128 个 token 时两种算法相差约 0.79%。
 
-## M4 Pro 首轮记录
+`corpus` 在原文前加上 `BENCH-`、不含连字符的测试编号和一个空格，按分词器定义识别控制符，再截到指定输入长度。`full` 对每档输入使用包含长度的独立前缀，将源码按普通文本编码。两个套件的输入位置和后续文本都有差异，统计时分别报告。
+
+```sh
+nflux bench --model "$MODEL" --suite full --input-file "$CORPUS" \
+  --benchmark-id "$ID" --output-tokens 1024 --kv bf16 \
+  --chunk-size 1024 --context-length 262144
+```
+
+## 数值检查
+
+投机验证与单步对照使用完全相同的前缀、KV 格式和目标模型。测试从真实源码取得 2,046 个前缀 token，依次分叉并验证 2 至 8 行。每一行均比较整个词表的 FP32 logits。拒绝块的最后一个位置后，再用单步计算该位置。这同时覆盖 2,048 个位置的分页边界、稀疏筛选开始处和递归状态的部分提交。
+
+独立 CPU 实现与 Metal 使用不同的浮点归约顺序。对照 64 个代码 token 时，修正块尾专家归约后，64 个位置的首选 token 和 640 组注意力索引一致，2,560 组专家集合中有 2,535 组相同。首次分歧出现在第 24 层，第八名附近的专家分数非常接近，后续层的隐藏状态因此会有差异。CPU 对照用于衡量计算误差，投机路径等价性单独用同一后端验证。
+
+## AutoRound 权重的首轮记录
 
 2026-12-14，macOS 27.2.1，20 核 GPU，48 GiB 统一内存，Rust 1.96.0。以下为研发期间的单次观察。使用 oMLX v0.8.6rc1 的 [Code (Mixed) 语料](https://github.com/jundot/omlx/blob/v0.8.6rc1/omlx/admin/bench_corpora/code_mixed.txt)，固定 `--benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b`，贪心生成 128 个 token，关闭请求间的前缀复用，采用 BF16 KV。表内速度均为 tok/s。
 
 | 模式 | 输入长度 | Prefill | Decode | 每轮平均提交 | Metal 分配量 |
 | --- | ---: | ---: | ---: | ---: | ---: |
+| 普通解码 | 1,024 | 275.6 | 31.24 | 1.00 | 17.47 GiB |
+| 普通解码 | 4,096 | 553.4 | 30.79 | 1.00 | 17.55 GiB |
 | DFlash2 | 1,024 | 601.6 | 22.49 | 2.51 | 16.30 GiB |
 | DFlash2 | 4,096 | 540.9 | 54.82 | 6.74 | 16.39 GiB |
 | MTP | 1,024 | 383.4 | 27.66 | 1.75 | 16.74 GiB |
 | MTP | 4,096 | 463.2 | 39.43 | 2.00 | 16.83 GiB |
 
-两组投机输出分别与对应的普通解码逐 token 一致。两次测试每 50 ms 采样，系统内存压力峰值为正常，交换空间增量为 0。Metal 统计包含 GPU 登记的文件页，单进程的物理内存统计会漏掉其中一部分。早期全量映射的普通解码基线为 29.96 和 28.86 tok/s，该内存策略曾触发系统预警。
+两组投机输出分别与对应的普通解码逐 token 一致。三种模式下的系统内存压力采样均正常，交换空间峰值增量为 0。Metal 统计包含 GPU 登记的文件页，单进程的物理内存统计会漏掉其中一部分。
+
+早期全量映射曾触发系统内存预警。当时普通解码分别为 29.96 和 28.86 tok/s。采用按需装入部分专家的版本后，普通解码分别快了 4.2% 和 6.7%，两个长度的 Metal 分配量都减少约 4.52 GiB。DFlash2 的两次观察从 20.80、68.23 变为 22.49、54.82 tok/s，4K 处的生成速度下降。以上比较使用相同的 AutoRound 权重和生成配置，每个长度的 128 个输出 token 均与改动前一致。切换到 Unbound 后，权重格式与模型行为都发生了变化，不能将两套权重的速度差全部归于内核优化。
 
 同一语料在 1K 处接着生成 Python 注释和版本常量，4K 处续写重复的 C++ 注册代码。投机解码吞吐量随内容和接受率变化。[oMLX 的社区记录](https://omlx.ai/benchmarks/performance/gykjdalf)使用 Unbound MLX 4bit、incoai DFlash2 和自适应验证。其 4K 结果为 112.4 tok/s，主模型精度、草稿和运行参数均会影响比较。
 
@@ -64,7 +118,7 @@ nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
 
 ## M4 Pro 对照与验收目标
 
-基线取自 [oMLX v0.8.6rc1 社区记录](https://omlx.ai/benchmarks/performance/gykjdalf)同一个测试会话。设备为 20 核 GPU、48 GiB 统一内存的 M4 Pro。测试采用 Code (Mixed)、Qwen4-35B-A3B-Unbound-MLX-4bit、incoai DFlash2、自适应验证和 SSD PLE。该会话的权重修订号未知。Neutron Flux 本机使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) v1.4 与 RadixArk 的 BF16 DFlash2。两者的模型来源与输入前缀存在差异。
+基线取自 [oMLX v0.8.6rc1 社区记录](https://omlx.ai/benchmarks/performance/gykjdalf)的同一个测试会话。设备为 20 核 GPU、48 GiB 统一内存的 M4 Pro。测试采用 Code (Mixed)、[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit、[Inco AI DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2)、自适应验证和 SSD PLE。该会话的主模型修订号与测试编号未知。Neutron Flux 本机使用主模型 v1.4，自带的预测头用于 MTP，独立草稿使用 RadixArk 的 BF16 DFlash2。即使采用同一份源码，测试编号的分词长度也能改变每一档实际续写的文本。
 
 按每档基线乘以 1.2，Decode 另设 100 tok/s 下限。速度单位均为 tok/s。测试期间采样的 macOS 内存压力须保持正常。
 

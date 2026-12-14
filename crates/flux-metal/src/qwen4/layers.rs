@@ -36,6 +36,11 @@ impl Mixer {
         rows: usize,
         tap: Option<usize>,
     ) {
+        self.normalize(enc, work, input, rows);
+        self.mix_normalized(enc, work, rows, tap);
+    }
+
+    pub(super) fn normalize(&self, enc: &Encoder<'_>, work: &Work, input: &Buffer, rows: usize) {
         enc.dispatch(
             "hc_rms",
             &[input, &self.norm, &work.normalized],
@@ -43,16 +48,91 @@ impl Mixer {
             [rows * STREAMS, 1, 1],
             256,
         );
-        self.down.encode(enc, &work.normalized, &work.low, rows);
-        if let Some(weight) = self.inject.as_ref() {
-            weight.encode(enc, &work.normalized, &work.gains, rows);
+    }
+
+    pub(super) fn inject_normalize(&self, enc: &Encoder<'_>, work: &Work, rows: usize) {
+        enc.dispatch(
+            "hc_residual_rms",
+            &[
+                &work.streams,
+                &self.norm,
+                &work.normalized,
+                &work.block,
+                &work.gains,
+            ],
+            &[],
+            [rows * STREAMS, 1, 1],
+            256,
+        );
+    }
+
+    pub(super) fn mix_normalized(
+        &self,
+        enc: &Encoder<'_>,
+        work: &Work,
+        rows: usize,
+        tap: Option<usize>,
+    ) {
+        if rows <= 8
+            && let Some(gate) = &self.inject
+            && let (Some(d), Some(g)) = (self.down.affine4_64(), gate.affine4_64())
+        {
+            let (kernel, batch, columns) = match rows {
+                1 => ("hc_low_one", 1, 1),
+                3 | 5 | 6 => ("hc_low_three", 3, 4),
+                _ => ("hc_low_two", 2, 2),
+            };
+            let groups = rows.div_ceil(batch) * self.down.outputs / (2 * columns);
+            enc.dispatch(
+                kernel,
+                &[
+                    &self.down.weight,
+                    &d.scale,
+                    &d.bias,
+                    &work.normalized,
+                    &work.low,
+                    &gate.weight,
+                    &g.scale,
+                    &g.bias,
+                    &work.gains,
+                ],
+                &[rows as u32, groups as u32],
+                [groups + rows * STREAMS, 1, 1],
+                256,
+            );
+        } else {
+            self.down.encode(enc, &work.normalized, &work.low, rows);
+            if let Some(weight) = self.inject.as_ref() {
+                weight.encode(enc, &work.normalized, &work.gains, rows);
+            }
+            enc.dispatch("hc_silu", &[&work.low], &[], [rows, 1, 1], 64);
         }
-        enc.dispatch("hc_silu", &[&work.low], &[], [rows, 1, 1], 64);
+        let tap = tap.map_or(u32::MAX, |index| index as u32);
+        if rows.is_multiple_of(64)
+            && let Some(coeff) = self.up.mpp_coefficients(64)
+        {
+            enc.dispatch(
+                "hc_affine_mix",
+                &[
+                    &self.up.weight,
+                    &coeff.scale,
+                    &coeff.bias,
+                    &work.low,
+                    &work.normalized,
+                    &work.mixed,
+                    &work.features,
+                ],
+                &[WIDTH as u32, self.up.inputs as u32, rows as u32, tap],
+                [WIDTH / 64, rows / 64, 1],
+                128,
+            );
+            return;
+        }
         self.up.encode(enc, &work.low, &work.gates, rows);
         enc.dispatch(
             "hc_mix",
             &[&work.normalized, &work.gates, &work.mixed, &work.features],
-            &[tap.map_or(u32::MAX, |index| index as u32)],
+            &[tap],
             [rows * 2, 1, 1],
             256,
         );

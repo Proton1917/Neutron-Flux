@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use flux_metal::{Model, Options, Output, Session};
@@ -37,6 +37,7 @@ pub(crate) struct PrefixCache {
     chunk: usize,
     page_tokens: usize,
     page_bytes: usize,
+    context_pages: usize,
     limit: usize,
     reserved: Cell<usize>,
     released: Notify,
@@ -66,6 +67,7 @@ impl PrefixCache {
             chunk: options.chunk_size,
             page_tokens: model.page_tokens(),
             page_bytes: model.kv_page_bytes(),
+            context_pages: options.context_length.div_ceil(model.page_tokens()),
             limit: (info.recommended_bytes as usize).saturating_sub(options.ple_cache_bytes),
             reserved: Cell::new(0),
             released: Notify::new(),
@@ -115,6 +117,35 @@ impl PrefixCache {
         prompt
     }
 
+    fn available(&self, model: &RefCell<Model>) -> Result<usize> {
+        let memory = flux_metal::Memory::read()?;
+        anyhow::ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
+        Ok(memory.headroom().min(
+            self.limit
+                .saturating_sub(model.borrow().info().allocated_bytes),
+        ))
+    }
+
+    async fn reclaim(&self, model: &RefCell<Model>, job: &Job, needed: usize) -> Result<usize> {
+        // GPU 命令结束、Metal 释放缓冲区和系统归还固定页是三个时点。
+        // 先等待上一批页面归还，再按实际缺口缩减常驻权重。
+        let mut available = self.available(model)?;
+        for attempt in 0..20 {
+            if available >= needed {
+                break;
+            }
+            job.check()?;
+            if attempt == 4 {
+                model
+                    .borrow_mut()
+                    .balance_memory(available, needed, false)?;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            available = self.available(model)?;
+        }
+        Ok(available)
+    }
+
     pub(crate) async fn prefill(
         &self,
         model: &RefCell<Model>,
@@ -145,6 +176,13 @@ impl PrefixCache {
         let total_pages = (tokens.len() + job.request.max_tokens).div_ceil(self.page_tokens);
         // 尾页发生写时复制，完整共享页已经计入 Metal 的实际分配量。
         let pages = total_pages - cached / self.page_tokens;
+        // 服务空闲时 Metal 可以暂时归还映射页。下一批会重新固定这些页，
+        // 不能把此时的空闲读数全部留给两份互不相关的长文。
+        if cached == 0 {
+            cache.retain(|s| {
+                s.tokens.len().div_ceil(self.page_tokens) + pages <= self.context_pages
+            });
+        }
         let mut active = loop {
             job.check()?;
             let start = Instant::now();
@@ -156,16 +194,15 @@ impl PrefixCache {
                 None => (model.borrow().new_session()?, Vec::new()),
             };
             let additional = self.reserved.get() + pages * self.page_bytes;
-            let fits = || -> Result<bool> {
-                let memory = flux_metal::Memory::read()?;
-                Ok(memory.pressure == 1
-                    && additional <= memory.headroom()
-                    && model.borrow().info().allocated_bytes + additional <= self.limit)
-            };
-            while cache.len() > usize::from(cached != 0) && !fits()? {
+            let mut available = self.available(model)?;
+            while cache.len() > usize::from(cached != 0) && available < additional {
                 cache.pop_front();
+                available = self.available(model)?;
             }
-            if fits()? {
+            if self.reserved.get() == 0 && available < additional {
+                available = self.reclaim(model, job, additional).await?;
+            }
+            if available >= additional {
                 metrics.queue_seconds = start.duration_since(job.start).as_secs_f64();
                 let reservation = (total_pages - tokens.len() / self.page_tokens) * self.page_bytes;
                 self.reserved.update(|bytes| bytes + reservation);
@@ -179,7 +216,9 @@ impl PrefixCache {
             }
             anyhow::ensure!(
                 self.reserved.get() != 0,
-                "当前可用内存不足以为请求预留 KV 缓存"
+                "KV 缓存需要 {} MiB，释放空闲页后可预留 {} MiB",
+                additional >> 20,
+                available >> 20
             );
             drop(session);
             self.released.notified().await;
@@ -189,10 +228,21 @@ impl PrefixCache {
         let mut branched = false;
         while offset < tokens.len() {
             job.check()?;
-            let memory = flux_metal::Memory::read()?;
-            if memory.pressure != 1 || memory.headroom() < self.page_bytes {
-                cache.clear();
-                anyhow::bail!("系统内存余量较低，已释放前缀缓存并终止当前预填充");
+            let remaining = (tokens.len() / self.page_tokens - offset / self.page_tokens)
+                * self.page_bytes
+                + self.reserved.get();
+            let mut available = self.available(model)?;
+            while !cache.is_empty() && available < remaining {
+                cache.pop_front();
+                available = self.available(model)?;
+            }
+            if offset > cached {
+                // 第一批真正提交后再评估常驻权重。路由表只在批次间切换。
+                model.borrow_mut().balance_memory(
+                    available,
+                    remaining,
+                    offset - cached <= self.chunk || offset.is_multiple_of(self.page_tokens),
+                )?;
             }
             let mut end = (offset + self.chunk).min(tokens.len());
             let split = match prompt.split.get() {
@@ -203,6 +253,17 @@ impl PrefixCache {
             if branch {
                 end = split;
                 branched = true;
+            }
+            let next =
+                (end.div_ceil(self.page_tokens) - offset / self.page_tokens) * self.page_bytes;
+            if available < next {
+                let free = self.reclaim(model, job, next).await?;
+                anyhow::ensure!(
+                    free >= next,
+                    "追加 KV 缓存需要 {} MiB，当前可用 {} MiB",
+                    next >> 20,
+                    free >> 20
+                );
             }
             let final_chunk = end == tokens.len();
             let output = if final_chunk || branch {
@@ -246,6 +307,7 @@ impl PrefixCache {
             }
         }
         metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
+        metrics.prefill_gpu_seconds = metrics.gpu_seconds;
         Ok(active)
     }
 }

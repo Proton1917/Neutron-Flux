@@ -14,9 +14,35 @@ pub(crate) struct Affine {
     pub(crate) bias: Buffer,
     pub(crate) bits: usize,
     pub(crate) group: usize,
+    pub(crate) fp16: bool,
 }
 
 impl Matrix {
+    pub(crate) fn affine4_64(&self) -> Option<&Affine> {
+        self.affine
+            .as_ref()
+            .filter(|a| !a.fp16 && a.bits == 4 && a.group == 64)
+    }
+
+    pub(crate) fn mpp_coefficients(&self, tile: usize) -> Option<&Affine> {
+        self.affine4_64()
+            .filter(|_| cfg!(metal4) && self.outputs.is_multiple_of(tile))
+    }
+
+    pub(crate) fn draft_token(&self, enc: &Encoder<'_>, x: &Buffer, out: &Buffer) {
+        if let Some(a) = self.affine4_64() {
+            enc.dispatch(
+                "affine4_one",
+                &[&self.weight, &a.scale, &a.bias, x, out],
+                &[self.inputs as u32, self.outputs as u32, 1, 64],
+                [1, self.outputs / 2, 1],
+                32,
+            );
+        } else {
+            self.encode(enc, x, out, 1);
+        }
+    }
+
     pub(crate) fn encode(&self, enc: &Encoder<'_>, x: &Buffer, out: &Buffer, rows: usize) {
         let Some(affine) = self.affine.as_ref() else {
             return enc.linear(&self.weight, x, out, rows, self.outputs, self.inputs);
@@ -32,12 +58,28 @@ impl Matrix {
         } else {
             0
         };
-        if bulk > 0 {
-            let kernel = match (affine.bits, tile) {
-                (4, 64) => "affine4_mm64",
-                (4, _) => "affine4_mm32",
-                (_, 64) => "affine8_mm64",
-                _ => "affine8_mm32",
+        if bulk > 0 && self.mpp_coefficients(tile).is_some() {
+            enc.dispatch(
+                if tile == 64 {
+                    "affine4_mpp64"
+                } else {
+                    "affine4_mpp32"
+                },
+                &[&self.weight, &affine.scale, &affine.bias, x, out],
+                &[self.outputs as u32, self.inputs as u32, bulk as u32],
+                [self.outputs / tile, bulk / tile, 1],
+                tile * 2,
+            );
+        } else if bulk > 0 {
+            let kernel = match (affine.bits, tile, affine.fp16) {
+                (4, 64, false) => "affine4_mm64",
+                (4, _, false) => "affine4_mm32",
+                (_, 64, false) => "affine8_mm64",
+                (_, _, false) => "affine8_mm32",
+                (4, 64, true) => "affine4_mm64_f16",
+                (4, _, true) => "affine4_mm32_f16",
+                (_, 64, true) => "affine8_mm64_f16",
+                (_, _, true) => "affine8_mm32_f16",
             };
             enc.dispatch(
                 kernel,
@@ -61,20 +103,52 @@ impl Matrix {
         ];
         let buffers = [&self.weight, &affine.scale, &affine.bias, &x, &out];
         let wide = affine.bits == 8;
-        if !wide && affine.group == 64 && self.outputs <= 4 {
+        let grouped_bf16 = !affine.fp16 && affine.group == 64;
+        if grouped_bf16 && !wide && self.outputs <= 4 {
+            let (kernel, groups) = if self.outputs == 4 && rows >= 32 {
+                ("affine4_injection_four", 1)
+            } else {
+                ("affine4_injection", self.outputs)
+            };
+            enc.dispatch(kernel, &buffers, &params, [groups, rows, 1], 256);
+        } else if grouped_bf16 && !wide && rows <= 8 && self.outputs <= 256 && self.inputs >= 1024 {
+            let width = rows.min(4);
+            let kernels = [
+                "affine4_one_split",
+                "affine4_two_split",
+                "affine4_three_split",
+                "affine4_four_split",
+            ];
             enc.dispatch(
-                "affine4_injection",
+                kernels[width - 1],
                 &buffers,
                 &params,
-                [self.outputs, rows, 1],
-                256,
+                [rows.div_ceil(width), self.outputs / 2, 1],
+                128,
             );
-        } else if wide
-            && affine.group == 64
-            && self.outputs.is_multiple_of(8)
-            && self.outputs <= 256
-            && rows >= 2
+        } else if grouped_bf16
+            && !wide
+            && rows <= 8
+            && self.inputs >= 1024
+            && (512..=8192).contains(&self.outputs)
+            && self.outputs.is_multiple_of(4)
         {
+            // 保留单步的输入分区和归约顺序。超过五行时分成两组以控制寄存器占用。
+            let (kernel, columns, groups) = match rows {
+                1 => ("affine4_one", 2, 1),
+                2 => ("affine4_two", 4, 1),
+                3 | 6 => ("affine4_three", 4, rows / 3),
+                5 => ("affine4_five", 2, 1),
+                _ => ("affine4_four", 2, rows.div_ceil(4)),
+            };
+            enc.dispatch(
+                kernel,
+                &buffers,
+                &params,
+                [groups, self.outputs / columns, 1],
+                32,
+            );
+        } else if grouped_bf16 && wide && self.outputs.is_multiple_of(8) {
             enc.dispatch(
                 "affine8_narrow",
                 &buffers,
@@ -82,11 +156,7 @@ impl Matrix {
                 [self.outputs / 8, rows.div_ceil(8), 1],
                 256,
             );
-        } else if !wide
-            && affine.group == 64
-            && self.outputs.is_multiple_of(16)
-            && (rows >= 2 || self.outputs <= 256 && self.inputs >= 2048)
-        {
+        } else if grouped_bf16 && !wide && self.outputs.is_multiple_of(16) {
             let (kernel, cols, threads) = match (self.outputs, self.inputs) {
                 (..=256, _) => ("affine4_narrow", 8, 256),
                 (16384.., _) => ("affine4_long", 16, 32),
@@ -102,7 +172,12 @@ impl Matrix {
             );
         } else if rows < 4 || !self.outputs.is_multiple_of(32) {
             enc.dispatch(
-                if wide { "affine8_mv" } else { "affine4_mv" },
+                match (wide, affine.fp16) {
+                    (false, false) => "affine4_mv",
+                    (true, false) => "affine8_mv",
+                    (false, true) => "affine4_mv_f16",
+                    (true, true) => "affine8_mv_f16",
+                },
                 &buffers,
                 &params,
                 [self.outputs.div_ceil(16), rows, 1],
@@ -110,10 +185,11 @@ impl Matrix {
             );
         } else {
             enc.dispatch(
-                if wide {
-                    "affine8_verify"
-                } else {
-                    "affine4_verify"
+                match (wide, affine.fp16) {
+                    (false, false) => "affine4_verify",
+                    (true, false) => "affine8_verify",
+                    (false, true) => "affine4_verify_f16",
+                    (true, true) => "affine8_verify_f16",
                 },
                 &buffers,
                 &params,
@@ -125,6 +201,32 @@ impl Matrix {
 }
 
 impl Encoder<'_> {
+    pub(crate) fn greedy(
+        &self,
+        logits: &Buffer,
+        top: &Buffer,
+        winners: &Buffer,
+        rows: usize,
+        vocabulary: usize,
+        mask: [u32; 2],
+    ) {
+        let blocks = vocabulary.div_ceil(2048);
+        self.dispatch(
+            "greedy_tiles",
+            &[logits, top],
+            &[vocabulary as u32, blocks as u32, mask[0], mask[1]],
+            [blocks, rows, 1],
+            256,
+        );
+        self.dispatch(
+            "greedy_tokens",
+            &[top, winners],
+            &[blocks as u32],
+            [rows, 1, 1],
+            32,
+        );
+    }
+
     pub(crate) fn linear(
         &self,
         weight: &Buffer,
@@ -173,8 +275,8 @@ impl Encoder<'_> {
                     &out.slice(bulk * outputs * 4),
                 ],
                 &shape,
-                [outputs.div_ceil(128), blocks, 1],
-                128,
+                [outputs / 16, blocks, 1],
+                64,
             );
             bulk += blocks * 8;
         }

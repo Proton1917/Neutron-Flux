@@ -2,11 +2,23 @@ use std::{fs, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use flux_core::{Delta, Event, GenerateRequest, Sampling, Usage};
-use flux_models::tokenizer::Tokenizer;
+use flux_models::text::Tokenizer;
 use flux_runtime::{Metrics, Runtime};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+fn report(runtime: &Runtime, records: Vec<Value>) -> Value {
+    let options = runtime.options();
+    json!({
+        "load_s":runtime.load_seconds(),
+        "decode":format!("{:?}",options.decode).to_lowercase(),
+        "kv":format!("{:?}",options.kv).to_lowercase(),
+        "chunk_size":options.chunk_size,
+        "context_length":options.context_length,
+        "runs":records
+    })
+}
 
 pub async fn continuation(
     runtime: &Runtime,
@@ -18,7 +30,7 @@ pub async fn continuation(
     let source = corpus(file)?;
     let run = run.unwrap_or_else(Uuid::new_v4);
     let tokenizer = runtime.tokenizer();
-    let tokens = tokenizer.encode(&format!("BENCH-{} {source}", run.simple()));
+    let tokens = tokenizer.encode(&format!("BENCH-{} {source}", run.simple()))?;
     ensure!(
         tokens.len() >= lengths.iter().copied().max().unwrap_or(0).max(32),
         "基准语料共有 {} 个 token，请指定更长的 --input-file",
@@ -36,7 +48,7 @@ pub async fn continuation(
         eprintln!("{row}");
         records.push(row);
     }
-    Ok(json!({"load_s":runtime.load_seconds(), "runs":records}))
+    Ok(report(runtime, records))
 }
 
 pub(crate) fn corpus(file: Option<&Path>) -> Result<String> {
@@ -67,7 +79,7 @@ pub(crate) fn prompt(
 ) -> Result<Vec<u32>> {
     let placeholder = "NF_DOCUMENT_PLACEHOLDER";
     let ids = tokenizer.chat(&[json!({"role":"user","content":format!("Read the following document.\n\n{placeholder}\n\n{question}")})],&[],false)?;
-    let marker = tokenizer.encode_ordinary(placeholder);
+    let marker = tokenizer.encode_ordinary(placeholder)?;
     let at = ids
         .windows(marker.len())
         .position(|w| w == marker)
@@ -141,7 +153,7 @@ pub async fn prefix(
     max_tokens: usize,
     file: Option<&Path>,
 ) -> Result<Value> {
-    let text = runtime.tokenizer().encode_ordinary(&corpus(file)?);
+    let text = runtime.tokenizer().encode_ordinary(&corpus(file)?)?;
     let mut records = Vec::new();
     for &len in lengths {
         let tokens = prompt(
@@ -170,5 +182,5 @@ pub async fn prefix(
             records.push(report);
         }
     }
-    Ok(json!({"load_s":runtime.load_seconds(),"runs":records}))
+    Ok(report(runtime, records))
 }

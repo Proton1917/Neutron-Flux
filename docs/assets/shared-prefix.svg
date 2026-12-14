@@ -1,0 +1,53 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1260" height="320" viewBox="0 0 1260 320" role="img" aria-labelledby="title desc">
+  <title id="title">Neutron Flux shared prefix on Apple M4 Pro</title>
+  <desc id="desc">Two concurrent Chat Completions queries reused 258,551 tokens each. The Rust edition query took 0.376 seconds. The page length query took 0.424 seconds.</desc>
+  <defs>
+    <linearGradient id="bg" x2="1" y2=".15">
+      <stop stop-color="#090f20"/><stop offset=".6" stop-color="#0e1936"/><stop offset="1" stop-color="#080f22"/>
+    </linearGradient>
+    <linearGradient id="bend" x1="0" x2="1">
+      <stop stop-color="#56f8dc"/><stop offset=".68" stop-color="#729aff"/><stop offset="1" stop-color="#b19eff"/>
+    </linearGradient>
+    <pattern id="pages" x="52" y="156" width="18" height="12" patternUnits="userSpaceOnUse">
+      <rect width="14" height="8" rx="2.5" fill="#54e2d3"/>
+    </pattern>
+    <pattern id="mesh" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1.2" fill="#83baff" opacity=".18"/>
+    </pattern>
+    <radialGradient id="glow">
+      <stop stop-color="#89fbff" stop-opacity=".38"/><stop offset="1" stop-color="#43d8ff" stop-opacity="0"/>
+    </radialGradient>
+    <path id="branch" d="M452 190 H494 C564 190 552 91 616 91 H680"/>
+    <path id="fork" d="M494 190 C562 190 566 230 616 230 H680"/>
+  </defs>
+  <rect width="1260" height="320" rx="22" fill="url(#bg)"/>
+  <rect x="422" y="20" width="304" height="280" fill="url(#mesh)"/>
+  <g fill="none" stroke="url(#bend)" stroke-linecap="round">
+    <g opacity=".09" stroke-width="19"><use href="#branch"/><use href="#fork"/></g>
+    <g opacity=".42" stroke-width="5"><use href="#branch"/><use href="#fork"/></g>
+    <g stroke-width="2"><use href="#branch"/><use href="#fork"/></g>
+  </g>
+  <g fill="#8ffced">
+    <circle cx="494" cy="190" r="58" fill="url(#glow)"/>
+    <circle cx="494" cy="190" r="7" stroke="#1b455f" stroke-width="4"/>
+    <circle cx="452" cy="190" r="3.5"/>
+  </g>
+  <g fill="#c2b6ff">
+    <circle cx="679" cy="91" r="5"/><circle cx="679" cy="230" r="5"/>
+  </g>
+  <g font-family="Menlo,Consolas,monospace" font-size="21" fill="#b1c7e7">
+    <text x="52" y="57" fill="#69ebe2">cached_tokens</text>
+    <text x="52" y="127" font-family="Helvetica Neue,Arial,sans-serif" font-size="70" font-weight="700" letter-spacing="-1" fill="#f0f6ff">258,551</text>
+    <rect x="52" y="156" width="378" height="72" fill="url(#pages)"/>
+    <text x="52" y="273">126 × 2,048 + 503</text>
+    <text x="720" y="74">Cargo.toml</text>
+    <text x="720" y="115" fill="#f0f6ff" font-size="28">edition = "2024"</text>
+    <text x="720" y="215">attention.metal</text>
+    <text x="720" y="256" fill="#f0f6ff" font-size="28">PageTokens = 2048</text>
+  </g>
+  <path d="M714 160 H1208" stroke="#293b5b" stroke-width="1.5"/>
+  <g fill="#bfafff" font-family="Helvetica Neue,Arial,sans-serif" font-weight="600" font-size="43" text-anchor="end">
+    <text x="1208" y="106">0.376 s</text>
+    <text x="1208" y="247">0.424 s</text>
+  </g>
+</svg>

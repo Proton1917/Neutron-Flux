@@ -117,6 +117,7 @@ pub(crate) struct Moe {
     shared_gate: Buffer,
     experts: Buffer,
     shards: Vec<Buffer>,
+    routed: Vec<Buffer>,
     mtp: bool,
     mlx: bool,
     staging: Option<Rc<Staging>>,
@@ -152,6 +153,7 @@ impl Moe {
             weights.bf16(&format!("{prefix}.shared_expert_gate.weight"), &[1, HIDDEN])?
         };
         let mut shards = Vec::<Buffer>::new();
+        let mut routed_shards = Vec::<Buffer>::new();
         let mut host = Vec::new();
         let mut offset = 0;
         // MLX 沿第 0 维堆放路由专家。暂存区按专家连续排列，常驻模式沿用各原始张量的步长。
@@ -168,11 +170,17 @@ impl Moe {
                 let tensor = weights.get(&name, dtype, shape)?;
                 let ptr = tensor.gpu_address();
                 let stride = tensor.len() / count;
-                if !shards
+                let buffers = if routed && mlx && !mtp {
+                    host.push(weights.host(&name, dtype, shape)?);
+                    &mut routed_shards
+                } else {
+                    &mut shards
+                };
+                if !buffers
                     .iter()
                     .any(|s| s.resource_id() == tensor.resource_id())
                 {
-                    shards.push(tensor);
+                    buffers.push(tensor);
                 }
                 Ok((ptr, stride))
             };
@@ -246,11 +254,43 @@ impl Moe {
             shared_gate,
             experts,
             shards,
+            routed: routed_shards,
             mtp,
             mlx,
             staging: staging.cloned(),
             host,
         })
+    }
+
+    pub(super) fn place(&mut self, gpu: &Gpu, staging: Option<&Rc<Staging>>) -> Result<()> {
+        // 仅在整个批次完成后更改地址。共享专家始终保留原地址和最后一项表记录。
+        debug_assert!(self.mlx && !self.mtp && self.host.len() == 9);
+        let mut table = vec![[[0u64; 3]; 3]; EXPERTS];
+        let mut mapped = Vec::new();
+        let mut offset = 0;
+        for (field, source) in self.host.iter().enumerate() {
+            let size = source.data().len() / EXPERTS;
+            let (base, stride) = if let Some(staging) = staging {
+                (
+                    staging.arena.gpu_address() + offset as u64,
+                    staging.arena.len() / EXPERTS,
+                )
+            } else {
+                let buffer = source.bind(gpu)?;
+                let base = buffer.gpu_address();
+                mapped.push(buffer);
+                (base, size)
+            };
+            for (id, entry) in table.iter_mut().enumerate() {
+                entry[field / 3][field % 3] = base + (id * stride) as u64;
+            }
+            offset += size;
+        }
+        debug_assert_eq!(offset * EXPERTS, routed_bytes(true));
+        self.experts.write(&table);
+        self.routed = mapped;
+        self.staging = staging.cloned();
+        Ok(())
     }
 
     pub(crate) fn encode(
@@ -290,10 +330,11 @@ impl Moe {
             );
             enc.use_resource(&staging.arena, false);
         }
-        for shard in &self.shards {
+        for shard in self.shards.iter().chain(&self.routed) {
             enc.use_resource(shard, false);
         }
-        let grouped = !self.mtp && rows >= if self.mlx { 2 } else { 8 };
+        let grouped = !self.mtp && (self.mlx || rows >= 8);
+        let short = grouped && self.mlx && rows <= 8;
         if grouped {
             enc.dispatch(
                 "moe_group",
@@ -307,30 +348,29 @@ impl Moe {
             (false, false) => (["moe_gate_up", "moe_down"], [8, 8]),
             (false, true) => (["moe_group_gate_up", "moe_group_down"], [16, 32]),
             (true, false) => (["moe_affine_gate_up", "moe_affine_down"], [8, 8]),
-            (true, true) if rows <= 8 => (
-                ["moe_affine_short_gate_up", "moe_affine_short_down"],
-                [8, 16],
-            ),
+            (true, true) if short => (["moe_affine_gate_up", "moe_affine_short_down"], [8, 16]),
             (true, true) => (
                 ["moe_affine_group_gate_up", "moe_affine_group_down"],
                 [16, 32],
             ),
         };
-        for (name, x, y, blocks) in [
+        for (name, x, y, blocks, by_expert) in [
             (
                 kernels[0],
                 input,
                 &scratch.hidden,
                 EXPERT_WIDTH / tile_cols[0],
+                grouped && !short,
             ),
             (
                 kernels[1],
                 &scratch.hidden,
                 &scratch.projected,
                 HIDDEN / tile_cols[1],
+                grouped,
             ),
         ] {
-            if grouped {
+            if by_expert {
                 enc.dispatch(
                     name,
                     &[&self.experts, &scratch.tile_count, &scratch.tiles, x, y],

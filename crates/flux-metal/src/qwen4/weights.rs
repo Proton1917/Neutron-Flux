@@ -38,6 +38,10 @@ impl HostTensor {
     pub fn data(&self) -> &[u8] {
         &self.map[self.bytes.clone()]
     }
+
+    pub fn bind(&self, gpu: &Gpu) -> Result<Buffer> {
+        gpu.map_range(self.map.clone(), self.bytes.start, self.bytes.len())
+    }
 }
 
 struct Span {
@@ -224,6 +228,7 @@ impl<'a> Mapped<'a> {
                     bias,
                     bits,
                     group,
+                    fp16: false,
                 }),
             )
         };

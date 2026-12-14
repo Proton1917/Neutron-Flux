@@ -3,15 +3,15 @@ use std::time::Instant;
 
 use anyhow::{Context, Result};
 use flux_core::{Event, Usage};
-use flux_metal::{DecodeMode, Model, Options, Output as Head, Session};
-use flux_models::tokenizer::Tokenizer;
+use flux_metal::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
+use flux_models::text::Tokenizer;
 
 use crate::cache::Active;
 use crate::output::Output;
 use crate::sampling::{Decision, Sampler};
 use crate::{Job, Metrics};
 
-use crate::depth::Adaptive;
+use crate::depth::{Adaptive, Native};
 
 struct Generation<'a> {
     job: &'a Job,
@@ -37,12 +37,37 @@ impl Generation<'_> {
         self.accept(token)
     }
 
+    fn single_step(
+        &mut self,
+        model: &mut Model,
+        session: &mut Session,
+        anchor: u32,
+        metrics: &mut Metrics,
+    ) -> Result<()> {
+        let result = model.forward(
+            session,
+            &[anchor],
+            self.greedy.map_or(Head::Last, Head::Greedy),
+        )?;
+        metrics.gpu_seconds += result.gpu_seconds;
+        if let Some(&id) = result.greedy.first() {
+            self.accept(id)
+        } else {
+            let mut logits = result
+                .logits
+                .into_iter()
+                .next()
+                .context("单步解码缺少 logits")?;
+            self.next(&mut logits)
+        }
+    }
+
     fn speculate(
         &mut self,
         model: &mut Model,
         session: &mut Session,
         anchor: u32,
-        depth: usize,
+        plan: DraftPlan,
         metrics: &mut Metrics,
     ) -> Result<usize> {
         let start = Instant::now();
@@ -53,12 +78,12 @@ impl Generation<'_> {
             anchor,
             request.sampling.temperature,
             &self.uniforms,
-            depth,
+            plan,
         )?;
         metrics.gpu_seconds += proposal.gpu_seconds;
         self.job.check()?;
         let available = request.max_tokens - self.output.usage.completion_tokens;
-        let count = available.min(proposal.tokens.len()).min(depth);
+        let count = available.min(proposal.tokens.len()).min(plan.depth);
         self.block.clear();
         self.block.push(anchor);
         self.block.extend_from_slice(&proposal.tokens[..count]);
@@ -67,6 +92,12 @@ impl Generation<'_> {
         metrics.draft_seconds += start.elapsed().as_secs_f64();
 
         let start = Instant::now();
+        if count == 0 {
+            // 预测头已缓存锚点。主模型只需执行本步，不用写入或回放推测状态。
+            self.single_step(model, session, anchor, metrics)?;
+            metrics.verify_seconds += start.elapsed().as_secs_f64();
+            return Ok(1);
+        }
         let mut result = model.verify(session, &self.block, self.greedy)?;
         metrics.gpu_seconds += result.gpu_seconds;
         // 每行 logits 预测下一位置。修正 token 或全接受后的下一 token 留作下轮锚点。
@@ -160,7 +191,8 @@ pub(crate) async fn generate(
         uniforms: vec![0.0; width - 1],
         greedy,
     };
-    let mut adaptive = Adaptive::new(width - 1);
+    let mut adaptive = (options.decode == DecodeMode::Auto).then(|| Adaptive::new(width - 1));
+    let mut native = (options.decode == DecodeMode::Mtp).then(|| Native::new(width - 1));
     generation.next(&mut active.logits)?;
     metrics.first_token_seconds = job.start.elapsed().as_secs_f64();
     loop {
@@ -199,36 +231,38 @@ pub(crate) async fn generate(
         let session = &mut active.session;
         let slots = options.context_length - session.len();
         let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
-        let depth = if width <= 1 || slots < width {
-            0
-        } else if options.decode == DecodeMode::Auto {
-            adaptive.choose(remaining)
+        let plan = if width <= 1 || slots < width || remaining <= 1 {
+            DraftPlan::from(0)
+        } else if let Some(plan) = &adaptive {
+            plan.choose(remaining).into()
         } else {
-            (width - 1).min(remaining)
+            let limit = (width - 1).min(remaining - 1);
+            native
+                .as_ref()
+                .map_or(limit.into(), |plan| plan.choose(limit))
         };
+        let depth = plan.depth;
         let mut model = model.borrow_mut();
+        let before = metrics.drafted;
         let start = Instant::now();
         let committed = if depth > 0 {
-            generation.speculate(&mut model, session, anchor, depth, metrics)?
+            generation.speculate(&mut model, session, anchor, plan, metrics)?
         } else {
-            let result =
-                model.forward(session, &[anchor], greedy.map_or(Head::Last, Head::Greedy))?;
-            metrics.gpu_seconds += result.gpu_seconds;
-            if let Some(&id) = result.greedy.first() {
-                generation.accept(id)?;
-            } else {
-                let mut logits = result
-                    .logits
-                    .into_iter()
-                    .next()
-                    .context("单步解码缺少 logits")?;
-                generation.next(&mut logits)?;
-            }
+            generation.single_step(&mut model, session, anchor, metrics)?;
             metrics.plain_steps += 1;
             1
         };
-        if options.decode == DecodeMode::Auto {
-            adaptive.observe(depth, start.elapsed().as_secs_f64(), committed - 1);
+        if let Some(plan) = &mut adaptive {
+            plan.observe(depth, start.elapsed().as_secs_f64(), committed);
+        } else if let Some(plan) = &mut native
+            && depth > 0
+        {
+            metrics.mtp_rounds += 1;
+            plan.record(
+                metrics.drafted - before,
+                committed,
+                start.elapsed().as_secs_f64(),
+            );
         }
     }
 }

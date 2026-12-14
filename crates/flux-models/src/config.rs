@@ -6,6 +6,7 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Architecture {
     Qwen4Moe,
+    Llama,
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -28,8 +29,20 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    pub fn supports_dflash2(&self) -> bool {
+        self.architecture == Architecture::Qwen4Moe
+    }
+
+    pub fn supports_mtp(&self) -> bool {
+        self.architecture == Architecture::Qwen4Moe && self.text.mtp_num_hidden_layers > 0
+    }
+
     pub fn inventory(&self, root: &Path) -> Result<(usize, crate::WeightStats)> {
         match self.architecture {
+            Architecture::Llama => {
+                let model = crate::llama::Checkpoint::open(root)?;
+                Ok((model.shards.len(), model.stats))
+            }
             Architecture::Qwen4Moe => {
                 let model = crate::qwen4::Model::open(root)?;
                 Ok((model.shards.len(), model.stats))
@@ -54,6 +67,7 @@ impl ModelInfo {
         );
         let architecture = match text.model_type.as_str() {
             "qwen4_moe_text" | "qwen4_moe" => Architecture::Qwen4Moe,
+            "llama" => Architecture::Llama,
             other => bail!("当前版本缺少 {other} 文本架构的执行实现"),
         };
         let dir = root.canonicalize()?;

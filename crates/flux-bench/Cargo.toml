@@ -17,3 +17,4 @@ tokio.workspace = true
 tokio-util.workspace = true
 libc.workspace = true
 uuid.workspace = true
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo"] }

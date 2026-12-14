@@ -95,6 +95,8 @@ async fn sample(runtime: &Runtime, case: &Workload, first: bool) -> Result<Value
         "ttft_s",
         "total_s",
         "gpu_s",
+        "prefill_gpu_s",
+        "decode_gpu_s",
         "tokens_per_round",
         "output",
     ] {
@@ -142,7 +144,7 @@ pub async fn full(
     sizes.dedup();
     let tokenizer = runtime.tokenizer();
     let source = corpus(file)?;
-    let mut code = tokenizer.encode_ordinary(&source);
+    let mut code = tokenizer.encode_ordinary(&source)?;
     ensure!(!code.is_empty(), "基准语料为空");
     let distinct = code.len();
     let largest = *sizes.last().unwrap();
@@ -159,7 +161,7 @@ pub async fn full(
     let mut cases = Vec::new();
     for n in sizes {
         // 每个长度独立编码前缀。这样短请求写入的 KV 不会进入后续较长请求的计时。
-        let mut input = tokenizer.encode_ordinary(&format!("BENCH-{} {n}\n", id.simple()));
+        let mut input = tokenizer.encode_ordinary(&format!("BENCH-{} {n}\n", id.simple()))?;
         ensure!(input.len() < n, "输入长度不足以放入测试编号");
         input.extend_from_slice(&code[..n - input.len()]);
         cases.push(Workload {

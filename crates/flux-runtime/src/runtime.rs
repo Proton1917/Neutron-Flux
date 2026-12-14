@@ -8,7 +8,7 @@ use std::time::Instant;
 use anyhow::{Result, ensure};
 use flux_core::{Engine, EngineError, Event, GenerateRequest};
 use flux_metal::{Model, Options};
-use flux_models::tokenizer::Tokenizer;
+use flux_models::text::Tokenizer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -21,7 +21,7 @@ const EVENT_BUFFER: usize = 32;
 
 pub struct Runtime {
     tokenizer: Arc<Tokenizer>,
-    context_length: usize,
+    options: Options,
     load_seconds: f64,
     sender: mpsc::UnboundedSender<Job>,
     slots: Arc<Semaphore>,
@@ -74,7 +74,7 @@ impl Runtime {
                 let result = Worker::load(&root, options);
                 match result {
                     Ok((worker, scheduler)) => {
-                        let info = (worker.tokenizer.clone(), worker.options.context_length);
+                        let info = (worker.tokenizer.clone(), worker.options.clone());
                         if ready.send(Ok(info)).is_ok() {
                             scheduler
                                 .block_on(LocalSet::new().run_until(worker.run(receiver, stop)));
@@ -85,10 +85,10 @@ impl Runtime {
                     }
                 }
             })?;
-        let (tokenizer, context_length) = loaded.recv().map_err(|_| EngineError::Unavailable)??;
+        let (tokenizer, options) = loaded.recv().map_err(|_| EngineError::Unavailable)??;
         Ok(Self {
             tokenizer,
-            context_length,
+            options,
             load_seconds: start.elapsed().as_secs_f64(),
             sender,
             slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
@@ -103,6 +103,10 @@ impl Runtime {
 
     pub fn load_seconds(&self) -> f64 {
         self.load_seconds
+    }
+
+    pub fn options(&self) -> &Options {
+        &self.options
     }
 
     pub fn profile(
@@ -151,7 +155,7 @@ impl Runtime {
 
 impl Engine for Runtime {
     fn context_length(&self) -> usize {
-        self.context_length
+        self.options.context_length
     }
 
     fn generate(&self, request: GenerateRequest, cancel: CancellationToken) -> Result<Events> {
@@ -179,6 +183,7 @@ struct Worker {
 impl Worker {
     fn load(root: &Path, options: Options) -> Result<(Self, tokio::runtime::Runtime)> {
         let scheduler = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
             .max_blocking_threads(ACTIVE_LIMIT)
             .build()?;
         let tokenizer = Arc::new(Tokenizer::open(root)?);

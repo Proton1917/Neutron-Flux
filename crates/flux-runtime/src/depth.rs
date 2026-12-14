@@ -1,3 +1,5 @@
+use flux_metal::DraftPlan;
+
 #[derive(Clone, Copy, Default)]
 struct Rate {
     accepted: f64,
@@ -19,6 +21,80 @@ impl Rate {
 struct DepthCost {
     seconds: f64,
     last: usize,
+}
+
+impl DepthCost {
+    fn record(&mut self, elapsed: f64, round: usize) {
+        let weight = if self.last == 0 { 1.0 } else { 0.2 };
+        self.seconds += weight * (elapsed - self.seconds);
+        self.last = round;
+    }
+}
+
+pub(crate) struct Native {
+    elapsed: f64,
+    tokens: f64,
+    weight: f64,
+    rounds: usize,
+    reached: Vec<Rate>,
+    costs: Vec<DepthCost>,
+}
+
+impl Native {
+    pub(crate) fn new(depth: usize) -> Self {
+        Self {
+            elapsed: 0.,
+            tokens: 0.,
+            weight: 0.,
+            rounds: 0,
+            reached: vec![Rate::default(); depth],
+            costs: vec![DepthCost::default(); depth + 1],
+        }
+    }
+
+    pub(crate) fn record(&mut self, offered: usize, committed: usize, elapsed: f64) {
+        self.elapsed = 0.8 * self.elapsed + elapsed;
+        self.tokens = 0.8 * self.tokens + committed as f64;
+        self.weight = 0.8 * self.weight + 1.;
+        self.rounds += 1;
+        self.costs[offered].record(elapsed, self.rounds);
+        for (i, rate) in self.reached.iter_mut().take(offered).enumerate() {
+            rate.update(i + 1 < committed);
+        }
+    }
+
+    pub(crate) fn choose(&self, limit: usize) -> DraftPlan {
+        DraftPlan {
+            depth: self.depth(limit),
+            high_acceptance: self.rounds == 0 || self.tokens >= 3.5 * self.weight,
+        }
+    }
+
+    fn depth(&self, limit: usize) -> usize {
+        // 从实测长度不同的轮次估算每多预测一个位置需要的草拟和验证时间。
+        if self.rounds < 6 || self.rounds.is_multiple_of(12) {
+            return limit;
+        }
+        let mut observed = self.costs.iter().enumerate().filter(|(_, c)| c.last > 0);
+        let Some((a, short)) = observed.next() else {
+            return limit;
+        };
+        let Some((b, long)) = observed.next_back() else {
+            return limit;
+        };
+        let marginal = (long.seconds - short.seconds) / (b - a) as f64;
+        // 短链由当前预测的置信度截断，高成本的长链再检查近期的实际收益。
+        for i in 4..limit {
+            let rate = self.reached[i];
+            if rate.attempts >= 4.
+                && rate.probability() < 0.5
+                && rate.probability() * self.elapsed < marginal * self.tokens
+            {
+                return i;
+            }
+        }
+        limit
+    }
 }
 
 pub(crate) struct Adaptive {
@@ -106,12 +182,10 @@ impl Adaptive {
         stale.unwrap_or(best)
     }
 
-    pub(crate) fn observe(&mut self, depth: usize, elapsed: f64, accepted: usize) {
+    pub(crate) fn observe(&mut self, depth: usize, elapsed: f64, committed: usize) {
         self.cycles += 1;
-        let cost = &mut self.costs[depth];
-        let weight = if cost.last == 0 { 1.0 } else { 0.2 };
-        cost.seconds += weight * (elapsed - cost.seconds);
-        cost.last = self.cycles;
+        let accepted = committed - 1;
+        self.costs[depth].record(elapsed, self.cycles);
         // 首次拒绝后的候选缺少独立标签，跳过这些位置。
         for i in 0..depth.min(accepted + 1) {
             self.chances[i][usize::from(self.after_full)].update(i < accepted);

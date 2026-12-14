@@ -2,13 +2,13 @@ use anyhow::{Result, ensure};
 use flux_models::qwen4::{HIDDEN, STREAMS};
 
 use super::attention::AttentionState;
-use super::layers::{FullAttention, Mixer, inject};
+use super::layers::{FullAttention, Mixer};
 use super::moe::Moe;
 use super::weights::{Embedding, Mapped};
 use super::{Batch, WIDTH, Work};
 use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder, Gpu};
-use crate::{Options, Proposal};
+use crate::{DraftPlan, Options, Proposal};
 
 pub(super) struct Mtp {
     embedding: Embedding,
@@ -29,6 +29,13 @@ pub(super) struct MtpState {
 }
 
 impl MtpState {
+    pub fn position(&self) -> usize {
+        self.kv.len() + 1
+    }
+
+    pub fn remember_anchor(&self, streams: &Buffer) {
+        self.previous.copy_from(streams, WIDTH * 4);
+    }
     pub fn new(gpu: &Gpu, options: &Options) -> Result<Self> {
         Ok(Self {
             kv: AttentionState::new(gpu, options.context_length, options.kv)?,
@@ -150,9 +157,15 @@ impl Mtp {
         state: &mut MtpState,
         head: &Matrix,
         anchor: u32,
-        depth: usize,
+        plan: DraftPlan,
     ) -> Result<Proposal> {
-        let anchor_end = state.kv.len() + 1;
+        let anchor_end = state.position();
+        let depth = plan.depth;
+        let (keep, extend) = if plan.high_acceptance {
+            (0.3, 0.9)
+        } else {
+            (0.55, 0.99)
+        };
         let mut draft = Proposal {
             tokens: Vec::with_capacity(depth),
             distributions: Vec::with_capacity(depth),
@@ -163,13 +176,16 @@ impl Mtp {
         for step in 0..depth {
             self.embedding.gather(&[token], &work.embeddings);
             let (id, probability, seconds) = self.predict(gpu, work, state, head, step == 0)?;
-            draft.tokens.push(id);
-            // 置信度只控制深度。接受与修正使用实际的确定性草稿分布。
-            draft.distributions.push(vec![(id, 1.)]);
             draft.gpu_seconds += seconds;
-            token = id;
             confidence *= probability;
-            if confidence < 0.5 {
+            // 低置信度的尾词会增加整轮的专家读取。只为最有把握的前缀继续递归预测。
+            if confidence < keep {
+                break;
+            }
+            draft.tokens.push(id);
+            draft.distributions.push(vec![(id, 1.)]);
+            token = id;
+            if confidence < extend {
                 break;
             }
         }
@@ -201,15 +217,22 @@ impl Mtp {
         self.fuse(&enc, work, previous, 1, 0, &work.streams);
         self.input.mix(&enc, work, &work.streams, 1, None);
         self.attention.encode(&enc, work, &state.kv, batch, false);
-        inject(&enc, work, 1);
-        self.post.mix(&enc, work, &work.streams, 1, None);
+        self.post.inject_normalize(&enc, work, 1);
+        self.post.mix_normalized(&enc, work, 1, None);
         let time = self
             .moe
             .encode(&mut enc, &work.moe, &work.mixed, &work.block, 1)?;
-        inject(&enc, work, 1);
-        self.mixer.mix(&enc, work, &work.streams, 1, None);
-        head.encode(&enc, &work.mixed, &work.logits, 1);
-        work.greedy(&enc, 1, head.outputs, [u32::MAX; 2]);
+        self.mixer.inject_normalize(&enc, work, 1);
+        self.mixer.mix_normalized(&enc, work, 1, None);
+        head.draft_token(&enc, &work.mixed, &work.logits);
+        enc.greedy(
+            &work.logits,
+            &work.top,
+            &work.winners,
+            1,
+            head.outputs,
+            [u32::MAX; 2],
+        );
         let blocks = head.outputs.div_ceil(2048);
         enc.dispatch(
             "draft_mass",

@@ -1,13 +1,13 @@
 use std::path::{Path, PathBuf};
 
-use anyhow::{Result, ensure};
+use anyhow::{Result, bail, ensure};
 use flux_models::{
     Architecture, ModelInfo,
     ple::{DEFAULT_PLE_CACHE_BYTES, PleMode, PleStats},
 };
 use objc2::rc::autoreleasepool;
 
-use crate::{DeviceInfo, Gpu, KvFormat, Memory, qwen4};
+use crate::{DeviceInfo, Gpu, KvFormat, Memory, llama, qwen4};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DecodeMode {
@@ -32,7 +32,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             context_length: 0,
-            chunk_size: 512,
+            chunk_size: 1024,
             kv: KvFormat::Bf16,
             ple_mode: PleMode::Direct,
             ple_cache_bytes: DEFAULT_PLE_CACHE_BYTES,
@@ -64,9 +64,23 @@ impl Options {
             "分块长度须在 1 到 4096 之间"
         );
         self.chunk_size = self.chunk_size.min(self.context_length);
-        if matches!(self.decode, DecodeMode::Auto | DecodeMode::Dflash2) {
+        if info.architecture == Architecture::Llama {
+            ensure!(
+                matches!(self.decode, DecodeMode::Auto | DecodeMode::Plain) && self.draft.is_none(),
+                "此 Llama 后端只支持普通解码"
+            );
+            self.decode = DecodeMode::Plain;
+            self.ple_cache_bytes = 0;
+            return Ok(self);
+        }
+        if self.decode == DecodeMode::Auto && self.draft.is_none() && info.supports_mtp() {
+            self.decode = DecodeMode::Mtp;
+        } else if matches!(self.decode, DecodeMode::Auto | DecodeMode::Dflash2) {
             let path = self.draft_path(root)?;
-            if self.decode == DecodeMode::Auto && !path.join("config.json").is_file() {
+            if self.decode == DecodeMode::Auto
+                && self.draft.is_none()
+                && !path.join("config.json").is_file()
+            {
                 self.decode = DecodeMode::Plain;
             } else {
                 self.draft = Some(path);
@@ -96,18 +110,36 @@ pub struct Proposal {
     pub gpu_seconds: f64,
 }
 
+#[derive(Clone, Copy)]
+pub struct DraftPlan {
+    pub depth: usize,
+    pub high_acceptance: bool,
+}
+
+impl From<usize> for DraftPlan {
+    fn from(depth: usize) -> Self {
+        Self {
+            depth,
+            high_acceptance: false,
+        }
+    }
+}
+
 pub enum Model {
     Qwen4(Box<qwen4::Qwen4>),
+    Llama(Box<llama::Llama>),
 }
 
 pub enum Session {
     Qwen4(Box<qwen4::State>),
+    Llama(llama::State),
 }
 
 impl Session {
     pub fn len(&self) -> usize {
         match self {
             Self::Qwen4(state) => state.tokens.len(),
+            Self::Llama(state) => state.len,
         }
     }
 
@@ -118,6 +150,7 @@ impl Session {
     pub fn private_bytes(&self) -> usize {
         match self {
             Self::Qwen4(state) => state.private_bytes(),
+            Self::Llama(state) => state.private_bytes(),
         }
     }
 }
@@ -133,6 +166,9 @@ impl Model {
         autoreleasepool(|_| {
             let gpu = Gpu::new()?;
             let model = match info.architecture {
+                Architecture::Llama => {
+                    Self::Llama(Box::new(llama::Llama::load(root, gpu, options)?))
+                }
                 Architecture::Qwen4Moe => {
                     Self::Qwen4(Box::new(qwen4::Qwen4::load(root, gpu, options)?))
                 }
@@ -148,30 +184,47 @@ impl Model {
     pub fn info(&self) -> DeviceInfo {
         match self {
             Self::Qwen4(model) => model.gpu.info(),
+            Self::Llama(model) => model.gpu.info(),
         }
     }
 
     pub fn resident_expert_layers(&self) -> Option<usize> {
         match self {
             Self::Qwen4(model) => Some(model.resident_expert_layers),
+            Self::Llama(_) => None,
         }
+    }
+
+    pub fn balance_memory(
+        &mut self,
+        headroom: usize,
+        remaining: usize,
+        allow_growth: bool,
+    ) -> Result<()> {
+        if let Self::Qwen4(model) = self {
+            autoreleasepool(|_| model.balance(headroom, remaining, allow_growth))?;
+        }
+        Ok(())
     }
 
     pub fn options(&self) -> &Options {
         match self {
             Self::Qwen4(model) => &model.options,
+            Self::Llama(model) => &model.options,
         }
     }
 
     pub fn ple_stats(&self) -> PleStats {
         match self {
             Self::Qwen4(model) => model.storage.stats(),
+            Self::Llama(_) => PleStats::default(),
         }
     }
 
     pub fn new_session(&self) -> Result<Session> {
         match self {
             Self::Qwen4(model) => Ok(Session::Qwen4(Box::new(model.session()?))),
+            Self::Llama(_) => Ok(Session::Llama(llama::State::default())),
         }
     }
 
@@ -180,24 +233,29 @@ impl Model {
             (Self::Qwen4(model), Session::Qwen4(state)) => {
                 Ok(Session::Qwen4(Box::new(state.fork(&model.gpu)?)))
             }
+            (Self::Llama(_), Session::Llama(state)) => Ok(Session::Llama(state.clone())),
+            _ => bail!("会话与模型架构不一致"),
         }
     }
 
     pub fn draft_width(&self) -> usize {
         match self {
             Self::Qwen4(model) => model.width(),
+            Self::Llama(_) => 1,
         }
     }
 
     pub fn page_tokens(&self) -> usize {
         match self {
             Self::Qwen4(_) => qwen4::PAGE_TOKENS,
+            Self::Llama(_) => llama::PAGE,
         }
     }
 
     pub fn kv_page_bytes(&self) -> usize {
         match self {
             Self::Qwen4(model) => model.page_bytes(),
+            Self::Llama(model) => model.page_bytes(),
         }
     }
 
@@ -211,6 +269,8 @@ impl Model {
             (Self::Qwen4(model), Session::Qwen4(state)) => {
                 model.forward(state, tokens, output, false, None)
             }
+            (Self::Llama(model), Session::Llama(state)) => model.forward(state, tokens, output),
+            _ => bail!("会话与模型架构不一致"),
         })
     }
 
@@ -224,6 +284,9 @@ impl Model {
         let start = session.len();
         ensure!(start < end && end <= tokens.len(), "无效的预填充范围");
         autoreleasepool(|_| match (self, session) {
+            (Self::Llama(model), Session::Llama(state)) => {
+                model.forward(state, &tokens[start..end], output)
+            }
             (Self::Qwen4(model), Session::Qwen4(state)) => {
                 let current = &tokens[start..end];
                 let next_end = (end + model.options.chunk_size).min(tokens.len());
@@ -249,6 +312,7 @@ impl Model {
                     model.forward(state, current, output, false, None)
                 }
             }
+            _ => bail!("会话与模型架构不一致"),
         })
     }
 
@@ -258,16 +322,18 @@ impl Model {
         anchor: u32,
         temperature: f32,
         uniforms: &[f32],
-        depth: usize,
+        plan: impl Into<DraftPlan>,
     ) -> Result<Proposal> {
+        let plan = plan.into();
         ensure!(
-            depth > 0 && depth < self.draft_width(),
+            plan.depth > 0 && plan.depth < self.draft_width(),
             "候选深度超出草稿块"
         );
         autoreleasepool(|_| match (self, session) {
             (Self::Qwen4(model), Session::Qwen4(state)) => {
-                model.propose(state, anchor, temperature, uniforms, depth)
+                model.propose(state, anchor, temperature, uniforms, plan)
             }
+            _ => bail!("当前会话没有可用的草稿模型"),
         })
     }
 
@@ -286,12 +352,14 @@ impl Model {
                 true,
                 None,
             ),
+            _ => bail!("当前会话没有可验证的草稿"),
         })
     }
 
     pub fn commit(&mut self, session: &mut Session, accepted: usize) -> Result<f64> {
         autoreleasepool(|_| match (self, session) {
             (Self::Qwen4(model), Session::Qwen4(state)) => model.commit(state, accepted),
+            _ => bail!("当前会话没有待提交的草稿"),
         })
     }
 
@@ -303,12 +371,14 @@ impl Model {
         );
         autoreleasepool(|_| match self {
             Self::Qwen4(model) => model.trace(input, destination),
+            Self::Llama(_) => bail!("此架构没有逐层记录适配器"),
         })
     }
 
     pub fn profile(&mut self, tokens: &[u32]) -> Result<serde_json::Value> {
         autoreleasepool(|_| match self {
             Self::Qwen4(model) => model.profile(tokens),
+            Self::Llama(_) => bail!("此架构没有分阶段计时适配器"),
         })
     }
 }

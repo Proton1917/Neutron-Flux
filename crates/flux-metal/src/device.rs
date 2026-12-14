@@ -301,6 +301,18 @@ impl Encoder<'_> {
 
 pub(crate) struct Submission(Handle<dyn MTLCommandBuffer>);
 
+impl Drop for Submission {
+    fn drop(&mut self) {
+        // 若后续编码或 I/O 提前失败，下一次请求复用共享缓冲区之前仍需等待已提交的命令。
+        if !matches!(
+            self.0.status(),
+            MTLCommandBufferStatus::Completed | MTLCommandBufferStatus::Error
+        ) {
+            self.0.waitUntilCompleted();
+        }
+    }
+}
+
 impl Submission {
     pub(crate) fn wait(self) -> Result<f64> {
         self.0.waitUntilCompleted();

@@ -1,0 +1,301 @@
+use std::{fs, path::Path, sync::OnceLock};
+
+use anyhow::{Context, Result, ensure};
+use flux_core::Delta;
+use minijinja::{Environment, context};
+use serde_json::{Value, json};
+use tokenizers::Tokenizer as HuggingFace;
+
+use crate::{Architecture, ModelInfo, tokenizer as native};
+pub use native::ChatOptions;
+
+pub enum Tokenizer {
+    Qwen4(Box<native::Tokenizer>),
+    Template(Box<Template>),
+}
+
+pub struct Template {
+    encoder: HuggingFace,
+    ordinary: OnceLock<HuggingFace>,
+    chat: Environment<'static>,
+    config: Value,
+    stops: Vec<u32>,
+    vocabulary: usize,
+}
+
+impl Template {
+    fn open(root: &Path, info: &ModelInfo) -> Result<Self> {
+        let config: Value = serde_json::from_slice(&fs::read(root.join("tokenizer_config.json"))?)?;
+        let template = config["chat_template"]
+            .as_str()
+            .context("需要 tokenizer_config.json 中的文本对话模板")?;
+        let mut chat = Environment::new();
+        chat.set_trim_blocks(true);
+        chat.set_lstrip_blocks(true);
+        chat.add_template_owned("chat", template.to_owned())?;
+        let mut encoder = HuggingFace::from_file(root.join("tokenizer.json"))
+            .map_err(anyhow::Error::from_boxed)?;
+        encoder.with_padding(None);
+        encoder
+            .with_truncation(None)
+            .map_err(anyhow::Error::from_boxed)?;
+        let vocab = info.text.vocab_size;
+        ensure!(
+            encoder.get_vocab_size(true) <= vocab,
+            "分词器词表超出模型嵌入范围"
+        );
+        let generation_path = root.join("generation_config.json");
+        let generation: Value = if generation_path.is_file() {
+            serde_json::from_slice(&fs::read(generation_path)?)?
+        } else {
+            Value::Null
+        };
+        let eos = generation
+            .get("eos_token_id")
+            .filter(|v| !v.is_null())
+            .unwrap_or(&info.text.eos_token_id);
+        let stops: Vec<u32> = if eos.is_array() {
+            serde_json::from_value(eos.clone())?
+        } else {
+            vec![serde_json::from_value(eos.clone())?]
+        };
+        ensure!(
+            !stops.is_empty() && stops.iter().all(|&id| (id as usize) < vocab),
+            "无效的 EOS 配置"
+        );
+        Ok(Self {
+            encoder,
+            ordinary: OnceLock::new(),
+            chat,
+            config,
+            stops,
+            vocabulary: vocab,
+        })
+    }
+
+    fn encode(&self, text: &str, ordinary: bool) -> Result<Vec<u32>> {
+        let tokenizer = if ordinary {
+            self.ordinary.get_or_init(|| {
+                let mut encoder = self.encoder.clone();
+                encoder.set_encode_special_tokens(true);
+                encoder
+            })
+        } else {
+            &self.encoder
+        };
+        let encoded = tokenizer
+            .encode_fast(text, false)
+            .map_err(anyhow::Error::from_boxed)?;
+        Ok(encoded.get_ids().to_vec())
+    }
+
+    fn render(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        options: ChatOptions,
+    ) -> Result<Vec<u32>> {
+        ensure!(tools.is_empty(), "此文本架构尚未接入函数工具协议");
+        ensure!(
+            options.enable_thinking != Some(true)
+                && options
+                    .reasoning_effort
+                    .is_none_or(|level| level == native::ReasoningEffort::Off),
+            "此文本架构没有独立的思考通道"
+        );
+        let mut chat = Vec::with_capacity(messages.len());
+        for message in messages {
+            let role = message["role"].as_str().context("消息缺少角色")?;
+            ensure!(
+                matches!(role, "user" | "system" | "assistant")
+                    && message.get("tool_calls").is_none_or(|v| v.is_null()),
+                "此对话模板只支持文本聊天"
+            );
+            let content = match &message["content"] {
+                Value::String(text) => text.clone(),
+                Value::Array(parts) => {
+                    let mut text = String::new();
+                    for part in parts {
+                        text.push_str(
+                            part.as_str()
+                                .or_else(|| part["text"].as_str())
+                                .context("此模型只支持文本内容")?,
+                        );
+                    }
+                    text
+                }
+                _ => anyhow::bail!("消息缺少文本内容"),
+            };
+            chat.push(json!({"role":role,"content":content}));
+        }
+        let special = |name: &str| {
+            self.config[name]
+                .as_str()
+                .or_else(|| self.config[name]["content"].as_str())
+                .unwrap_or("")
+        };
+        let prompt = self.chat.get_template("chat")?.render(context! {
+            messages=>chat, add_generation_prompt=>options.add_generation_prompt,
+            bos_token=>special("bos_token"), eos_token=>special("eos_token")
+        })?;
+        self.encode(&prompt, false)
+    }
+}
+
+impl Tokenizer {
+    pub fn open(root: &Path) -> Result<Self> {
+        let info = ModelInfo::open(root)?;
+        Ok(match info.architecture {
+            Architecture::Qwen4Moe => Self::Qwen4(Box::new(native::Tokenizer::open(root)?)),
+            Architecture::Llama => Self::Template(Box::new(Template::open(root, &info)?)),
+        })
+    }
+    pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen4(t) => Ok(t.encode(text)),
+            Self::Template(t) => t.encode(text, false),
+        }
+    }
+    pub fn encode_ordinary(&self, text: &str) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen4(t) => Ok(t.encode_ordinary(text)),
+            Self::Template(t) => t.encode(text, true),
+        }
+    }
+    pub fn chat(&self, messages: &[Value], tools: &[Value], thinking: bool) -> Result<Vec<u32>> {
+        self.chat_with_options(
+            messages,
+            tools,
+            ChatOptions {
+                enable_thinking: Some(thinking),
+                ..ChatOptions::default()
+            },
+        )
+    }
+    pub fn chat_with_options(
+        &self,
+        messages: &[Value],
+        tools: &[Value],
+        options: ChatOptions,
+    ) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen4(t) => t.chat_with_options(messages, tools, options),
+            Self::Template(t) => t.render(messages, tools, options),
+        }
+    }
+    pub fn vocab_size(&self) -> usize {
+        match self {
+            Self::Qwen4(t) => t.vocab_size(),
+            Self::Template(t) => t.vocabulary,
+        }
+    }
+    pub fn stop_ids(&self) -> &[u32] {
+        match self {
+            Self::Qwen4(t) => t.stop_ids(),
+            Self::Template(t) => &t.stops,
+        }
+    }
+    pub fn is_stop(&self, id: u32) -> bool {
+        self.stop_ids().contains(&id)
+    }
+    pub fn message_start_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(t) => t.message_start_id(),
+            Self::Template(_) => None,
+        }
+    }
+    pub fn tool_open_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(t) => t.tool_open_id(),
+            Self::Template(_) => None,
+        }
+    }
+    pub fn tool_close_id(&self) -> Option<u32> {
+        match self {
+            Self::Qwen4(t) => t.tool_close_id(),
+            Self::Template(_) => None,
+        }
+    }
+    pub fn is_think_close(&self, id: u32) -> bool {
+        matches!(self,Self::Qwen4(t) if t.is_think_close(id))
+    }
+    pub fn tool_prefill(&self, name: Option<&str>) -> Result<Vec<u32>> {
+        match self {
+            Self::Qwen4(t) => t.tool_prefill(name),
+            Self::Template(_) => anyhow::bail!("此模型没有函数工具协议"),
+        }
+    }
+    pub fn decoder_with_tools<'a>(&'a self, thinking: bool, tools: &'a [Value]) -> Decoder<'a> {
+        match self {
+            Self::Qwen4(t) => Decoder::Qwen4(t.decoder_with_tools(thinking, tools)),
+            Self::Template(t) => Decoder::Template {
+                model: t,
+                ids: Vec::new(),
+                prefix: String::new(),
+                offset: 0,
+            },
+        }
+    }
+}
+
+pub enum Decoder<'a> {
+    Qwen4(native::Decoder<'a>),
+    Template {
+        model: &'a Template,
+        ids: Vec<u32>,
+        prefix: String,
+        offset: usize,
+    },
+}
+
+impl Decoder<'_> {
+    pub fn push_raw(&mut self, token: u32) -> Result<Vec<Delta>> {
+        match self {
+            Self::Qwen4(decoder) => decoder.push_raw(token),
+            Self::Template {
+                model,
+                ids,
+                prefix,
+                offset,
+            } => {
+                let text = tokenizers::tokenizer::step_decode_stream(
+                    &model.encoder,
+                    vec![token],
+                    false,
+                    ids,
+                    prefix,
+                    offset,
+                )
+                .map_err(anyhow::Error::from_boxed)?;
+                Ok(text.into_iter().map(Delta::Text).collect())
+            }
+        }
+    }
+    pub fn push(&mut self, token: u32) -> Result<Vec<Delta>> {
+        match self {
+            Self::Qwen4(decoder) => decoder.push(token),
+            Self::Template { model, .. } if model.stops.contains(&token) => Ok(Vec::new()),
+            Self::Template { .. } => self.push_raw(token),
+        }
+    }
+    pub fn finish(&mut self) -> Result<Vec<Delta>> {
+        match self {
+            Self::Qwen4(decoder) => decoder.finish(),
+            Self::Template {
+                model, ids, prefix, ..
+            } => {
+                let text = model
+                    .encoder
+                    .decode(ids, false)
+                    .map_err(anyhow::Error::from_boxed)?;
+                let tail = text
+                    .strip_prefix(prefix.as_str())
+                    .context("增量分词结果与文本前缀不一致")?;
+                Ok((!tail.is_empty())
+                    .then(|| Delta::Text(tail.to_owned()))
+                    .into_iter()
+                    .collect())
+            }
+        }
+    }
+}
