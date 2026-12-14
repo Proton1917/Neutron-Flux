@@ -1,0 +1,19 @@
+[package]
+name = "flux-bench"
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flux-core.workspace = true
+flux-models.workspace = true
+flux-metal.workspace = true
+flux-runtime.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+libc.workspace = true
+uuid.workspace = true

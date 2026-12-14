@@ -1,0 +1,244 @@
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::{Rc, Weak};
+use std::time::Instant;
+
+use anyhow::{Context, Result};
+use flux_metal::{Model, Options, Output, Session};
+use tokio::sync::{Mutex, Notify};
+
+use crate::{Job, Metrics};
+
+const SNAPSHOTS: usize = 3;
+
+struct Snapshot {
+    tokens: Vec<u32>,
+    session: Session,
+    logits: Vec<f32>,
+}
+
+struct Prompt {
+    tokens: Vec<u32>,
+    split: Cell<usize>,
+    fallback: usize,
+}
+
+impl Prompt {
+    fn share(&self, length: usize) {
+        if length < self.tokens.len() && length > self.split.get() {
+            self.split.set(length);
+        }
+    }
+}
+
+pub(crate) struct PrefixCache {
+    snapshots: Mutex<VecDeque<Snapshot>>,
+    pending: RefCell<Vec<Weak<Prompt>>>,
+    chunk: usize,
+    page_tokens: usize,
+    page_bytes: usize,
+    limit: usize,
+    reserved: Cell<usize>,
+    released: Notify,
+}
+
+pub(crate) struct Active<'a> {
+    pub(crate) session: Session,
+    pub(crate) logits: Vec<f32>,
+    pub(crate) cached: usize,
+    reservation: usize,
+    owner: &'a PrefixCache,
+}
+
+impl Drop for Active<'_> {
+    fn drop(&mut self) {
+        self.owner.reserved.update(|bytes| bytes - self.reservation);
+        self.owner.released.notify_waiters();
+    }
+}
+
+impl PrefixCache {
+    pub(crate) fn new(model: &Model, options: &Options) -> Self {
+        let info = model.info();
+        Self {
+            snapshots: Mutex::new(VecDeque::new()),
+            pending: RefCell::new(Vec::new()),
+            chunk: options.chunk_size,
+            page_tokens: model.page_tokens(),
+            page_bytes: model.kv_page_bytes(),
+            limit: (info.recommended_bytes as usize).saturating_sub(options.ple_cache_bytes),
+            reserved: Cell::new(0),
+            released: Notify::new(),
+        }
+    }
+
+    fn plan(&self, tokens: Vec<u32>, message_start: Option<u32>, cache: bool) -> Rc<Prompt> {
+        // 单独到达的后续请求常在文档后的末条指令处分支。
+        let fallback = if cache && tokens.len() > self.page_tokens {
+            tokens
+                .iter()
+                .enumerate()
+                .rev()
+                .filter(|&(_, &id)| Some(id) == message_start)
+                .nth(1)
+                .map(|(index, _)| index)
+                .filter(|&index| index >= self.page_tokens)
+                .unwrap_or((tokens.len() - 1) / self.page_tokens * self.page_tokens)
+        } else {
+            0
+        };
+        let prompt = Rc::new(Prompt {
+            tokens,
+            split: Cell::new(0),
+            fallback,
+        });
+        if !cache {
+            return prompt;
+        }
+        // 后到的同伴也能在当前预填充越过分支点前登记共同前缀。
+        let mut pending = self.pending.borrow_mut();
+        pending.retain(|other| {
+            let Some(other) = other.upgrade() else {
+                return false;
+            };
+            let shared = prompt
+                .tokens
+                .iter()
+                .zip(&other.tokens)
+                .take_while(|(a, b)| a == b)
+                .count();
+            prompt.share(shared);
+            other.share(shared);
+            true
+        });
+        pending.push(Rc::downgrade(&prompt));
+        prompt
+    }
+
+    pub(crate) async fn prefill(
+        &self,
+        model: &RefCell<Model>,
+        job: &Job,
+        tokens: Vec<u32>,
+        message_start: Option<u32>,
+        metrics: &mut Metrics,
+    ) -> Result<Active<'_>> {
+        let prompt = self.plan(tokens, message_start, job.cache);
+        // 持锁至完整快照发布。解码在锁外执行，各路线独立持有递归与卷积状态。
+        let mut cache = self.snapshots.lock().await;
+        let tokens = &prompt.tokens;
+        let hit = if job.cache {
+            cache
+                .iter()
+                .enumerate()
+                .filter(|(_, snapshot)| tokens.starts_with(&snapshot.tokens))
+                .max_by_key(|(_, snapshot)| snapshot.tokens.len())
+                .map(|(index, _)| index)
+        } else {
+            None
+        };
+        if let Some(index) = hit {
+            let snapshot = cache.remove(index).unwrap();
+            cache.push_back(snapshot);
+        }
+        let cached = hit.map_or(0, |_| cache.back().unwrap().tokens.len());
+        let total_pages = (tokens.len() + job.request.max_tokens).div_ceil(self.page_tokens);
+        // 尾页发生写时复制，完整共享页已经计入 Metal 的实际分配量。
+        let pages = total_pages - cached / self.page_tokens;
+        let mut active = loop {
+            job.check()?;
+            let start = Instant::now();
+            let (session, logits) = match cache.back().filter(|_| cached != 0) {
+                Some(snapshot) => (
+                    model.borrow().fork(&snapshot.session)?,
+                    snapshot.logits.clone(),
+                ),
+                None => (model.borrow().new_session()?, Vec::new()),
+            };
+            let additional = self.reserved.get() + pages * self.page_bytes;
+            while cache.len() > usize::from(cached != 0)
+                && model.borrow().info().allocated_bytes + additional > self.limit
+            {
+                cache.pop_front();
+            }
+            if self.reserved.get() == 0
+                || model.borrow().info().allocated_bytes + additional <= self.limit
+            {
+                metrics.queue_seconds = start.duration_since(job.start).as_secs_f64();
+                let reservation = (total_pages - tokens.len() / self.page_tokens) * self.page_bytes;
+                self.reserved.update(|bytes| bytes + reservation);
+                break Active {
+                    session,
+                    logits,
+                    cached,
+                    reservation,
+                    owner: self,
+                };
+            }
+            drop(session);
+            self.released.notified().await;
+        };
+
+        let mut offset = cached;
+        let mut branched = false;
+        while offset < tokens.len() {
+            job.check()?;
+            let memory = flux_metal::Memory::read()?;
+            if memory.pressure != 1 || memory.headroom() < self.page_bytes {
+                cache.clear();
+                anyhow::bail!("系统内存余量较低，已释放前缀缓存并终止当前预填充");
+            }
+            let mut end = (offset + self.chunk).min(tokens.len());
+            let split = match prompt.split.get() {
+                0 => prompt.fallback,
+                common => common,
+            };
+            let branch = job.cache && !branched && split > offset && split <= end;
+            if branch {
+                end = split;
+                branched = true;
+            }
+            let final_chunk = end == tokens.len();
+            let output = if final_chunk || branch {
+                Output::Last
+            } else {
+                Output::None
+            };
+            let result =
+                model
+                    .borrow_mut()
+                    .forward(&mut active.session, &tokens[offset..end], output)?;
+            metrics.gpu_seconds += result.gpu_seconds;
+            offset = end;
+            job.check()?;
+            if final_chunk || branch {
+                active.logits = result
+                    .logits
+                    .into_iter()
+                    .next()
+                    .context("预填充缺少末行 logits")?;
+                if job.cache {
+                    let future = (tokens.len() / self.page_tokens - offset / self.page_tokens)
+                        * self.page_bytes;
+                    let model = model.borrow();
+                    if cache.len() == SNAPSHOTS {
+                        cache.pop_front();
+                    }
+                    let needed = active.session.private_bytes() + future + self.reserved.get();
+                    if model.info().allocated_bytes + needed <= self.limit {
+                        cache.push_back(Snapshot {
+                            tokens: tokens[..offset].to_vec(),
+                            session: model.fork(&active.session)?,
+                            logits: active.logits.clone(),
+                        });
+                    }
+                }
+            }
+            if !final_chunk {
+                tokio::task::yield_now().await;
+            }
+        }
+        metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
+        Ok(active)
+    }
+}

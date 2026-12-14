@@ -1,0 +1,338 @@
+use std::{
+    io::{self, BufRead, IsTerminal, Write},
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Instant,
+};
+
+use anyhow::Result;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use flux_core::{Delta, Event, GenerateRequest, Sampling};
+use flux_metal::{DecodeMode, Gpu, KvFormat, Options};
+use flux_models::{ModelInfo, ple::PleMode, qwen4::Model, tokenizer::Tokenizer};
+use flux_runtime::Runtime;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+
+#[derive(Parser)]
+#[command(
+    name = "nflux",
+    version,
+    about = "Neutron Flux · Native LLM inference on Apple Silicon"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// 检查分片、模型配置、分词器和 Metal 设备
+    Inspect {
+        #[arg(long)]
+        model: PathBuf,
+    },
+    /// 单条提示或多轮会话
+    Run {
+        #[command(flatten)]
+        config: Config,
+        #[arg(short, long)]
+        prompt: Option<String>,
+        #[arg(long, default_value_t = 1024)]
+        max_tokens: usize,
+        #[arg(long, default_value_t = 0.0)]
+        temperature: f32,
+        #[arg(long)]
+        thinking: bool,
+        #[arg(long)]
+        stats: bool,
+    },
+    /// 在本机启动 Chat Completions 和 Responses 服务
+    Serve {
+        #[command(flatten)]
+        config: Config,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        #[arg(long)]
+        served_model_name: Option<String>,
+    },
+    /// 运行设备和模型基准
+    Bench {
+        #[command(flatten)]
+        config: Config,
+        #[arg(long, value_enum, default_value_t = Suite::Hardware)]
+        suite: Suite,
+        #[arg(long, value_delimiter = ',', default_value = "512,2048,8192")]
+        lengths: Vec<usize>,
+        #[arg(long, default_value_t = 128)]
+        output_tokens: usize,
+        #[arg(long)]
+        input_file: Option<PathBuf>,
+        #[arg(long)]
+        benchmark_id: Option<uuid::Uuid>,
+        #[arg(long)]
+        trace_output: Option<PathBuf>,
+    },
+}
+
+#[derive(Args)]
+struct Config {
+    #[arg(long)]
+    model: PathBuf,
+    #[arg(long,default_value="metal", value_parser=["metal"])]
+    backend: String,
+    #[arg(long, value_parser=clap::value_parser!(u32).range(2..))]
+    context_length: Option<u32>,
+    #[arg(long, default_value_t = 512)]
+    chunk_size: usize,
+    #[arg(long,default_value="bf16", value_parser=["bf16","int8"])]
+    kv: String,
+    #[arg(long,default_value="direct",value_parser=["direct","mmap"])]
+    ple: String,
+    #[arg(long,default_value="plain",value_parser=["plain","dflash2","mtp","auto"])]
+    decode: String,
+    #[arg(long)]
+    draft: Option<PathBuf>,
+}
+
+impl Config {
+    fn options(&self) -> Options {
+        Options {
+            context_length: self.context_length.unwrap_or(0) as usize,
+            chunk_size: self.chunk_size,
+            kv: if self.kv == "int8" {
+                KvFormat::Int8
+            } else {
+                KvFormat::Bf16
+            },
+            ple_mode: if self.ple == "direct" {
+                PleMode::Direct
+            } else {
+                PleMode::Mmap
+            },
+            decode: match self.decode.as_str() {
+                "dflash2" => DecodeMode::Dflash2,
+                "auto" => DecodeMode::Auto,
+                "mtp" => DecodeMode::Mtp,
+                _ => DecodeMode::Plain,
+            },
+            draft: self.draft.clone(),
+            ..Options::default()
+        }
+    }
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Suite {
+    Hardware,
+    Ple,
+    Prefix,
+    Corpus,
+    Trace,
+}
+
+fn inspect(root: &Path) -> Result<()> {
+    let start = Instant::now();
+    let metadata = ModelInfo::open(root)?;
+    let model = Model::open(root)?;
+    let tokenizer = Tokenizer::open(root)?;
+    let prompt = tokenizer.chat(&[json!({"role":"user","content":"你好"})], &[], false)?;
+    let info = Gpu::new()?.info();
+    let stats = &model.stats;
+    let draft = root.canonicalize()?.with_file_name("Dflash2");
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&json!({
+            "model": metadata.id, "directory": root, "architecture": metadata.text.model_type,
+            "safetensors_files": model.shards.len(), "tensor_count": stats.tensors,
+            "safetensors_bytes": stats.files,
+            "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
+            "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
+            "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
+            "dflash2": draft.join("model.safetensors").exists().then_some(draft),
+            "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
+            "inspect_ms": start.elapsed().as_secs_f64() * 1e3
+        }))?
+    );
+    Ok(())
+}
+
+async fn turn(
+    runtime: &Runtime,
+    messages: &mut Vec<Value>,
+    prompt: String,
+    max_tokens: usize,
+    temperature: f32,
+    thinking: bool,
+    stats: bool,
+) -> Result<()> {
+    messages.push(json!({"role":"user","content":prompt}));
+    let request = GenerateRequest {
+        messages: messages.clone(),
+        max_tokens,
+        thinking,
+        sampling: Sampling {
+            temperature,
+            ..Sampling::default()
+        },
+        ..GenerateRequest::default()
+    };
+    let (mut events, report) = runtime.profile(request, None, true, CancellationToken::new())?;
+    let mut text = String::new();
+    let mut reason = String::new();
+    let mut stdout = io::stdout().lock();
+    let mut usage = None;
+    while let Some(event) = events.recv().await {
+        match event? {
+            Event::Delta(Delta::Text(s)) => {
+                write!(stdout, "{s}")?;
+                text.push_str(&s);
+            }
+            Event::Delta(Delta::Reasoning(s)) => {
+                eprint!("{s}");
+                reason.push_str(&s);
+            }
+            Event::Finished { usage: count, .. } => usage = Some(count),
+            Event::Usage(_) => continue,
+            Event::Delta(Delta::ToolCall { .. }) => anyhow::bail!("命令行会话收到意外的工具调用"),
+        }
+        stdout.flush()?;
+    }
+    writeln!(stdout)?;
+    let metrics = report.await?;
+    if stats && let Some(u) = usage {
+        eprintln!("{}", flux_bench::summary(&metrics, &u));
+    }
+    messages.push(json!({"role":"assistant","content":text,"reasoning_content":reason}));
+    Ok(())
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Command::Inspect { model } => inspect(&model),
+        Command::Run {
+            config,
+            prompt,
+            max_tokens,
+            temperature,
+            thinking,
+            stats,
+        } => {
+            let runtime = Runtime::load(&config.model, config.options())?;
+            if stats {
+                eprintln!("load {:.3} s", runtime.load_seconds());
+            }
+            let mut messages = Vec::new();
+            if let Some(prompt) = prompt {
+                return turn(
+                    &runtime,
+                    &mut messages,
+                    prompt,
+                    max_tokens,
+                    temperature,
+                    thinking,
+                    stats,
+                )
+                .await;
+            }
+            let mut input = io::stdin().lock().lines();
+            loop {
+                if io::stdin().is_terminal() {
+                    eprint!("nflux › ");
+                }
+                let Some(line) = input.next().transpose()? else {
+                    break;
+                };
+                match line.trim() {
+                    "/exit" => break,
+                    "/clear" => messages.clear(),
+                    "" => continue,
+                    _ => {
+                        turn(
+                            &runtime,
+                            &mut messages,
+                            line,
+                            max_tokens,
+                            temperature,
+                            thinking,
+                            stats,
+                        )
+                        .await?
+                    }
+                }
+            }
+            Ok(())
+        }
+        Command::Serve {
+            config,
+            port,
+            served_model_name,
+        } => {
+            let id = served_model_name.unwrap_or(ModelInfo::open(&config.model)?.id);
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+            let runtime = Runtime::load(&config.model, config.options())?;
+            eprintln!(
+                "{id} · http://{} · {:.3} s",
+                listener.local_addr()?,
+                runtime.load_seconds()
+            );
+            flux_server::serve(
+                listener,
+                Arc::new(runtime),
+                flux_server::ServerConfig::new(id),
+            )
+            .await?;
+            Ok(())
+        }
+        Command::Bench {
+            config,
+            suite,
+            lengths,
+            output_tokens,
+            input_file,
+            benchmark_id,
+            trace_output,
+        } => {
+            let model = &config.model;
+            let monitor = flux_bench::memory::Monitor::start()?;
+            let mut result = match suite {
+                Suite::Hardware => {
+                    let text = include_str!("../../flux-runtime/src/cache.rs");
+                    Gpu::new()?.benchmark(
+                        &Model::open(model)?,
+                        &Tokenizer::open(model)?.encode_ordinary(text),
+                    )?
+                }
+                Suite::Ple => {
+                    flux_bench::ple::bench(&Model::open(model)?, &Tokenizer::open(model)?)?
+                }
+                Suite::Prefix => {
+                    let runtime = Runtime::load(model, config.options())?;
+                    flux_bench::prefix(&runtime, &lengths, output_tokens, input_file.as_deref())
+                        .await?
+                }
+                Suite::Corpus => {
+                    let runtime = Runtime::load(model, config.options())?;
+                    flux_bench::continuation(
+                        &runtime,
+                        &lengths,
+                        output_tokens,
+                        input_file.as_deref(),
+                        benchmark_id,
+                    )
+                    .await?
+                }
+                Suite::Trace => {
+                    let (Some(input), Some(out)) = (input_file, trace_output) else {
+                        anyhow::bail!("trace 需要 --input-file 和 --trace-output");
+                    };
+                    flux_metal::Model::load(model, config.options())?.trace(&input, &out)?
+                }
+            };
+            result["memory"] = monitor.finish()?;
+            println!("{}", serde_json::to_string_pretty(&result)?);
+            Ok(())
+        }
+    }
+}

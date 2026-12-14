@@ -1,0 +1,34 @@
+[workspace]
+members = ["crates/*"]
+resolver = "3"
+
+[workspace.package]
+version = "0.1.0"
+license = "Apache-2.0"
+repository = "https://github.com/Proton1917/Neutron-Flux"
+edition = "2024"
+rust-version = "1.90"
+
+[workspace.dependencies]
+flux-core = { path = "crates/flux-core" }
+flux-models = { path = "crates/flux-models" }
+flux-metal = { path = "crates/flux-metal" }
+flux-runtime = { path = "crates/flux-runtime" }
+flux-server = { path = "crates/flux-server" }
+flux-bench = { path = "crates/flux-bench" }
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tokio-util = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+half = { version = "2.7", features = ["bytemuck"] }
+bytemuck = { version = "1", features = ["derive"] }
+libc = "0.2"
+memmap2 = "0.9"
+safetensors = "0.8"
+clap = { version = "4.5", features = ["derive"] }
+
+[profile.release]
+debug = "line-tables-only"

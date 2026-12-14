@@ -1,0 +1,24 @@
+[package]
+name = "flux-metal"
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flux-models.workspace = true
+safetensors.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+bytemuck.workspace = true
+half.workspace = true
+libc.workspace = true
+memmap2.workspace = true
+objc2 = "0.6"
+objc2-metal = "0.3"
+dispatch2 = "0.3"
+block2 = "0.6"
+rustc-hash = "2"
+rayon = "1.12"
+mach2 = "0.6"

@@ -1,0 +1,9 @@
+# Qwen4-35B-A3B 文本模型
+
+首个检查点是 [AutoRound W4A16 G128 + INT4 PLE G32](https://huggingface.co/chwar102145/Qwen4-35B-A3B-W4A16-G128-AutoRound-INT4PLE-G32)。使用发布目录中的 `config.json`、`model.safetensors.index.json`、索引列出的 11 个分片、`tiktoken.model`、`tokenizer_config.json` 和 `generation_config.json`。按索引读取文件，保留原始分片编号。文本入口跳过视觉编码器。相邻的 `Dflash2/` 可以放置[配套草稿](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)的 `config.json` 和 `model.safetensors`。
+
+配置取自模型目录的 `config.json`。隐藏维数 2048，词表输出维数 248320，四条 Hyper-Connections 分支，低秩维数 256。40 层中每第 4 层执行全注意力，其余 30 层执行 Gated DeltaNet。全注意力使用 16 个查询头和 2 个 KV 头，每头 256 维，旋转前 64 维，基数为 10000000。
+
+每层有 256 个路由专家，取分数最高的 8 个，另有共享专家。路由专家使用 AutoRound GPTQ，每组 128 个输入通道。GDN、共享专家、路由器、分支投影和输出层保留原模型精度。
+
+PLE 的每行表示 128 个元素。字节 0–63 的低半字节对应前 64 个元素，高半字节对应后 64 个。字节 64–71 和 72–79 分别存放四组 FP16 比例系数与最小值。第 i 个元素的值为其四位无符号数乘以第 ⌊i/32⌋ 组的比例系数，再加该组最小值。

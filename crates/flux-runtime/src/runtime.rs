@@ -1,0 +1,278 @@
+use std::cell::RefCell;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
+use std::time::Instant;
+
+use anyhow::{Result, ensure};
+use flux_core::{Engine, EngineError, Event, GenerateRequest};
+use flux_metal::{Model, Options};
+use flux_models::tokenizer::Tokenizer;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
+use tokio::task::LocalSet;
+use tokio_util::sync::CancellationToken;
+
+use crate::{Metrics, cache::PrefixCache, decode, output};
+
+const REQUEST_LIMIT: usize = 32;
+const ACTIVE_LIMIT: usize = 4;
+const EVENT_BUFFER: usize = 32;
+
+pub struct Runtime {
+    tokenizer: Arc<Tokenizer>,
+    context_length: usize,
+    load_seconds: f64,
+    sender: mpsc::UnboundedSender<Job>,
+    slots: Arc<Semaphore>,
+    shutdown: CancellationToken,
+    worker: Option<JoinHandle<()>>,
+}
+
+pub type Events = mpsc::Receiver<Result<Event>>;
+
+pub(crate) struct Job {
+    pub(crate) request: GenerateRequest,
+    pub(crate) start: Instant,
+    pub(crate) cache: bool,
+    pub(crate) metrics: Option<oneshot::Sender<Metrics>>,
+    raw_prompt: Option<Vec<u32>>,
+    cancel: CancellationToken,
+    events: mpsc::Sender<Result<Event>>,
+    _slot: OwnedSemaphorePermit,
+}
+
+impl Job {
+    pub(crate) fn check(&self) -> Result<()> {
+        ensure!(
+            !self.cancel.is_cancelled() && !self.events.is_closed(),
+            "请求已取消"
+        );
+        Ok(())
+    }
+
+    pub(crate) async fn send(&self, event: Event) -> Result<()> {
+        self.check()?;
+        self.events
+            .send(Ok(event))
+            .await
+            .map_err(|_| anyhow::anyhow!("接收端已关闭"))
+    }
+}
+
+impl Runtime {
+    pub fn load(root: &Path, options: Options) -> Result<Self> {
+        let start = Instant::now();
+        let root = root.to_owned();
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let (ready, loaded) = std::sync::mpsc::sync_channel(1);
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let worker = thread::Builder::new()
+            .name("flux-metal".into())
+            .spawn(move || {
+                let result = Worker::load(&root, options);
+                match result {
+                    Ok((worker, scheduler)) => {
+                        let info = (worker.tokenizer.clone(), worker.options.context_length);
+                        if ready.send(Ok(info)).is_ok() {
+                            scheduler
+                                .block_on(LocalSet::new().run_until(worker.run(receiver, stop)));
+                        }
+                    }
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                    }
+                }
+            })?;
+        let (tokenizer, context_length) = loaded.recv().map_err(|_| EngineError::Unavailable)??;
+        Ok(Self {
+            tokenizer,
+            context_length,
+            load_seconds: start.elapsed().as_secs_f64(),
+            sender,
+            slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
+            shutdown,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn tokenizer(&self) -> &Tokenizer {
+        &self.tokenizer
+    }
+
+    pub fn load_seconds(&self) -> f64 {
+        self.load_seconds
+    }
+
+    pub fn profile(
+        &self,
+        request: GenerateRequest,
+        prompt: Option<Vec<u32>>,
+        cache: bool,
+        cancel: CancellationToken,
+    ) -> Result<(Events, oneshot::Receiver<Metrics>)> {
+        let (tx, rx) = oneshot::channel();
+        let events = self.enqueue(request, prompt, cache, cancel, Some(tx))?;
+        Ok((events, rx))
+    }
+
+    fn enqueue(
+        &self,
+        request: GenerateRequest,
+        raw_prompt: Option<Vec<u32>>,
+        cache: bool,
+        cancel: CancellationToken,
+        metrics: Option<oneshot::Sender<Metrics>>,
+    ) -> Result<Events> {
+        // 入队前取许可，等待预填充或客户端读取时也占用同一额度。
+        let slot = self
+            .slots
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| EngineError::Busy)?;
+        let (events, rx) = mpsc::channel(EVENT_BUFFER);
+        let job = Job {
+            request,
+            raw_prompt,
+            cache,
+            cancel,
+            metrics,
+            events,
+            start: Instant::now(),
+            _slot: slot,
+        };
+        self.sender
+            .send(job)
+            .map_err(|_| EngineError::Unavailable)?;
+        Ok(rx)
+    }
+}
+
+impl Engine for Runtime {
+    fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    fn generate(&self, request: GenerateRequest, cancel: CancellationToken) -> Result<Events> {
+        self.enqueue(request, None, true, cancel, None)
+    }
+}
+
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        self.shutdown.cancel();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+struct Worker {
+    model: RefCell<Model>,
+    tokenizer: Arc<Tokenizer>,
+    options: Options,
+    cache: PrefixCache,
+    active: Arc<Semaphore>,
+}
+
+impl Worker {
+    fn load(root: &Path, options: Options) -> Result<(Self, tokio::runtime::Runtime)> {
+        let scheduler = tokio::runtime::Builder::new_current_thread()
+            .max_blocking_threads(ACTIVE_LIMIT)
+            .build()?;
+        let options = options.resolve(root)?;
+        let tokenizer = Arc::new(Tokenizer::open(root)?);
+        let model = Model::load(root, options.clone())?;
+        let cache = PrefixCache::new(&model, &options);
+        let worker = Self {
+            model: RefCell::new(model),
+            tokenizer,
+            options,
+            cache,
+            active: Arc::new(Semaphore::new(ACTIVE_LIMIT)),
+        };
+        Ok((worker, scheduler))
+    }
+
+    async fn run(self, mut jobs: mpsc::UnboundedReceiver<Job>, shutdown: CancellationToken) {
+        let worker = Rc::new(self);
+        loop {
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => break,
+                job = jobs.recv() => {
+                    let Some(job) = job else { break };
+                    let worker = worker.clone();
+                    tokio::task::spawn_local(async move { worker.dispatch(job).await });
+                }
+            }
+        }
+    }
+
+    async fn dispatch(&self, mut job: Job) {
+        let cancel = job.cancel.clone();
+        let events = job.events.clone();
+        // 取消同时覆盖排队、等待缓存、分块预填充和有背压的事件发送。
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {}
+            _ = events.closed() => {}
+            _ = async {
+                let mut metrics = Metrics::default();
+                let result = self.execute(&mut job, &mut metrics).await;
+                if job.cancel.is_cancelled() {
+                    return;
+                }
+                if result.is_ok() && let Some(sender) = job.metrics {
+                    let _ = sender.send(metrics);
+                }
+                let _ = events.send(result).await;
+            } => {}
+        }
+    }
+
+    async fn execute(&self, job: &mut Job, metrics: &mut Metrics) -> Result<Event> {
+        let permit = self.active.clone().acquire_owned().await?;
+        let tokenizer = self.tokenizer.clone();
+        let mut request = std::mem::take(&mut job.request);
+        let raw = job.raw_prompt.take();
+        // 长文本分词期间 GPU 线程继续处理现有会话。取消后，分词结束时归还其许可。
+        let (_active, request, tokens) = tokio::task::spawn_blocking(move || {
+            let tokens = output::prepare(&mut request, &tokenizer, raw)
+                .map_err(|error| EngineError::InvalidRequest(error.to_string()))?;
+            request.messages = Vec::new();
+            Ok::<_, EngineError>((permit, request, tokens))
+        })
+        .await??;
+        job.request = request;
+        let limit = self.options.context_length;
+        if tokens.len() > limit || job.request.max_tokens > limit - tokens.len() {
+            return Err(EngineError::ContextLengthExceeded {
+                prompt: tokens.len(),
+                requested: job.request.max_tokens,
+                limit,
+            }
+            .into());
+        }
+        let active = self
+            .cache
+            .prefill(
+                &self.model,
+                job,
+                tokens,
+                self.tokenizer.message_start_id(),
+                metrics,
+            )
+            .await?;
+        decode::generate(
+            job,
+            &self.tokenizer,
+            &self.model,
+            &self.options,
+            active,
+            metrics,
+        )
+        .await
+    }
+}

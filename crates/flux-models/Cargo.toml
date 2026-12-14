@@ -1,0 +1,24 @@
+[package]
+name = "flux-models"
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flux-core.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+safetensors.workspace = true
+memmap2.workspace = true
+half.workspace = true
+uuid.workspace = true
+libc.workspace = true
+bytemuck.workspace = true
+base64 = "0.22"
+regex = "1"
+tiktoken-rs = "0.12"
+rustc-hash = "2"
+ryu = "1"

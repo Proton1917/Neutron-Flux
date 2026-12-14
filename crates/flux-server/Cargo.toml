@@ -1,0 +1,21 @@
+[package]
+name = "flux-server"
+license.workspace = true
+repository.workspace = true
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+async-stream = "0.3"
+async-trait = "0.1"
+axum = "0.8"
+flux-core.workspace = true
+pro-api = { git = "https://github.com/Proton1917/Pro-API.git", rev = "3ec39c381430d4717a9f44a6c06fd9a014ef9bab" }
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing = "0.1"
+uuid.workspace = true

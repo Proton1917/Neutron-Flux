@@ -1,0 +1,21 @@
+[package]
+name = "flux-runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+flux-core.workspace = true
+flux-metal.workspace = true
+flux-models.workspace = true
+rand = "0.10"
+serde_json.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+
+[dev-dependencies]
+bytemuck.workspace = true
+safetensors.workspace = true
