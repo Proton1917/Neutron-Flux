@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1440" height="440" viewBox="0 0 1440 440" role="img" aria-labelledby="title desc">
+  <title id="title">Neutron Flux</title>
+  <desc id="desc">A ribbon of particles crossing a luminous toroidal field. Native LLM inference in Rust.</desc>
+  <defs>
+    <linearGradient id="night" x2="1" y2=".3">
+      <stop stop-color="#090d1b"/><stop offset=".65" stop-color="#0b1530"/><stop offset="1" stop-color="#080e20"/>
+    </linearGradient>
+    <radialGradient id="bloom">
+      <stop stop-color="#59ebfa" stop-opacity=".58"/><stop offset=".2" stop-color="#127eaa" stop-opacity=".56"/>
+      <stop offset=".58" stop-color="#4349aa" stop-opacity=".23"/><stop offset="1" stop-color="#141e4b" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="point">
+      <stop stop-color="white"/><stop offset=".15" stop-color="#9ffff4"/><stop offset=".34" stop-color="#4aeedb" stop-opacity=".64"/><stop offset="1" stop-color="#44dce4" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="trail" x1="0" x2="1" y1="0" y2="0">
+      <stop stop-color="#7569ff" stop-opacity="0"/><stop offset=".22" stop-color="#7e7bff"/><stop offset=".55" stop-color="#7cf3e7"/><stop offset=".67" stop-color="#fff"/>
+      <stop offset=".83" stop-color="#62ffe3"/><stop offset="1" stop-color="#16bafa" stop-opacity=".18"/>
+    </linearGradient>
+    <linearGradient id="orbit" x1="0" y1="0" x2=".92" y2="1">
+      <stop stop-color="#6763ee"/><stop offset=".25" stop-color="#979bff"/><stop offset=".62" stop-color="#40b6ee"/><stop offset="1" stop-color="#76ffe3"/>
+    </linearGradient>
+    <pattern id="dots" width="32" height="32" patternUnits="userSpaceOnUse">
+      <circle cx="1" cy="1" r="1" fill="#c5d4ff" opacity=".18"/>
+    </pattern>
+    <path id="ray" d="M508 353 C745 405 863 94 1060 200 S1317 315 1490 109"/>
+    <g id="rays" fill="none" stroke="url(#trail)">
+      <use xlink:href="#ray" stroke-width="1.5"/>
+      <use xlink:href="#ray" transform="translate(0 8)" stroke-width=".7" stroke-dasharray="8 5 1 4"/>
+      <use xlink:href="#ray" transform="translate(0 -7)" stroke-width=".6"/>
+    </g>
+    <g id="loop" fill="none" stroke="url(#orbit)">
+      <ellipse rx="182" ry="86" stroke-width="1.7"/>
+      <ellipse rx="182" ry="86" stroke-width=".95" transform="rotate(4)"/>
+      <ellipse rx="182" ry="86" stroke-width=".75" transform="rotate(8)"/>
+      <ellipse rx="182" ry="86" stroke-width=".65" transform="rotate(12)"/>
+    </g>
+    <g id="field">
+      <use xlink:href="#loop"/><use xlink:href="#loop" transform="rotate(16)"/>
+      <use xlink:href="#loop" transform="rotate(32)"/><use xlink:href="#loop" transform="rotate(48)"/>
+      <use xlink:href="#loop" transform="rotate(64)"/><use xlink:href="#loop" transform="rotate(80)"/>
+      <use xlink:href="#loop" transform="rotate(96)"/><use xlink:href="#loop" transform="rotate(112)"/>
+      <use xlink:href="#loop" transform="rotate(128)"/><use xlink:href="#loop" transform="rotate(144)"/>
+      <use xlink:href="#loop" transform="rotate(160)"/>
+    </g>
+    <g id="star">
+      <circle r="20" fill="url(#point)"/><circle r="3.4" fill="white"/>
+    </g>
+    <clipPath id="frame"><rect width="1440" height="440" rx="23"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1440" height="440" fill="url(#night)"/>
+    <rect width="1440" height="440" fill="url(#dots)"/>
+    <ellipse cx="1078" cy="221" rx="480" ry="368" fill="url(#bloom)"/>
+    <g fill="none" stroke="#95c3fc" stroke-width="1" opacity=".36" transform="translate(1084 218)">
+      <circle r="209" stroke-dasharray="1 9"/><circle r="263" stroke-dasharray="46 14 2 9 1 32"/>
+      <ellipse rx="449" ry="116" transform="rotate(-26)"/>
+      <ellipse rx="404" ry="146" transform="rotate(23)" stroke-dasharray="2 9"/>
+    </g>
+    <g transform="translate(1084 218) rotate(-36) scale(1.28 .87)">
+      <use xlink:href="#field" opacity=".9"/>
+      <use xlink:href="#field" opacity=".38" transform="scale(.76 .76)"/>
+    </g>
+    <g opacity=".4">
+      <use xlink:href="#rays" transform="rotate(-12 1084 217)"/>
+      <use xlink:href="#rays" transform="rotate(-7 1084 217)"/>
+      <use xlink:href="#rays" transform="rotate(7 1084 217)"/>
+      <use xlink:href="#rays" transform="rotate(12 1084 217)"/>
+    </g>
+    <use xlink:href="#rays"/>
+    <path d="M602 325 Q955 229 1084 218 T1500 136" stroke="url(#trail)" fill="none" stroke-dasharray="1 12 20 6" stroke-width="2"/>
+    <circle cx="1084" cy="218" r="71" fill="url(#point)"/>
+    <circle cx="1084" cy="218" r="10" fill="#f2fffb"/>
+    <use xlink:href="#star" x="800" y="248"/><use xlink:href="#star" x="1245" y="276"/>
+    <use xlink:href="#star" x="1201" y="72"/><use xlink:href="#star" x="953" y="334"/>
+    <g transform="translate(75 78)">
+      <path d="M0 41 16 0H29L41 24 50 0H63L47 41H34L22 17 13 41Z" fill="#7bffe3"/>
+      <path d="M43 0H48L42 15 39 9Z" fill="#b7b0ff"/>
+      <text x="84" y="29" font-family="Menlo,DejaVu Sans Mono,monospace" font-size="19" letter-spacing="4" fill="#aabfe2">NATIVE INFERENCE</text>
+    </g>
+    <text x="68" y="244" font-size="104" font-weight="700" font-family="Helvetica Neue,Helvetica,Arial,sans-serif" letter-spacing="-5" fill="#f4f7ff">Neutron <tspan fill="#80f7e0">Flux</tspan></text>
+    <text x="76" y="304" font-size="31" font-family="Helvetica Neue,Helvetica,Arial,sans-serif" fill="#c4cde7">A hardware-native LLM engine in Rust</text>
+    <path d="M78 364h40" stroke-width="3.5" stroke="#75eedc"/>
+    <text x="138" y="371" font-size="19" font-family="Menlo,DejaVu Sans Mono,monospace" fill="#9dafda" letter-spacing="2">nflux</text>
+  </g>
+</svg>
