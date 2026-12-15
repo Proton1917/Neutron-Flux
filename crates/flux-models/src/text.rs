@@ -143,6 +143,13 @@ impl Template {
 }
 
 impl Tokenizer {
+    pub fn reasoning_efforts(&self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen4(_) => &["none", "low", "high", "xhigh"],
+            Self::Template(_) => &[],
+        }
+    }
+
     pub fn open(root: &Path) -> Result<Self> {
         let info = ModelInfo::open(root)?;
         Ok(match info.architecture {

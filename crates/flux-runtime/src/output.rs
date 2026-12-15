@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, ensure};
 use flux_core::{Delta, Event, FinishReason, GenerateRequest, ToolChoice, Usage};
 use flux_models::text::{ChatOptions, Decoder, Tokenizer};
+use flux_models::vision::{EncodedPrompt, VisionConfig};
 
 pub(crate) fn prepare(
     request: &mut GenerateRequest,
     tokenizer: &Tokenizer,
     raw: Option<Vec<u32>>,
-) -> Result<Vec<u32>> {
+    vision: Option<&VisionConfig>,
+) -> Result<EncodedPrompt> {
     ensure!(request.max_tokens > 0, "生成上限应为正数");
     if request.raw_completion {
         ensure!(
@@ -51,14 +53,14 @@ pub(crate) fn prepare(
             ids.iter().all(|&id| (id as usize) < tokenizer.vocab_size()),
             "输入 token 超出词表范围"
         );
-        return Ok(ids);
+        return Ok(ids.into());
     }
     let reasoning_effort = request
         .reasoning_effort
         .as_deref()
         .map(|effort| serde_json::from_value(serde_json::Value::from(effort)))
         .transpose()?;
-    tokenizer.chat_with_options(
+    let tokens = tokenizer.chat_with_options(
         &request.messages,
         &request.tools,
         ChatOptions {
@@ -67,7 +69,8 @@ pub(crate) fn prepare(
             preserve_thinking: request.preserve_thinking,
             add_generation_prompt: true,
         },
-    )
+    )?;
+    EncodedPrompt::chat(tokens, &request.messages, vision)
 }
 
 fn function_name(tool: &serde_json::Value) -> Option<&str> {

@@ -223,6 +223,7 @@ impl Model {
                 .with_context(|| format!("读取 {filename} 的 Safetensors 元数据"))?;
             let mut text = false;
             let mut mtp = false;
+            let mut vision = false;
             for (name, info) in metadata.tensors() {
                 ensure!(
                     index.weight_map.get(&name) == Some(filename),
@@ -244,7 +245,10 @@ impl Model {
                         mtp = true;
                         stats.mtp += bytes;
                     }
-                    Component::Vision => stats.visual += bytes,
+                    Component::Vision => {
+                        vision = true;
+                        stats.visual += bytes;
+                    }
                 }
                 let tensor = Tensor {
                     shard: shards.len(),
@@ -259,7 +263,7 @@ impl Model {
             stats.files += map.len();
             shards.push(Shard {
                 path,
-                map: (text || mtp).then(|| Arc::new(map)),
+                map: (text || mtp || vision).then(|| Arc::new(map)),
                 text,
                 mtp,
             });

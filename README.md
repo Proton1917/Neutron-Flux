@@ -63,6 +63,27 @@ for event in client.responses.create(
         print(event.delta, end="", flush=True)
 ```
 
+### Read a screenshot
+
+When `GET /v1/models` lists `image` under `capabilities`, send a local file as a data URL. The Metal encoder runs on the same Mac as the language model. Put the image before the question so follow-up requests can reuse the image prefix.
+
+```python
+from base64 import b64encode
+from pathlib import Path
+
+png = b64encode(Path("screenshot.png").read_bytes()).decode("ascii")
+answer = client.responses.create(
+    model=model,
+    input=[{"role": "user", "content": [
+        {"type": "input_image", "image_url": f"data:image/png;base64,{png}", "detail": "auto"},
+        {"type": "input_text", "text": "Read the table and identify its largest value."},
+    ]}],
+)
+print(answer.output_text)
+```
+
+Use `low` for a faster preview or `high` for fine print. [Image input and caching](docs/API.md#图片输入) covers both APIs. Text-only prompts skip the image encoder.
+
 ### Choose a decoder
 
 | Flag | How it runs |

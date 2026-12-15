@@ -69,6 +69,21 @@ python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS" --p
 
 普通模式检查三处独立检索、两路并发共享、函数工具、断流后恢复、跨段联合提取和 `previous_response_id` 续答。Pro 模式要求两条探索路线和一次汇总的总输入量达到三份文档的规模，且至少复用一份文档的 token。实际共享量来自响应的 Usage 字段。
 
+## 图文输入
+
+选择含有 BF16 视觉编码器的 MLX MoE 检查点。以下两条检查分别验证图片编码和实际服务。CPU 参考依赖 PyTorch、Pillow、Safetensors，`IMAGE` 为本地图片路径。编码器比较使用同一份缩放后 RGB 数据，阈值为逐 token 相对 L2 误差小于 0.005。
+
+```sh
+mkdir -p .work/reference
+export NEUTRON_FLUX_MODEL="$MODEL"
+export NEUTRON_FLUX_VISION_REFERENCE="$PWD/.work/reference/vision.safetensors"
+python -B validation/vision_reference.py --model "$MODEL" --image "$IMAGE" \
+  --width 416 --height 608 --out "$NEUTRON_FLUX_VISION_REFERENCE"
+cargo test -p flux-metal --release --locked --lib vision_matches_pytorch -- --ignored --nocapture
+```
+
+启动服务后，运行 `python -B validation/openai_sdk.py --cases vision`。此用例还需 `rsvg-convert`，它将仓库里的两张 SVG 插图渲染为相同尺寸的 PNG。测试通过 Chat Completions 区分两张图的文字，再通过 Responses 复用相同提示，最后在 `previous_response_id` 对话中追加一张图片，检查答案和缓存用量。
+
 ## 稠密 Llama
 
 `llama_reference.py` 读取本地 MLX 仿射张量，用 PyTorch 在 CPU 上展开权重并加载到 Transformers 的 `LlamaForCausalLM`。它检查原生对话编码、英文回答与 Python 续写，依赖 PyTorch、Safetensors、Transformers 和已构建的 `nflux`。详见[已验证配置](../docs/LLAMA.md)。

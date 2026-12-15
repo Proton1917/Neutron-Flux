@@ -1,6 +1,9 @@
 import argparse
+import base64
 import json
 import math
+import subprocess
+from pathlib import Path
 from time import monotonic
 
 import httpx
@@ -80,6 +83,53 @@ def chat_multiturn(client, model):
     assert usage.prompt_tokens_details.cached_tokens == first.prompt_tokens
 
 
+def vision(client, model):
+    # 两张 README 插图使用相同画布，检查缓存能否区分图像占位符完全相同的请求。
+    assets = Path(__file__).resolve().parents[1] / "docs" / "assets"
+
+    def picture(name):
+        png = subprocess.check_output([
+            "rsvg-convert", "--width", "1024", "--height", "320", assets / name,
+        ])
+        return "data:image/png;base64," + base64.b64encode(png).decode()
+
+    banner, diagram = picture("flux.svg"), picture("shared-prefix.svg")
+    question = "Transcribe the largest text in the image. Return only that text."
+
+    def message(url):
+        return {"role": "user", "content": [
+            {"type": "image_url", "image_url": {"url": url}},
+            {"type": "text", "text": question},
+        ]}
+
+    first, first_usage = chat(client, model, [message(banner)])
+    assert "neutron flux" in first["content"].lower()
+    second, second_usage = chat(client, model, [message(diagram)])
+    assert "258551" in second["content"].replace(",", "")
+    assert second_usage.prompt_tokens == first_usage.prompt_tokens
+    assert second_usage.prompt_tokens_details.cached_tokens == 0
+    followup = client.responses.create(
+        model=model, temperature=0, max_output_tokens=64,
+        input=[{"role": "user", "content": [
+            {"type": "input_image", "image_url": diagram, "detail": "auto"},
+            {"type": "input_text", "text": question},
+        ]}],
+    )
+    assert "258551" in followup.output_text.replace(",", "")
+    assert followup.usage.input_tokens_details.cached_tokens == second_usage.prompt_tokens
+    result = client.responses.create(
+        model=model, temperature=0, max_output_tokens=64, previous_response_id=followup.id,
+        input=[{"role": "user", "content": [
+            {"type": "input_image", "image_url": banner, "detail": "auto"},
+            {"type": "input_text", "text": "Transcribe the largest text in this new image."},
+        ]}],
+    )
+    # overdefense: allow 记录追加图片后的实际回答与前缀缓存命中量
+    print("New image", result.output_text, result.usage, flush=True)
+    assert "neutron flux" in result.output_text.lower()
+    assert result.usage.input_tokens_details.cached_tokens >= followup.usage.input_tokens
+
+
 def chat_tool(client, model, extra):
     messages = [{"role": "user", "content": QUESTION}]
     reply, _ = chat(client, model, messages,
@@ -151,7 +201,7 @@ def cancel(client, model):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--cases", nargs="+", choices=("chat", "chat-tool", "responses-tool", "cancel", "pro", "pro-chat-tool", "pro-responses-tool"),
+    parser.add_argument("--cases", nargs="+", choices=("chat", "vision", "chat-tool", "responses-tool", "cancel", "pro", "pro-chat-tool", "pro-responses-tool"),
                         default=["chat", "chat-tool", "responses-tool", "cancel", "pro", "pro-chat-tool", "pro-responses-tool"])
     args = parser.parse_args()
     origin = f"http://127.0.0.1:{args.port}"
@@ -168,6 +218,8 @@ def main():
             print(case, flush=True)
             if case == "chat":
                 chat_multiturn(client, model)
+            elif case == "vision":
+                vision(client, model)
             elif case.endswith("chat-tool"):
                 chat_tool(client, model, pro if case.startswith("pro") else {})
             elif case.endswith("responses-tool"):

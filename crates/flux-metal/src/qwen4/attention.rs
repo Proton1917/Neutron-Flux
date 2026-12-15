@@ -26,7 +26,43 @@ const INDEX_BYTES_PER_GROUP: usize = INDEX_DIM * size_of::<u16>();
 const HISTORY_BYTES: usize = HISTORY_TOKENS * INDEX_DIM * size_of::<f32>();
 
 #[derive(Clone)]
+pub(super) struct Positions {
+    table: Buffer,
+    end: u32,
+    delta: u32,
+}
+
+impl Positions {
+    pub(super) fn new(gpu: &Gpu, images: &[flux_models::vision::Image]) -> Result<Self> {
+        let mut triples = Vec::new();
+        let mut cursor = 0;
+        for image in images {
+            ensure!(image.start >= triples.len(), "图片位置重叠");
+            while triples.len() < image.start {
+                triples.push([cursor; 3]);
+                cursor += 1;
+            }
+            for y in 0..image.rows as u32 {
+                for x in 0..image.columns as u32 {
+                    triples.push([cursor, cursor + y, cursor + x]);
+                }
+            }
+            cursor += image.rows.max(image.columns) as u32;
+        }
+        let end = u32::try_from(triples.len())?;
+        let table = gpu.alloc(size_of_val(triples.as_slice()))?;
+        table.write(&triples);
+        Ok(Self {
+            table,
+            end,
+            delta: end - cursor,
+        })
+    }
+}
+
+#[derive(Clone)]
 pub(crate) struct AttentionState {
+    pub(super) positions: Option<Positions>,
     context: usize,
     format: KvFormat,
     len: usize,
@@ -89,6 +125,7 @@ impl AttentionState {
         Ok(Self {
             context,
             format,
+            positions: None,
             len: 0,
             pages: Vec::new(),
             page_table: gpu.alloc(size_of::<u64>())?,
@@ -182,7 +219,17 @@ impl AttentionState {
         debug_assert_eq!(pos + count, self.len);
         debug_assert!(count <= scratch.rows && self.len / GROUP_TOKENS <= scratch.group_capacity);
         let quantized = u32::from(self.format == KvFormat::Int8);
-        let append = [pos as u32, quantized, u32::from(output.is_none())];
+        let (coordinates, end, delta) = self
+            .positions
+            .as_ref()
+            .map_or((&self.page_table, 0, 0), |p| (&p.table, p.end, p.delta));
+        let append = [
+            pos as u32,
+            quantized,
+            u32::from(output.is_none()),
+            end,
+            delta,
+        ];
         for (page_index, page) in self.pages.iter().enumerate() {
             if output.is_none() && page_index < pos / PAGE_TOKENS {
                 continue;
@@ -202,6 +249,7 @@ impl AttentionState {
                 &self.page_table,
                 &scratch.query,
                 &scratch.index_query,
+                coordinates,
             ],
             &append,
             [count, 1, 1],
@@ -211,7 +259,13 @@ impl AttentionState {
         if new_groups != 0 {
             enc.dispatch(
                 "attention_compress",
-                &[index, &self.history, index_k_norm, &self.page_table],
+                &[
+                    index,
+                    &self.history,
+                    index_k_norm,
+                    &self.page_table,
+                    coordinates,
+                ],
                 &append,
                 [new_groups, 1, 1],
                 SIMDGROUP_SIZE,

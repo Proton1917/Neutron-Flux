@@ -21,6 +21,7 @@ const EVENT_BUFFER: usize = 32;
 
 pub struct Runtime {
     tokenizer: Arc<Tokenizer>,
+    supports_images: bool,
     options: Options,
     load_seconds: f64,
     sender: mpsc::UnboundedSender<Job>,
@@ -74,7 +75,11 @@ impl Runtime {
                 let result = Worker::load(&root, options);
                 match result {
                     Ok((worker, scheduler)) => {
-                        let info = (worker.tokenizer.clone(), worker.options.clone());
+                        let info = (
+                            worker.tokenizer.clone(),
+                            worker.options.clone(),
+                            worker.model.borrow().vision_config().is_some(),
+                        );
                         if ready.send(Ok(info)).is_ok() {
                             scheduler
                                 .block_on(LocalSet::new().run_until(worker.run(receiver, stop)));
@@ -85,9 +90,11 @@ impl Runtime {
                     }
                 }
             })?;
-        let (tokenizer, options) = loaded.recv().map_err(|_| EngineError::Unavailable)??;
+        let (tokenizer, options, supports_images) =
+            loaded.recv().map_err(|_| EngineError::Unavailable)??;
         Ok(Self {
             tokenizer,
+            supports_images,
             options,
             load_seconds: start.elapsed().as_secs_f64(),
             sender,
@@ -154,6 +161,14 @@ impl Runtime {
 }
 
 impl Engine for Runtime {
+    fn supports_images(&self) -> bool {
+        self.supports_images
+    }
+
+    fn reasoning_efforts(&self) -> &'static [&'static str] {
+        self.tokenizer.reasoning_efforts()
+    }
+
     fn context_length(&self) -> usize {
         self.options.context_length
     }
@@ -242,19 +257,21 @@ impl Worker {
         let tokenizer = self.tokenizer.clone();
         let mut request = std::mem::take(&mut job.request);
         let raw = job.raw_prompt.take();
+        let vision = self.model.borrow().vision_config().cloned();
         // 长文本分词期间 GPU 线程继续处理现有会话。取消后，分词结束时归还其许可。
-        let (_active, request, tokens) = tokio::task::spawn_blocking(move || {
-            let tokens = output::prepare(&mut request, &tokenizer, raw)
+        let (_active, request, prompt) = tokio::task::spawn_blocking(move || {
+            let prompt = output::prepare(&mut request, &tokenizer, raw, vision.as_ref())
                 .map_err(|error| EngineError::InvalidRequest(error.to_string()))?;
             request.messages = Vec::new();
-            Ok::<_, EngineError>((permit, request, tokens))
+            Ok::<_, EngineError>((permit, request, prompt))
         })
         .await??;
         job.request = request;
         let limit = self.options.context_length;
-        if tokens.len() > limit || job.request.max_tokens > limit - tokens.len() {
+        let length = prompt.tokens.len();
+        if length > limit || job.request.max_tokens > limit - length {
             return Err(EngineError::ContextLengthExceeded {
-                prompt: tokens.len(),
+                prompt: length,
                 requested: job.request.max_tokens,
                 limit,
             }
@@ -265,7 +282,7 @@ impl Worker {
             .prefill(
                 &self.model,
                 job,
-                tokens,
+                prompt,
                 self.tokenizer.message_start_id(),
                 metrics,
             )

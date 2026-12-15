@@ -24,3 +24,5 @@ tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-
 minijinja = { version = "2.24", features = ["json", "loop_controls"] }
 rustc-hash = "2"
 ryu = "1"
+data-url = "0.3"
+image = { version = "0.25.9", default-features = false, features = ["png", "jpeg", "webp", "gif"] }

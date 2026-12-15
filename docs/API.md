@@ -30,6 +30,49 @@ Chat 函数定义放在 `tools[].function`，结果作为含 `tool_call_id` 的 
 
 完整的两套 SDK 示例见 [validation/openai_sdk.py](../validation/openai_sdk.py)。启动服务后运行 `python -B validation/openai_sdk.py`，需要安装 OpenAI Python SDK 和 HTTPX。
 
+## 图片输入
+
+`GET /v1/models` 列出当前检查点的输入类型、上下文长度和推理档位。支持图像的模型在 `capabilities` 与 `architecture.input_modalities` 中列出 `image`。客户端可从 `reasoning.efforts` 读取可选值。当前 Qwen4 适配器提供 `none`、`low`、`high` 和 `xhigh`。
+
+用户消息支持多张图片和文本交错排列。服务在本机解码内嵌的 PNG、JPEG、WebP 和 GIF，动图取首帧。图片通过 data URL 传入，远程链接由调用方先读成图片。请求体默认上限为 16 MiB，包含 Base64 编码开销。
+
+```python
+from base64 import b64encode
+from pathlib import Path
+
+data = b64encode(Path("screenshot.png").read_bytes()).decode("ascii")
+url = f"data:image/png;base64,{data}"
+question = "读出表格的列名。"
+answer = client.chat.completions.create(
+    model=model, temperature=0, reasoning_effort="none",
+    messages=[{"role": "user", "content": [
+        {"type": "image_url", "image_url": {"url": url, "detail": "auto"}},
+        {"type": "text", "text": question},
+    ]}],
+)
+print(answer.choices[0].message.content)
+
+first = client.responses.create(
+    model=model, temperature=0,
+    input=[{"role": "user", "content": [
+        {"type": "input_image", "image_url": url, "detail": "auto"},
+        {"type": "input_text", "text": question},
+    ]}],
+)
+second = client.responses.create(
+    model=model, previous_response_id=first.id, input="第二行最后一列是什么？",
+)
+print(second.output_text, second.usage.input_tokens_details.cached_tokens)
+```
+
+| `detail` | 图片面积上限 | 适用场景 |
+| --- | ---: | --- |
+| `low` | 262,144 像素 | 预览、较大的文字 |
+| `auto`（默认） | 1,048,576 像素 | 截图、表格 |
+| `high` | 检查点的预处理上限 | 密集小字、局部细节 |
+
+各档均遵循检查点的像素范围和分块要求。当前图文模型每 32 × 32 个缩放后的像素占用一个上下文位置。图片越大，第一轮视觉编码和预填充时间越长。前缀相同时，引擎比较图片位置和缩放后的像素，复用匹配的 KV。追加图片时只编码新增的部分。若图片之前的文字变了，最近一张图仍可能命中[独立的图像向量缓存](MEMORY.md)，这部分节省的计算量与 `cached_tokens` 分开计算。
+
 ## 长文档与 Pro 预算
 
 相同文档放在共同指令之后，针对不同路线的问题放在文档之后。引擎比较最终的 token 序列。工具定义或系统消息一旦改变，后面的文档需要按新的前缀计算。Chat 响应的 `usage.prompt_tokens_details.cached_tokens` 和 Responses 的 `usage.input_tokens_details.cached_tokens` 分别给出复用量。

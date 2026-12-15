@@ -24,7 +24,7 @@ pub(super) struct Mtp {
 }
 
 pub(super) struct MtpState {
-    kv: AttentionState,
+    pub(super) kv: AttentionState,
     previous: Buffer,
 }
 

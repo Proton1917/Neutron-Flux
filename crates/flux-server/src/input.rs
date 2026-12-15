@@ -186,7 +186,7 @@ pub(crate) fn response_messages(
                 let target = assistant.get_or_insert_with(empty_assistant);
                 if let Some(content) = item.get("content").filter(|content| !content.is_null()) {
                     target["reasoning_content"] =
-                        Value::String(content_text(&normalize_content(content, "input")?));
+                        Value::String(content_text(&normalize_content(content, "input", false)?));
                 }
             }
             "function_call" => {
@@ -213,7 +213,7 @@ pub(crate) fn response_messages(
                 messages.push(json!({
                     "role": "tool",
                     "tool_call_id": id,
-                    "content": normalize_content(output, "input")?,
+                    "content": normalize_content(output, "input", false)?,
                 }));
             }
             _ => {
@@ -244,13 +244,13 @@ pub(crate) fn normalize_message(message: Value, param: &'static str) -> Result<V
     let content = if role == "assistant" && content.is_null() {
         Value::Null
     } else {
-        normalize_content(content, param)?
+        normalize_content(content, param, role == "user")?
     };
     let mut out = json!({"role": role, "content": content});
     if role == "assistant" {
         if let Some(reasoning) = message.get("reasoning_content").filter(|v| !v.is_null()) {
             out["reasoning_content"] =
-                Value::String(content_text(&normalize_content(reasoning, param)?));
+                Value::String(content_text(&normalize_content(reasoning, param, false)?));
         }
         if let Some(calls) = message.get("tool_calls").filter(|v| !v.is_null()) {
             let calls = calls
@@ -345,7 +345,11 @@ pub(crate) fn validate_messages(messages: &[Value], param: &'static str) -> Resu
     Ok(())
 }
 
-fn normalize_content(content: &Value, param: &'static str) -> Result<Value, ApiError> {
+fn normalize_content(
+    content: &Value,
+    param: &'static str,
+    allow_images: bool,
+) -> Result<Value, ApiError> {
     match content {
         Value::String(text) => Ok(Value::String(text.to_owned())),
         Value::Array(parts) => parts
@@ -353,6 +357,33 @@ fn normalize_content(content: &Value, param: &'static str) -> Result<Value, ApiE
             .map(|part| {
                 let kind = field(part, "type", param)?;
                 let text_key = match kind {
+                    "image_url" | "input_image" if allow_images => {
+                        let image = &part["image_url"];
+                        let url = image
+                            .as_str()
+                            .or_else(|| image["url"].as_str())
+                            .filter(|s| !s.is_empty())
+                            .ok_or_else(|| {
+                                ApiError::invalid(
+                                    param,
+                                    "Supply image_url as an inline image data URL.",
+                                )
+                            })?;
+                        let detail = image
+                            .get("detail")
+                            .or_else(|| part.get("detail"))
+                            .filter(|x| !x.is_null())
+                            .map_or(Some("auto"), Value::as_str);
+                        let Some(detail @ ("auto" | "low" | "high")) = detail else {
+                            return Err(ApiError::invalid(
+                                param,
+                                "Image detail must be auto, low, or high.",
+                            ));
+                        };
+                        return Ok(
+                            json!({"type":"image_url","image_url":{"url":url,"detail":detail}}),
+                        );
+                    }
                     "text" | "input_text" | "output_text" | "reasoning_text" => "text",
                     "refusal" => "refusal",
                     _ => {
@@ -371,7 +402,7 @@ fn normalize_content(content: &Value, param: &'static str) -> Result<Value, ApiE
             .map(Value::Array),
         _ => Err(ApiError::invalid(
             param,
-            "Content must be a string or an array of text parts.",
+            "Content must be a string or an array of content parts.",
         )),
     }
 }

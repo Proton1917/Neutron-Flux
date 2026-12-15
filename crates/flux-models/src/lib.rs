@@ -4,6 +4,7 @@ pub mod ple;
 pub mod qwen4;
 pub mod text;
 pub mod tokenizer;
+pub mod vision;
 
 pub use config::{Architecture, ModelInfo};
 

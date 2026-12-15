@@ -63,6 +63,27 @@ for event in client.responses.create(
         print(event.delta, end="", flush=True)
 ```
 
+### 读取截图
+
+在 `GET /v1/models` 的 `capabilities` 中看到 `image` 后，就可以用下面的代码发送本地图片。Metal 视觉编码器和语言模型在同一台 Mac 上运行。把图片放在问题前面，追问时可以复用图片所在的前缀。
+
+```python
+from base64 import b64encode
+from pathlib import Path
+
+png = b64encode(Path("screenshot.png").read_bytes()).decode("ascii")
+answer = client.responses.create(
+    model=model,
+    input=[{"role": "user", "content": [
+        {"type": "input_image", "image_url": f"data:image/png;base64,{png}", "detail": "auto"},
+        {"type": "input_text", "text": "读出表格中的最大值和所在行。"},
+    ]}],
+)
+print(answer.output_text)
+```
+
+快速预览可选 `low`，识别小字可选 `high`。两套 API 的用法和缓存规则见[图片输入](docs/API.md#图片输入)。纯文字请求跳过视觉编码。
+
 ### 解码模式
 
 | 参数 | 工作方式 |

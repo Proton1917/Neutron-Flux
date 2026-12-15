@@ -114,6 +114,15 @@ async fn health(State(app): State<App>) -> Json<Value> {
 }
 
 async fn models(State(app): State<App>) -> Json<Value> {
+    let efforts = app.engine.reasoning_efforts();
+    let mut modalities = vec!["text"];
+    if app.engine.supports_images() {
+        modalities.push("image");
+    }
+    let mut capabilities = modalities.clone();
+    if !efforts.is_empty() {
+        capabilities.extend(["reasoning", "reasoning_effort"]);
+    }
     Json(json!({
         "object": "list",
         "data": [{
@@ -121,6 +130,11 @@ async fn models(State(app): State<App>) -> Json<Value> {
             "object": "model",
             "created": app.created,
             "owned_by": "local",
+            "context_length": app.engine.context_length(),
+            "context_window": app.engine.context_length(),
+            "architecture": {"input_modalities":modalities, "output_modalities":["text"]},
+            "capabilities": capabilities,
+            "reasoning": {"efforts": efforts, "mandatory": false},
         }],
     }))
 }

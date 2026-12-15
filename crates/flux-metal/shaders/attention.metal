@@ -25,6 +25,8 @@ struct AppendParams {
     uint position;
     uint quantized;
     uint cache_only;
+    uint grid_end;
+    uint shift;
 };
 
 struct TailParams {
@@ -58,7 +60,11 @@ inline device bfloat *index_key(device const ulong *pages, uint group, bool quan
            + group % groups_per_page * IndexDim;
 }
 
-inline float2 rotary_pair(uint position, uint pair) {
+// 图像块的 T、H、W 三个坐标交错分配给 11、11、10 对旋转通道。
+// 缓存地址始终使用实际 token 位置，最后一张图片之后只需保留固定偏移。
+inline float2 rotary_pair(uint token, uint pair, device const uint *coordinates,
+                          constant AppendParams &params) {
+    uint position = token < params.grid_end ? coordinates[3 * token + pair % 3] : token - params.shift;
     float inverse_frequency = 1.0f / precise::pow(1.0e7f, float(pair) / RotaryPairs);
     float angle = float(position) * inverse_frequency;
     return float2(precise::cos(angle), precise::sin(angle));
@@ -132,7 +138,8 @@ kernel void attention_prepare(
     device const ulong *pages [[buffer(7)]],
     device float4 *prepared_query [[buffer(8)]],
     device float4 *index_query [[buffer(9)]],
-    constant AppendParams &params [[buffer(10)]],
+    device const uint *coordinates [[buffer(10)]],
+    constant AppendParams &params [[buffer(11)]],
     uint row [[threadgroup_position_in_grid]],
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
@@ -140,7 +147,7 @@ kernel void attention_prepare(
     uint position = params.position + row;
     threadgroup float2 rope[RotaryPairs];
     if (simd == 0) {
-        rope[lane] = rotary_pair(position, lane);
+        rope[lane] = rotary_pair(position, lane, coordinates, params);
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -176,7 +183,8 @@ kernel void attention_compress(
     device const float4 *history [[buffer(1)]],
     device const BFloat4 *index_key_norm [[buffer(2)]],
     device const ulong *pages [[buffer(3)]],
-    constant AppendParams &params [[buffer(4)]],
+    device const uint *coordinates [[buffer(4)]],
+    constant AppendParams &params [[buffer(5)]],
     uint group_offset [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
@@ -194,7 +202,7 @@ kernel void attention_compress(
     }
     float4 normalized = normalize_index_head(total / GroupTokens, index_key_norm, lane);
     threadgroup float2 rope[RotaryPairs];
-    rope[lane] = rotary_pair(start, lane);
+    rope[lane] = rotary_pair(start, lane, coordinates, params);
     simdgroup_barrier(mem_flags::mem_threadgroup);
     reinterpret_cast<device BFloat4 *>(index_key(pages, group, params.quantized))[lane] =
         BFloat4(rotate_first64(normalized, rope, lane));

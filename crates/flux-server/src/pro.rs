@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use async_trait::async_trait;
 use flux_core::{Delta, Engine, Event, FinishReason, GenerateRequest, ToolChoice, Usage};
@@ -20,6 +20,7 @@ use crate::output::Output;
 struct LocalUpstream {
     engine: Arc<dyn Engine>,
     settings: GenerateRequest,
+    images: HashMap<String, Value>,
 }
 
 pub(crate) fn spawn_local_turn(
@@ -28,7 +29,9 @@ pub(crate) fn spawn_local_turn(
     plan: ResolvedTurnPlan,
     cancel: CancellationToken,
 ) -> mpsc::UnboundedReceiver<ProStreamEvent> {
-    let (system, initial_messages) = initial_messages(std::mem::take(&mut settings.messages));
+    let mut images = HashMap::new();
+    let (system, initial_messages) =
+        initial_messages(std::mem::take(&mut settings.messages), &mut images);
     let options = ProTurnOptions {
         client_tools: settings.tools.iter().map(tool_definition).collect(),
         client_tool_choice: match &settings.tool_choice {
@@ -44,7 +47,11 @@ pub(crate) fn spawn_local_turn(
             plan,
             system,
             initial_messages,
-            upstream: Arc::new(LocalUpstream { engine, settings }),
+            upstream: Arc::new(LocalUpstream {
+                engine,
+                settings,
+                images,
+            }),
             tool_executor: Arc::new(NoopToolExecutor),
             cancel,
         },
@@ -99,7 +106,7 @@ impl LocalUpstream {
         delta_tx: mpsc::UnboundedSender<UpstreamDelta>,
         cancel: CancellationToken,
     ) -> Result<StepCompletion, String> {
-        let messages = chat_messages(params.system, params.messages);
+        let messages = chat_messages(params.system, params.messages, &self.images);
         let mut request = self.settings.clone();
         request.messages = messages;
         if let Some(choice) = client_choice {
@@ -216,10 +223,13 @@ impl LocalUpstream {
     }
 }
 
-fn initial_messages(messages: Vec<Value>) -> (Option<String>, Vec<ProMessage>) {
+fn initial_messages(
+    messages: Vec<Value>,
+    images: &mut HashMap<String, Value>,
+) -> (Option<String>, Vec<ProMessage>) {
     let mut system = Vec::new();
     let mut conversation = Vec::with_capacity(messages.len());
-    for message in messages {
+    for mut message in messages {
         let role = match message["role"].as_str() {
             Some("system" | "developer") if conversation.is_empty() => {
                 system.push(content_text(&message["content"]));
@@ -248,16 +258,24 @@ fn initial_messages(messages: Vec<Value>) -> (Option<String>, Vec<ProMessage>) {
                     signature: None,
                 });
             }
-            match &message["content"] {
-                Value::String(text) => content.push(ContentBlock::Text {
-                    text: text.to_owned(),
-                }),
-                Value::Array(parts) => content.extend(parts.iter().map(|part| {
-                    ContentBlock::Text {
-                        text: part["text"]
-                            .as_str()
-                            .expect("normalized text part")
-                            .to_owned(),
+            match message["content"].take() {
+                Value::String(text) => content.push(ContentBlock::Text { text }),
+                Value::Array(parts) => content.extend(parts.into_iter().map(|part| {
+                    if part["type"] == "image_url" {
+                        // Pro 各路线共享本轮附件，保留请求指定的精度，复制历史时只传内容 ID。
+                        let url = format!("cid:{}@nflux", images.len());
+                        images.insert(url.clone(), part);
+                        ContentBlock::ImageUrl {
+                            url,
+                            media_type: None,
+                        }
+                    } else {
+                        ContentBlock::Text {
+                            text: part["text"]
+                                .as_str()
+                                .expect("normalized text part")
+                                .to_owned(),
+                        }
                     }
                 })),
                 _ => {}
@@ -287,7 +305,11 @@ fn initial_messages(messages: Vec<Value>) -> (Option<String>, Vec<ProMessage>) {
     )
 }
 
-fn chat_messages(system: Option<String>, messages: Vec<ProMessage>) -> Vec<Value> {
+fn chat_messages(
+    system: Option<String>,
+    messages: Vec<ProMessage>,
+    images: &HashMap<String, Value>,
+) -> Vec<Value> {
     let mut chat = Vec::with_capacity(messages.len() + usize::from(system.is_some()));
     if let Some(system) = system {
         chat.push(json!({"role": "system", "content": system}));
@@ -323,7 +345,7 @@ fn chat_messages(system: Option<String>, messages: Vec<ProMessage>) -> Vec<Value
                 } => chat.push(json!({
                     "role": "tool", "tool_call_id": tool_call_id, "content": content,
                 })),
-                ContentBlock::ImageUrl { .. } => unreachable!("local Pro accepts text-only inputs"),
+                ContentBlock::ImageUrl { url, .. } => text.push(images[&url].clone()),
             }
         }
         if message.role != Role::Tool {

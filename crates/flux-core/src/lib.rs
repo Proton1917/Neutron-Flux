@@ -121,6 +121,12 @@ pub enum EngineError {
 
 pub trait Engine: Send + Sync {
     fn context_length(&self) -> usize;
+    fn supports_images(&self) -> bool {
+        false
+    }
+    fn reasoning_efforts(&self) -> &'static [&'static str] {
+        &[]
+    }
     fn generate(
         &self,
         request: GenerateRequest,

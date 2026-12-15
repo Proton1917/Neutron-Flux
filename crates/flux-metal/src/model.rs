@@ -156,6 +156,28 @@ impl Session {
 }
 
 impl Model {
+    pub fn vision_config(&self) -> Option<&flux_models::vision::VisionConfig> {
+        match self {
+            Self::Qwen4(model) => model.vision_config(),
+            Self::Llama(_) => None,
+        }
+    }
+
+    pub fn prepare_images(
+        &mut self,
+        session: &mut Session,
+        images: &[flux_models::vision::Image],
+        cache: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        match (self, session) {
+            (Self::Qwen4(model), Session::Qwen4(state)) => {
+                autoreleasepool(|_| model.prepare_images(state, images, cache, check))
+            }
+            _ => bail!("当前模型不支持图片输入"),
+        }
+    }
+
     pub fn load(root: &Path, options: Options) -> Result<Self> {
         let info = ModelInfo::open(root)?;
         let options = options.resolve(root, &info)?;

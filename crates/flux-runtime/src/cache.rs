@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use flux_metal::{Model, Options, Output, Session};
+use flux_models::vision::{EncodedPrompt, Image};
 use tokio::sync::{Mutex, Notify};
 
 use crate::{Job, Metrics};
@@ -13,19 +14,37 @@ const SNAPSHOTS: usize = 3;
 
 struct Snapshot {
     tokens: Vec<u32>,
+    images: Rc<[Image]>,
     session: Session,
     logits: Vec<f32>,
 }
 
+impl Snapshot {
+    fn matches(&self, prompt: &Prompt) -> bool {
+        // 占位符只能表明图像 token 的数量。比较快照内每张图片的位置和像素，允许在其后追加图片。
+        prompt.tokens.starts_with(&self.tokens)
+            && prompt.images.starts_with(&self.images)
+            && prompt
+                .images
+                .get(self.images.len())
+                .is_none_or(|next| next.start >= self.tokens.len())
+    }
+}
+
 struct Prompt {
     tokens: Vec<u32>,
+    images: Rc<[Image]>,
     split: Cell<usize>,
     fallback: usize,
 }
 
 impl Prompt {
     fn share(&self, length: usize) {
-        if length < self.tokens.len() && length > self.split.get() {
+        // 分支快照只保存已经写入 KV 的图片，后续会话可直接在它们之后续写。
+        if length < self.tokens.len()
+            && length > self.split.get()
+            && self.images.last().is_none_or(|image| length >= image.end())
+        {
             self.split.set(length);
         }
     }
@@ -74,9 +93,12 @@ impl PrefixCache {
         }
     }
 
-    fn plan(&self, tokens: Vec<u32>, message_start: Option<u32>, cache: bool) -> Rc<Prompt> {
+    fn plan(&self, input: EncodedPrompt, message_start: Option<u32>, cache: bool) -> Rc<Prompt> {
+        let EncodedPrompt { tokens, images } = input;
         // 单独到达的后续请求常在文档后的末条指令处分支。
-        let fallback = if cache && tokens.len() > self.page_tokens {
+        let fallback = if let Some(last) = images.last() {
+            (last.end() + 1).min(tokens.len())
+        } else if cache && tokens.len() > self.page_tokens {
             tokens
                 .iter()
                 .enumerate()
@@ -91,6 +113,7 @@ impl PrefixCache {
         };
         let prompt = Rc::new(Prompt {
             tokens,
+            images: images.into(),
             split: Cell::new(0),
             fallback,
         });
@@ -103,6 +126,9 @@ impl PrefixCache {
             let Some(other) = other.upgrade() else {
                 return false;
             };
+            if prompt.images != other.images {
+                return true;
+            }
             let shared = prompt
                 .tokens
                 .iter()
@@ -150,11 +176,11 @@ impl PrefixCache {
         &self,
         model: &RefCell<Model>,
         job: &Job,
-        tokens: Vec<u32>,
+        input: EncodedPrompt,
         message_start: Option<u32>,
         metrics: &mut Metrics,
     ) -> Result<Active<'_>> {
-        let prompt = self.plan(tokens, message_start, job.cache);
+        let prompt = self.plan(input, message_start, job.cache);
         // 持锁至完整快照发布。解码在锁外执行，各路线独立持有递归与卷积状态。
         let mut cache = self.snapshots.lock().await;
         let tokens = &prompt.tokens;
@@ -162,7 +188,7 @@ impl PrefixCache {
             cache
                 .iter()
                 .enumerate()
-                .filter(|(_, snapshot)| tokens.starts_with(&snapshot.tokens))
+                .filter(|(_, snapshot)| snapshot.matches(&prompt))
                 .max_by_key(|(_, snapshot)| snapshot.tokens.len())
                 .map(|(index, _)| index)
         } else {
@@ -224,6 +250,18 @@ impl PrefixCache {
             self.released.notified().await;
         };
 
+        if prompt
+            .images
+            .last()
+            .is_some_and(|image| image.end() > cached)
+        {
+            model.borrow_mut().prepare_images(
+                &mut active.session,
+                &prompt.images,
+                job.cache,
+                &|| job.check(),
+            )?;
+        }
         let mut offset = cached;
         let mut branched = false;
         while offset < tokens.len() {
@@ -265,6 +303,7 @@ impl PrefixCache {
                     free >> 20
                 );
             }
+            let first_chunk = offset == cached;
             let final_chunk = end == tokens.len();
             let output = if final_chunk || branch {
                 Output::Last
@@ -296,6 +335,7 @@ impl PrefixCache {
                     {
                         cache.push_back(Snapshot {
                             tokens: tokens[..offset].to_vec(),
+                            images: prompt.images.clone(),
                             session: model.fork(&active.session)?,
                             logits: active.logits.clone(),
                         });
@@ -304,6 +344,12 @@ impl PrefixCache {
             }
             if !final_chunk {
                 tokio::task::yield_now().await;
+            } else if first_chunk {
+                // 短提示在一个分块内完成，也要在权重实际驻留后按剩余 KV 预算调整专家层。
+                let available = self.available(model)?;
+                model
+                    .borrow_mut()
+                    .balance_memory(available, self.reserved.get(), true)?;
             }
         }
         metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;

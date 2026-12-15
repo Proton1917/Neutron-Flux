@@ -6,6 +6,7 @@ mod layers;
 mod moe;
 mod mtp;
 mod trace;
+mod vision;
 mod weights;
 
 use std::path::Path;
@@ -14,6 +15,7 @@ use anyhow::{Context, Result, ensure};
 use flux_models::{
     ple::{BYTES_PER_TOKEN, PleStore},
     qwen4::{HIDDEN, LAYERS, Model as Checkpoint, STREAMS, TEXT, VOCAB, full_attention},
+    vision::{Image, VisionConfig},
 };
 
 use crate::dense::Matrix;
@@ -27,6 +29,7 @@ use layers::{FullAttention, Mixer, Ple, inject};
 use moe::{Moe, MoeScratch};
 use mtp::{Mtp, MtpState};
 use trace::Trace;
+use vision::Vision;
 use weights::{Embedding, Mapped};
 
 const WIDTH: usize = HIDDEN * STREAMS;
@@ -159,6 +162,7 @@ impl Work {
 
 pub struct State {
     pub(crate) tokens: Vec<u32>,
+    images: Vec<VisualEmbedding>,
     pub(crate) prefetch: Option<(Vec<u32>, flux_models::ple::Pending)>,
     recurrent: Buffer,
     deferred: Option<Verification>,
@@ -189,6 +193,7 @@ impl State {
         };
         Ok(Self {
             tokens: self.tokens.clone(),
+            images: self.images.clone(),
             prefetch: None,
             recurrent: copy(&self.recurrent)?,
             deferred: match &self.deferred {
@@ -216,11 +221,19 @@ struct PendingBlock {
     tokens: Vec<u32>,
 }
 
+#[derive(Clone)]
+struct VisualEmbedding {
+    image: Image,
+    values: std::rc::Rc<[half::bf16]>,
+}
+
 pub struct Qwen4 {
     pub(crate) gpu: Gpu,
     pub(crate) options: Options,
     pub(crate) storage: PleStore,
     embedding: Embedding,
+    vision: Option<Vision>,
+    last_image: Option<VisualEmbedding>,
     layers: Vec<Layer>,
     ple: Ple,
     mixer: Mixer,
@@ -277,6 +290,13 @@ impl Qwen4 {
         let weights = Mapped::new(&gpu, &model, use_mtp, resident);
         let storage = model.ple_store(options.ple_mode, options.ple_cache_bytes)?;
         let embedding = Embedding::open(&model)?;
+        let vision = if model.stats.visual > 0 {
+            VisionConfig::open(root)?
+                .map(|spec| Vision::load(&weights, &spec))
+                .transpose()?
+        } else {
+            None
+        };
         let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
         let draft = match options.decode {
             DecodeMode::Dflash2 | DecodeMode::Auto => Some(DFlash::load(
@@ -336,6 +356,8 @@ impl Qwen4 {
             options,
             storage,
             embedding,
+            vision,
+            last_image: None,
             layers,
             ple,
             mixer,
@@ -377,7 +399,8 @@ impl Qwen4 {
                 self.resident_expert_layers = i;
             }
         } else if allow_growth && current < LAYERS && headroom > remaining + 4 * bytes {
-            let count = (headroom - remaining - 3 * bytes) / bytes;
+            // macOS 固定映射页和压缩旧页都需要时间。每次只使用一半新增余量，再按实际用量调整。
+            let count = ((headroom - remaining - 3 * bytes) / bytes).div_ceil(2);
             let target = LAYERS.min(current + count);
             while self.resident_expert_layers < target {
                 self.layers[self.resident_expert_layers]
@@ -398,6 +421,7 @@ impl Qwen4 {
             .collect::<Result<_>>()?;
         Ok(State {
             tokens: Vec::new(),
+            images: Vec::new(),
             prefetch: None,
             recurrent: self.gpu.alloc(self.linear * gdn::STATE_BYTES)?,
             deferred: None,
@@ -426,6 +450,89 @@ impl Qwen4 {
             dflash::BLOCK_SIZE
         } else {
             1
+        }
+    }
+
+    pub(crate) fn vision_config(&self) -> Option<&VisionConfig> {
+        self.vision.as_ref().map(|encoder| &encoder.config)
+    }
+
+    pub(crate) fn prepare_images(
+        &mut self,
+        state: &mut State,
+        images: &[Image],
+        cache: bool,
+        check: &impl Fn() -> Result<()>,
+    ) -> Result<()> {
+        let encoder = self.vision.as_ref().context("该模型未提供视觉编码器")?;
+        let positions = attention::Positions::new(&self.gpu, images)?;
+        // 全部图片决定 M-RoPE 的偏移，历史图片的特征已经进入缓存。
+        let pending = &images[images.partition_point(|image| image.end() <= state.tokens.len())..];
+        let mut encoded = Vec::with_capacity(pending.len());
+        for image in pending {
+            check()?;
+            ensure!(
+                crate::Memory::pressure_level()? == 1,
+                "系统内存压力升高，已暂停图片处理"
+            );
+            // 问题写在图片前或 Pro 路线各有指令时，图像编码与它在文本中的位置相互独立。
+            let values = if cache
+                && let Some(previous) = &self.last_image
+                && previous.image.width == image.width
+                && previous.image.height == image.height
+                && previous.image.rgb == image.rgb
+            {
+                previous.values.clone()
+            } else {
+                objc2::rc::autoreleasepool(|_| encoder.encode(&self.gpu, image, check))?.into()
+            };
+            let embedding = VisualEmbedding {
+                image: image.clone(),
+                values,
+            };
+            if cache {
+                // 最多保留一张图片。RGB 和 BF16 向量与活跃会话共享，合计上限 16 MiB。
+                let bytes = image.rgb.len() + size_of_val(&*embedding.values);
+                self.last_image = (bytes <= 16 << 20).then(|| embedding.clone());
+            }
+            encoded.push(embedding);
+        }
+        for kv in &mut state.kv {
+            kv.positions = Some(positions.clone());
+        }
+        if let Some(mtp) = &mut state.mtp {
+            mtp.kv.positions = Some(positions);
+        }
+        state.images = encoded;
+        Ok(())
+    }
+
+    fn gather_embeddings(&self, state: &State, tokens: &[u32]) {
+        let out = &self.work.embeddings;
+        if state.images.is_empty() {
+            self.embedding.gather(tokens, out);
+            return;
+        }
+        // 保留占位符 ID 供 PLE 使用，按当前分块与各张图片的交集替换词嵌入。
+        let pos = state.tokens.len();
+        let mut first = 0;
+        for VisualEmbedding { image, values } in &state.images {
+            let start = image.start.max(pos);
+            let end = image.end().min(pos + tokens.len());
+            if start >= end {
+                continue;
+            }
+            if start > pos + first {
+                self.embedding
+                    .gather(&tokens[first..start - pos], &out.slice(first * HIDDEN * 2));
+            }
+            let values = &values[(start - image.start) * HIDDEN..(end - image.start) * HIDDEN];
+            out.write_at((start - pos) * HIDDEN * 2, values);
+            first = end - pos;
+        }
+        if first < tokens.len() {
+            self.embedding
+                .gather(&tokens[first..], &out.slice(first * HIDDEN * 2));
         }
     }
 
@@ -465,7 +572,7 @@ impl Qwen4 {
         for kv in &mut state.kv {
             kv.prepare(&self.gpu, pos, n)?;
         }
-        self.embedding.gather(tokens, &work.embeddings);
+        self.gather_embeddings(state, tokens);
         let mut first = self.gpu.encoder()?;
         first.dispatch(
             "embed_streams",
@@ -569,6 +676,13 @@ impl Qwen4 {
             });
         } else {
             state.tokens.extend_from_slice(tokens);
+            if state
+                .images
+                .last()
+                .is_some_and(|embedding| embedding.image.end() <= state.tokens.len())
+            {
+                state.images.clear();
+            }
         }
         Ok(Forward {
             logits,
