@@ -444,15 +444,6 @@ kernel void attention_index_topk(
     }
 }
 
-inline float4 load_kv(device const uchar *row, uint head, uint dimension4, bool quantized) {
-    if (quantized) {
-        device const float *scales = reinterpret_cast<device const float *>(row + 2 * KvHeads * HeadDim);
-        return float4(reinterpret_cast<device const char4 *>(row)[head * HeadDim / 4 + dimension4])
-               * scales[head];
-    }
-    return float4(reinterpret_cast<device const BFloat4 *>(row)[head * HeadDim / 4 + dimension4]);
-}
-
 inline float4 gate_value(float4 value, float4 gate) {
     return value / (1.0f + exp(-gate));
 }
@@ -600,7 +591,8 @@ kernel void sparse_value(
 SPARSE_GQA("bf16", false)
 SPARSE_GQA("int8", true)
 
-kernel void attention_apply(
+// 每个线程组内的 8 个 SIMD 组分别负责同一 KV 头的 8 个查询头，共享 8 行 KV 缓存以减少 8 倍访存。
+kernel void attention_apply_gqa_bf16(
     device const float4 *query [[buffer(0)]],
     device const float4 *query_and_gate [[buffer(1)]],
     device const ulong *pages [[buffer(2)]],
@@ -612,7 +604,8 @@ kernel void attention_apply(
     uint simd [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    uint head = block.x;
+    uint kv_head = block.x;
+    uint head = kv_head * SimdGroups + simd;
     uint row = params.first_row + block.y;
     uint part = block.z;
     uint visible = params.position + row + 1;
@@ -625,76 +618,167 @@ kernel void attention_apply(
     }
     uint end = min(attended, start + params.part_size);
     uint head_row = row * AttentionHeads + head;
-    uint kv_head = head / (AttentionHeads / KvHeads);
     device const float4 *q = query + head_row * HeadDim / 4;
     float4 q_first = q[lane];
     float4 q_second = q[lane + SimdWidth];
+
+    threadgroup BFloat4 tg_k[SimdGroups][HeadDim / 4];
+    threadgroup BFloat4 tg_v[SimdGroups][HeadDim / 4];
+
     float maximum = -INFINITY;
     float denominator = 0.0f;
     float4 first = 0.0f;
     float4 second = 0.0f;
-    for (uint entry = start + simd; entry < end; entry += SimdGroups) {
-        uint position = entry;
-        if (sparse) {
-            uint group = entry / GroupTokens < GroupBudget
-                ? selected[row * GroupBudget + entry / GroupTokens] : complete;
-            position = group * GroupTokens + entry % GroupTokens;
-        }
-        device const uchar *kv = kv_row(pages, position, params.quantized);
-        float4 key_first = load_kv(kv, kv_head, lane, params.quantized);
-        float4 key_second = load_kv(kv, kv_head, lane + SimdWidth, params.quantized);
-        float score = simd_sum(dot(q_first, key_first) + dot(q_second, key_second)) * (Log2E / 16.0f);
-        float new_max = max(maximum, score);
-        float prior = exp2(maximum - new_max);
-        float weight = exp2(score - new_max);
-        float4 value_first = load_kv(kv, KvHeads + kv_head, lane, params.quantized);
-        float4 value_second = load_kv(kv, KvHeads + kv_head, lane + SimdWidth, params.quantized);
-        first = fma(weight, value_first, first * prior);
-        second = fma(weight, value_second, second * prior);
-        denominator = fma(denominator, prior, weight);
-        maximum = new_max;
-    }
 
-    threadgroup float4 accumulated[SimdGroups][HeadDim / 4];
-    threadgroup float maxima[SimdGroups];
-    threadgroup float denominators[SimdGroups];
-    accumulated[simd][lane] = first;
-    accumulated[simd][lane + SimdWidth] = second;
-    if (lane == 0) {
-        maxima[simd] = maximum;
-        denominators[simd] = denominator;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    if (simd == 0) {
-        float local_max = lane < SimdGroups ? maxima[lane] : -INFINITY;
-        float max_score = simd_max(local_max);
-        float local_weight = exp2(local_max - max_score);
-        float local_denom = lane < SimdGroups ? denominators[lane] : 0.0f;
-        float denom = simd_sum(local_denom * local_weight);
-        float4 sum_first = 0.0f;
-        float4 sum_second = 0.0f;
-        for (uint source = 0; source < SimdGroups; ++source) {
-            float weight = simd_shuffle(local_weight, source);
-            sum_first = fma(weight, accumulated[source][lane], sum_first);
-            sum_second = fma(weight, accumulated[source][lane + SimdWidth], sum_second);
-        }
-
-        if (params.parts == 1) {
-            device const float4 *gate = query_and_gate + (2 * head_row + 1) * HeadDim / 4;
-            device float4 *dest = output + head_row * HeadDim / 4;
-            dest[lane] = gate_value(sum_first / denom, gate[lane]);
-            dest[lane + SimdWidth] = gate_value(sum_second / denom, gate[lane + SimdWidth]);
-        } else {
-            uint partial_row = (block.y * AttentionHeads + head) * params.parts + part;
-            device float *dest = partial + partial_row * PartialStride;
-            device float4 *vectors = reinterpret_cast<device float4 *>(dest);
-            vectors[lane] = sum_first;
-            vectors[lane + SimdWidth] = sum_second;
-            if (lane == 0) {
-                dest[HeadDim] = max_score;
-                dest[HeadDim + 1] = denom;
+    for (uint base = start; base < end; base += SimdGroups) {
+        uint entry = base + simd;
+        if (entry < end) {
+            uint position = entry;
+            if (sparse) {
+                uint group = entry / GroupTokens < GroupBudget
+                    ? selected[row * GroupBudget + entry / GroupTokens] : complete;
+                position = group * GroupTokens + entry % GroupTokens;
             }
+            device const BFloat4 *kv = reinterpret_cast<device const BFloat4 *>(kv_row(pages, position, false));
+            tg_k[simd][lane] = kv[kv_head * HeadDim / 4 + lane];
+            tg_k[simd][lane + SimdWidth] = kv[kv_head * HeadDim / 4 + lane + SimdWidth];
+            tg_v[simd][lane] = kv[(KvHeads + kv_head) * HeadDim / 4 + lane];
+            tg_v[simd][lane + SimdWidth] = kv[(KvHeads + kv_head) * HeadDim / 4 + lane + SimdWidth];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint count = min(SimdGroups, end - base);
+        for (uint t = 0; t < count; ++t) {
+            float4 kf = float4(tg_k[t][lane]);
+            float4 ks = float4(tg_k[t][lane + SimdWidth]);
+            float score = simd_sum(dot(q_first, kf) + dot(q_second, ks)) * (Log2E / 16.0f);
+            float new_max = max(maximum, score);
+            float prior = exp2(maximum - new_max);
+            float weight = exp2(score - new_max);
+            float4 vf = float4(tg_v[t][lane]);
+            float4 vs = float4(tg_v[t][lane + SimdWidth]);
+            first = fma(weight, vf, first * prior);
+            second = fma(weight, vs, second * prior);
+            denominator = fma(denominator, prior, weight);
+            maximum = new_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (params.parts == 1) {
+        device const float4 *gate = query_and_gate + (2 * head_row + 1) * HeadDim / 4;
+        device float4 *dest = output + head_row * HeadDim / 4;
+        dest[lane] = gate_value(first / denominator, gate[lane]);
+        dest[lane + SimdWidth] = gate_value(second / denominator, gate[lane + SimdWidth]);
+    } else {
+        uint partial_row = (block.y * AttentionHeads + head) * params.parts + part;
+        device float *dest = partial + partial_row * PartialStride;
+        device float4 *vectors = reinterpret_cast<device float4 *>(dest);
+        vectors[lane] = first;
+        vectors[lane + SimdWidth] = second;
+        if (lane == 0) {
+            dest[HeadDim] = maximum;
+            dest[HeadDim + 1] = denominator;
+        }
+    }
+}
+
+kernel void attention_apply_gqa_int8(
+    device const float4 *query [[buffer(0)]],
+    device const float4 *query_and_gate [[buffer(1)]],
+    device const ulong *pages [[buffer(2)]],
+    device const uint *selected [[buffer(3)]],
+    device float *partial [[buffer(4)]],
+    device float4 *output [[buffer(5)]],
+    constant TileParams &params [[buffer(6)]],
+    uint3 block [[threadgroup_position_in_grid]],
+    uint simd [[simdgroup_index_in_threadgroup]],
+    uint lane [[thread_index_in_simdgroup]]
+) {
+    uint kv_head = block.x;
+    uint head = kv_head * SimdGroups + simd;
+    uint row = params.first_row + block.y;
+    uint part = block.z;
+    uint visible = params.position + row + 1;
+    uint complete = visible / GroupTokens;
+    bool sparse = complete > GroupBudget;
+    uint attended = sparse ? GroupBudget * GroupTokens + visible % GroupTokens : visible;
+    uint start = part * params.part_size;
+    if (start >= attended) {
+        return;
+    }
+    uint end = min(attended, start + params.part_size);
+    uint head_row = row * AttentionHeads + head;
+    device const float4 *q = query + head_row * HeadDim / 4;
+    float4 q_first = q[lane];
+    float4 q_second = q[lane + SimdWidth];
+
+    threadgroup char4 tg_k[SimdGroups][HeadDim / 4];
+    threadgroup char4 tg_v[SimdGroups][HeadDim / 4];
+    threadgroup float tg_ks[SimdGroups];
+    threadgroup float tg_vs[SimdGroups];
+
+    float maximum = -INFINITY;
+    float denominator = 0.0f;
+    float4 first = 0.0f;
+    float4 second = 0.0f;
+
+    for (uint base = start; base < end; base += SimdGroups) {
+        uint entry = base + simd;
+        if (entry < end) {
+            uint position = entry;
+            if (sparse) {
+                uint group = entry / GroupTokens < GroupBudget
+                    ? selected[row * GroupBudget + entry / GroupTokens] : complete;
+                position = group * GroupTokens + entry % GroupTokens;
+            }
+            device const uchar *raw = kv_row(pages, position, true);
+            device const char4 *kv = reinterpret_cast<device const char4 *>(raw);
+            tg_k[simd][lane] = kv[kv_head * HeadDim / 4 + lane];
+            tg_k[simd][lane + SimdWidth] = kv[kv_head * HeadDim / 4 + lane + SimdWidth];
+            tg_v[simd][lane] = kv[(KvHeads + kv_head) * HeadDim / 4 + lane];
+            tg_v[simd][lane + SimdWidth] = kv[(KvHeads + kv_head) * HeadDim / 4 + lane + SimdWidth];
+            if (lane == 0) {
+                device const float *scales = reinterpret_cast<device const float *>(raw + 2 * KvHeads * HeadDim);
+                tg_ks[simd] = scales[kv_head];
+                tg_vs[simd] = scales[KvHeads + kv_head];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint count = min(SimdGroups, end - base);
+        for (uint t = 0; t < count; ++t) {
+            float kscale = tg_ks[t];
+            float vscale = tg_vs[t];
+            float4 kf = float4(tg_k[t][lane]);
+            float4 ks = float4(tg_k[t][lane + SimdWidth]);
+            float score = simd_sum(dot(q_first, kf) + dot(q_second, ks)) * (kscale * (Log2E / 16.0f));
+            float new_max = max(maximum, score);
+            float prior = exp2(maximum - new_max);
+            float weight = exp2(score - new_max);
+            float vweight = weight * vscale;
+            float4 vf = float4(tg_v[t][lane]);
+            float4 vs = float4(tg_v[t][lane + SimdWidth]);
+            first = fma(vweight, vf, first * prior);
+            second = fma(vweight, vs, second * prior);
+            denominator = fma(denominator, prior, weight);
+            maximum = new_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (params.parts == 1) {
+        device const float4 *gate = query_and_gate + (2 * head_row + 1) * HeadDim / 4;
+        device float4 *dest = output + head_row * HeadDim / 4;
+        dest[lane] = gate_value(first / denominator, gate[lane]);
+        dest[lane + SimdWidth] = gate_value(second / denominator, gate[lane + SimdWidth]);
+    } else {
+        uint partial_row = (block.y * AttentionHeads + head) * params.parts + part;
+        device float *dest = partial + partial_row * PartialStride;
+        device float4 *vectors = reinterpret_cast<device float4 *>(dest);
+        vectors[lane] = first;
+        vectors[lane + SimdWidth] = second;
+        if (lane == 0) {
+            dest[HeadDim] = maximum;
+            dest[HeadDim + 1] = denominator;
         }
     }
 }
@@ -713,15 +797,22 @@ kernel void attention_finish(
     uint attended = min(visible / GroupTokens, GroupBudget) * GroupTokens + visible % GroupTokens;
     uint part_count = (attended + params.part_size - 1) / params.part_size;
     device const float *parts = partial + (block.y * AttentionHeads + head) * params.parts * PartialStride;
-    float local_max = lane < part_count ? parts[lane * PartialStride + HeadDim] : -INFINITY;
+    float local_max = -INFINITY;
+    for (uint p = lane; p < part_count; p += SimdWidth) {
+        local_max = max(local_max, parts[p * PartialStride + HeadDim]);
+    }
     float max_score = simd_max(local_max);
-    float local_weight = exp2(local_max - max_score);
-    float local_denom = lane < part_count ? parts[lane * PartialStride + HeadDim + 1] : 0.0f;
-    float denom = simd_sum(local_weight * local_denom);
+    float local_denom = 0.0f;
+    for (uint p = lane; p < part_count; p += SimdWidth) {
+        float m = parts[p * PartialStride + HeadDim];
+        float d = parts[p * PartialStride + HeadDim + 1];
+        local_denom = fma(d, exp2(m - max_score), local_denom);
+    }
+    float denom = simd_sum(local_denom);
     float4 first = 0.0f;
     float4 second = 0.0f;
     for (uint part = 0; part < part_count; ++part) {
-        float weight = simd_shuffle(local_weight, part);
+        float weight = exp2(parts[part * PartialStride + HeadDim] - max_score);
         device const float4 *vectors = reinterpret_cast<device const float4 *>(parts + part * PartialStride);
         first = fma(weight, vectors[lane], first);
         second = fma(weight, vectors[lane + SimdWidth], second);

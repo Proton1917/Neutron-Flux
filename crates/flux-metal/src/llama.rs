@@ -1,6 +1,6 @@
 use crate::{
     Forward, KvFormat, Memory, Options, Output,
-    dense::{Affine, Matrix},
+    dense::{Affine, Matrix, TOPK_MAX, TOPK_TILE, TopEntry},
     device::{Buffer, Encoder, Gpu},
 };
 use anyhow::{Context, Result, ensure};
@@ -227,6 +227,8 @@ struct Work {
     logits: Buffer,
     top: Buffer,
     winner: Buffer,
+    topk_tiles: Buffer,
+    topk_out: Buffer,
 }
 
 impl Work {
@@ -244,6 +246,9 @@ impl Work {
             logits: gpu.alloc(c.vocab_size * 4)?,
             top: gpu.alloc(c.vocab_size.div_ceil(2048) * 8)?,
             winner: gpu.alloc(4)?,
+            topk_tiles: gpu
+                .alloc(c.vocab_size.div_ceil(TOPK_TILE) * TOPK_MAX * size_of::<TopEntry>())?,
+            topk_out: gpu.alloc(TOPK_MAX * size_of::<TopEntry>())?,
         })
     }
 }
@@ -396,23 +401,60 @@ impl Llama {
         let mut result = Forward {
             logits: Vec::new(),
             greedy: Vec::new(),
+            top_k: Vec::new(),
             gpu_seconds: 0.,
         };
+        if let Output::TopK { k, .. } = output {
+            ensure!(
+                (1..=TOPK_MAX).contains(&k) && c.vocab_size.div_ceil(TOPK_TILE) <= 1024,
+                "GPU Top-K 超出支持范围"
+            );
+        }
         if output != Output::None {
             self.norm.apply(&enc, w, c, n);
             for row in (if output == Output::Last { n - 1 } else { 0 })..n {
                 self.head
                     .encode(&enc, &w.x.slice(row * c.hidden_size * 4), &w.logits, 1);
-                if let Output::Greedy(mask) = output {
-                    enc.greedy(&w.logits, &w.top, &w.winner, 1, c.vocab_size, mask);
+                match output {
+                    Output::Greedy(mask) => {
+                        enc.greedy(&w.logits, &w.top, &w.winner, 1, c.vocab_size, mask);
+                    }
+                    Output::TopK { k, mask } => {
+                        enc.top_k(
+                            &w.logits,
+                            &w.topk_tiles,
+                            &w.topk_out,
+                            1,
+                            c.vocab_size,
+                            k,
+                            mask,
+                        );
+                    }
+                    Output::None | Output::Last | Output::All => {}
                 }
                 result.gpu_seconds += enc.finish()?;
-                if matches!(output, Output::Greedy(_)) {
-                    let id = w.winner.read::<u32>(1)[0];
-                    ensure!(id != u32::MAX, "输出层缺少有效候选");
-                    result.greedy.push(id);
-                } else {
-                    result.logits.push(w.logits.read(c.vocab_size));
+                match output {
+                    Output::Greedy(_) => {
+                        let id = w.winner.read::<u32>(1)[0];
+                        ensure!(id != u32::MAX, "输出层缺少有效候选");
+                        result.greedy.push(id);
+                    }
+                    Output::TopK { k, .. } => {
+                        let row: Vec<_> = w
+                            .topk_out
+                            .read::<TopEntry>(k)
+                            .into_iter()
+                            .filter(|entry| {
+                                entry.token != u32::MAX && entry.score > f32::NEG_INFINITY
+                            })
+                            .map(|entry| (entry.token, entry.score))
+                            .collect();
+                        ensure!(!row.is_empty(), "输出层缺少有效候选");
+                        result.top_k.push(row);
+                    }
+                    Output::None | Output::Last | Output::All => {
+                        result.logits.push(w.logits.read(c.vocab_size));
+                    }
                 }
                 if row + 1 == n {
                     break;

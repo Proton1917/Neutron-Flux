@@ -1,4 +1,16 @@
+use bytemuck::{Pod, Zeroable};
+
 use crate::device::{Buffer, Encoder};
+
+pub(crate) const TOPK_MAX: usize = 64;
+pub(crate) const TOPK_TILE: usize = 512;
+
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+pub(crate) struct TopEntry {
+    pub(crate) score: f32,
+    pub(crate) token: u32,
+}
 
 #[derive(Clone)]
 pub(crate) struct Matrix {
@@ -225,6 +237,31 @@ impl Encoder<'_> {
             [rows, 1, 1],
             32,
         );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn top_k(
+        &self,
+        logits: &Buffer,
+        tiles: &Buffer,
+        out: &Buffer,
+        rows: usize,
+        vocabulary: usize,
+        k: usize,
+        mask: [u32; 2],
+    ) {
+        debug_assert!((1..=TOPK_MAX).contains(&k));
+        let blocks = vocabulary.div_ceil(TOPK_TILE);
+        debug_assert!(blocks <= 1024);
+        let params = [vocabulary as u32, blocks as u32, k as u32, mask[0], mask[1]];
+        self.dispatch(
+            "topk_tiles",
+            &[logits, tiles],
+            &params,
+            [blocks, rows, 1],
+            32,
+        );
+        self.dispatch("topk_merge", &[tiles, out], &params, [rows, 1, 1], 256);
     }
 
     pub(crate) fn linear(

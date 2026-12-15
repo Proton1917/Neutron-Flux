@@ -856,7 +856,7 @@ mod tests {
         let width = model.draft_width();
         let mut batch = model.new_session()?;
         let mut serial = model.new_session()?;
-        model.verify(&mut batch, &tokens[..width], None)?;
+        model.verify(&mut batch, &tokens[..width], Output::All)?;
         model.commit(&mut batch, width)?;
         for token in &tokens[..width] {
             model.forward(&mut serial, &[*token], Output::None)?;

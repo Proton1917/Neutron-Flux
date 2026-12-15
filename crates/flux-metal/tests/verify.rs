@@ -39,7 +39,7 @@ fn verified_rows_and_partial_commit_match_single_steps() -> Result<()> {
     // 块横跨 KV 分页和稀疏筛选边界。拒绝最后一个候选后，下一步仍应从已提交位置继续。
     for count in 2..=width {
         let mut branch = model.fork(&prefix)?;
-        let result = model.verify(&mut branch, &continuation[..count], None)?;
+        let result = model.verify(&mut branch, &continuation[..count], Output::All)?;
         ensure!(result.logits.len() == count, "验证块没有返回所有行");
         for (row, (left, right)) in expected.iter().zip(&result.logits).enumerate() {
             let difference = left
@@ -57,6 +57,29 @@ fn verified_rows_and_partial_commit_match_single_steps() -> Result<()> {
         ensure!(
             last.logits[0] == expected[count - 1],
             "块长 {count} 的部分提交改变了后续状态"
+        );
+    }
+    // 核对 GPU Top-K 与全词表 FP32 排序逐项完全一致（含掩码过滤）。
+    let mask = [100u32, 200u32];
+    let mut branch = model.fork(&prefix)?;
+    let topk = model.verify(
+        &mut branch,
+        &continuation[..4],
+        Output::TopK { k: 20, mask },
+    )?;
+    ensure!(topk.top_k.len() == 4, "GPU Top-K 返回行数不匹配");
+    for (row, (full, got)) in expected.iter().take(4).zip(&topk.top_k).enumerate() {
+        let mut ranked: Vec<(u32, f32)> = full
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| i as u32 != mask[0] && i as u32 != mask[1])
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(20);
+        ensure!(
+            got == &ranked,
+            "GPU Top-K 第 {row} 行与全词表排序结果不一致"
         );
     }
     Ok(())

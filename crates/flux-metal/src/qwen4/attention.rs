@@ -17,7 +17,7 @@ const SIMDGROUPS_PER_TILE: usize = 8;
 const TILE_THREADS: usize = SIMDGROUP_SIZE * SIMDGROUPS_PER_TILE;
 const SCORE_TILE_ROWS: usize = 64;
 const SPLIT_ROWS: usize = 8;
-const SPLIT_TOKENS: usize = 128;
+const SPLIT_TOKENS: usize = 64;
 const PARTIAL_STRIDE: usize = 260;
 const MAX_ATTENDED: usize = GROUP_BUDGET * GROUP_TOKENS + GROUP_TOKENS - 1;
 const ATTENTION_PITCH: usize = MAX_ATTENDED.next_multiple_of(32);
@@ -374,8 +374,12 @@ impl AttentionState {
                 );
                 continue;
             }
+            let kernel = match self.format {
+                KvFormat::Bf16 => "attention_apply_gqa_bf16",
+                KvFormat::Int8 => "attention_apply_gqa_int8",
+            };
             enc.dispatch(
-                "attention_apply",
+                kernel,
                 &[
                     &scratch.query,
                     q,
@@ -385,7 +389,7 @@ impl AttentionState {
                     output,
                 ],
                 &tile,
-                [ATTENTION_HEADS, rows, parts],
+                [KV_HEADS, rows, parts],
                 TILE_THREADS,
             );
             if parts > 1 {

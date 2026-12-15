@@ -47,6 +47,11 @@ impl<'a> Sampler<'a> {
         Ok(self.draw(1.0))
     }
 
+    pub(crate) fn sample_top_k(&mut self, pairs: &[(u32, f32)]) -> Result<u32> {
+        self.target_top_k(pairs)?;
+        Ok(self.draw(1.0))
+    }
+
     pub(crate) fn verify(
         &mut self,
         logits: &mut [f32],
@@ -55,6 +60,20 @@ impl<'a> Sampler<'a> {
         draft: &[(u32, f32)],
     ) -> Result<Decision> {
         self.target(logits, allowed)?;
+        self.verify_candidates(token, draft)
+    }
+
+    pub(crate) fn verify_top_k(
+        &mut self,
+        pairs: &[(u32, f32)],
+        token: u32,
+        draft: &[(u32, f32)],
+    ) -> Result<Decision> {
+        self.target_top_k(pairs)?;
+        self.verify_candidates(token, draft)
+    }
+
+    fn verify_candidates(&mut self, token: u32, draft: &[(u32, f32)]) -> Result<Decision> {
         if self.params.temperature == 0.0 {
             let argmax = self.candidates[0].id;
             return Ok(if token == argmax {
@@ -64,11 +83,13 @@ impl<'a> Sampler<'a> {
             });
         }
 
+        let q_total: f64 = draft.iter().map(|&(_, p)| f64::from(p)).sum();
+        ensure!(q_total > 0.0, "草稿分布的概率和应为正值");
         let probability = |id| {
             draft
                 .iter()
                 .find(|&&(key, _)| key == id)
-                .map_or(0.0, |&(_, p)| f64::from(p))
+                .map_or(0.0, |&(_, p)| f64::from(p) / q_total)
         };
         let q = probability(token);
         ensure!(q > 0.0, "草稿 token {token} 的采样概率应为正值");
@@ -87,7 +108,9 @@ impl<'a> Sampler<'a> {
             candidate.weight = (candidate.weight - probability(candidate.id)).max(0.0);
             mass += candidate.weight;
         }
-        ensure!(mass > 0.0, "投机采样修正分布的概率和应为正值");
+        if mass <= 0.0 {
+            return Ok(Decision::Accept);
+        }
         Ok(Decision::Replace(self.draw(mass)))
     }
 
@@ -107,6 +130,25 @@ impl<'a> Sampler<'a> {
             }
         }
         last
+    }
+
+    fn target_top_k(&mut self, pairs: &[(u32, f32)]) -> Result<()> {
+        let scores = &mut self.candidates;
+        scores.clear();
+        let limit = match (self.params.temperature, self.params.top_k) {
+            (0.0, _) => 1,
+            (_, 0) => pairs.len(),
+            (_, k) => k.min(pairs.len()),
+        };
+        for &(id, logit) in pairs.iter().take(limit) {
+            if logit > f32::NEG_INFINITY {
+                scores.push(Candidate {
+                    id,
+                    weight: f64::from(logit),
+                });
+            }
+        }
+        self.finish_target()
     }
 
     fn target(&mut self, logits: &mut [f32], allowed: &[u32]) -> Result<()> {
@@ -174,6 +216,11 @@ impl<'a> Sampler<'a> {
             }
             scores.sort_unstable_by(by_score);
         }
+        self.finish_target()
+    }
+
+    fn finish_target(&mut self) -> Result<()> {
+        let scores = &mut self.candidates;
         let max = scores.first().context("目标模型缺少候选 token")?.weight;
         ensure!(max.is_finite(), "目标模型输出的最大 logit 应为有限值");
         if scores.len() == 1 {
@@ -309,6 +356,122 @@ mod tests {
                 (counts[id as usize] as f64 - mean).abs() <= tolerance,
                 "token {id}"
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn top_k_matches_full_scan_and_preserves_target_distribution() -> Result<()> {
+        let mut logits = vec![-12.0f32; 256];
+        // 含平分项与负无穷项，核对最小词表编号优先及前 K 裁剪一致。
+        let entries = [
+            (17u32, 3.2f32),
+            (5, 3.2),
+            (99, 2.8),
+            (12, 2.5),
+            (201, 2.1),
+            (44, 1.9),
+            (7, 1.4),
+            (180, 1.0),
+            (63, 0.5),
+            (88, 0.1),
+        ];
+        for (id, score) in entries {
+            logits[id as usize] = score;
+        }
+        logits[3] = f32::NEG_INFINITY;
+
+        let params = Sampling {
+            temperature: 1.0,
+            top_k: 6,
+            top_p: 0.92,
+            seed: Some(77),
+            ..Sampling::default()
+        };
+        let mut full = Sampler::new(&params);
+        let mut sparse = Sampler::new(&params);
+
+        let mut pairs: Vec<(u32, f32)> = logits
+            .iter()
+            .enumerate()
+            .filter(|&(_, &v)| v > f32::NEG_INFINITY)
+            .map(|(i, &v)| (i as u32, v))
+            .collect();
+        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        pairs.truncate(params.top_k);
+
+        for _ in 0..64 {
+            let a = full.sample(&mut logits.clone(), &[])?;
+            let b = sparse.sample_top_k(&pairs)?;
+            assert_eq!(a, b);
+        }
+
+        // 构造偏置且仅覆盖部分支持集的草稿分布 q，检验 verify_top_k 保持目标分布精确无偏。
+        let draft: Vec<(u32, f32)> = vec![
+            (5, 0.30),
+            (17, 0.20),
+            (99, 0.18),
+            (12, 0.12),
+            (201, 0.10),
+            (180, 0.10), // 目标 top_k=6 支持集之外的候选
+        ];
+        let mut exact_target = Sampler::new(&params);
+        exact_target.target_top_k(&pairs)?;
+        let expected: Vec<(u32, f64)> = exact_target
+            .candidates
+            .iter()
+            .map(|c| (c.id, c.weight))
+            .collect();
+
+        let verify_params = Sampling {
+            seed: Some(99),
+            ..params.clone()
+        };
+        let mut verifier = Sampler::new(&verify_params);
+        let mut draft_rng = StdRng::seed_from_u64(123);
+        const TRIALS: usize = 32_768;
+        let mut counts = vec![0usize; logits.len()];
+        let mut accepted = 0usize;
+        for _ in 0..TRIALS {
+            let mut u = draft_rng.random::<f64>();
+            let mut proposed = draft[0].0;
+            for &(id, prob) in &draft {
+                proposed = id;
+                u -= f64::from(prob);
+                if u < 0.0 {
+                    break;
+                }
+            }
+            let out = match verifier.verify_top_k(&pairs, proposed, &draft)? {
+                Decision::Accept => {
+                    accepted += 1;
+                    proposed
+                }
+                Decision::Replace(id) => id,
+            };
+            counts[out as usize] += 1;
+        }
+        assert!((1..TRIALS).contains(&accepted));
+        for (id, p) in &expected {
+            let mean = TRIALS as f64 * *p;
+            let tol = 5.0 * (mean * (1.0 - *p)).sqrt() + 1.0;
+            assert!(
+                (counts[*id as usize] as f64 - mean).abs() <= tol,
+                "token {id}: got {}, expected {mean:.1} +/- {tol:.1}",
+                counts[*id as usize]
+            );
+        }
+        // 目标支持集外的 token 绝不会被接受输出。
+        assert_eq!(counts[180], 0);
+
+        // 检验 p 与 f32 量化后的 q 完全重合时不触发零概率和错误。
+        let identical_draft: Vec<(u32, f32)> =
+            expected.iter().map(|&(id, p)| (id, p as f32)).collect();
+        for &(id, _) in &identical_draft {
+            assert!(matches!(
+                verifier.verify_top_k(&pairs, id, &identical_draft)?,
+                Decision::Accept
+            ));
         }
         Ok(())
     }

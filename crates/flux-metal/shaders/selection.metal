@@ -133,3 +133,119 @@ kernel void greedy_tokens_mass(device const BestMass *tiles [[buffer(0)]],
         out[1] = as_type<uint>(mass);
     }
 }
+
+struct TopKParams {
+    uint vocab;
+    uint blocks;
+    uint k;
+    uint mask0;
+    uint mask1;
+};
+
+// 每组单个 SIMD 组（32 线程）覆盖 512 词表项，零同步屏障提取有序前 K 项，平分时取更小词表编号。
+kernel void topk_tiles(device const float *logits [[buffer(0)]],
+                       device Best *tiles [[buffer(1)]],
+                       constant TopKParams &p [[buffer(2)]],
+                       uint2 group [[threadgroup_position_in_grid]],
+                       uint lane [[thread_index_in_simdgroup]]) {
+    uint row = group.y;
+    uint first = group.x * 512;
+    device const float *src = logits + row * p.vocab;
+    float vals[16];
+    uint ids[16];
+    Best cur = {-INFINITY, UINT_MAX};
+    uint cur_i = 0;
+    #pragma unroll
+    for (uint j = 0; j < 16; ++j) {
+        uint tok = first + j * 32 + lane;
+        bool valid = tok < p.vocab && tok != p.mask0 && tok != p.mask1;
+        float v = valid ? src[tok] : -INFINITY;
+        uint id = valid ? tok : UINT_MAX;
+        vals[j] = v;
+        ids[j] = id;
+        if (v > cur.score || (v == cur.score && id < cur.token)) {
+            cur = {v, id};
+            cur_i = j;
+        }
+    }
+    device Best *out = tiles + (row * p.blocks + group.x) * p.k;
+    for (uint r = 0; r < p.k; ++r) {
+        Best win = reduce_best(cur);
+        if (lane == 0) out[r] = win;
+        if (cur.token == win.token && win.token != UINT_MAX) {
+            vals[cur_i] = -INFINITY;
+            ids[cur_i] = UINT_MAX;
+            cur = {-INFINITY, UINT_MAX};
+            #pragma unroll
+            for (uint j = 0; j < 16; ++j) {
+                float v = vals[j];
+                uint id = ids[j];
+                if (v > cur.score || (v == cur.score && id < cur.token)) {
+                    cur = {v, id};
+                    cur_i = j;
+                }
+            }
+        }
+    }
+}
+
+// 单个线程组（256 线程）归并最多 1024 路已排序候选块（支持词表至 524,288）。
+kernel void topk_merge(device const Best *tiles [[buffer(0)]],
+                       device Best *out [[buffer(1)]],
+                       constant TopKParams &p [[buffer(2)]],
+                       uint row [[threadgroup_position_in_grid]],
+                       uint tid [[thread_index_in_threadgroup]],
+                       uint lane [[thread_index_in_simdgroup]],
+                       uint sg [[simdgroup_index_in_threadgroup]]) {
+    device const Best *row_tiles = tiles + row * p.blocks * p.k;
+    uint idx[4] = {0, 0, 0, 0};
+    Best cur[4];
+    Best local_best = {-INFINITY, UINT_MAX};
+    uint local_slot = 0;
+    #pragma unroll
+    for (uint s = 0; s < 4; ++s) {
+        uint b = tid + s * 256;
+        if (b < p.blocks) {
+            cur[s] = row_tiles[b * p.k];
+            if (cur[s].score > local_best.score
+                || (cur[s].score == local_best.score && cur[s].token < local_best.token)) {
+                local_best = cur[s];
+                local_slot = s;
+            }
+        } else {
+            cur[s] = {-INFINITY, UINT_MAX};
+        }
+    }
+    threadgroup Best partial[8];
+    threadgroup uint win_token;
+    device Best *dst = out + row * p.k;
+    for (uint r = 0; r < p.k; ++r) {
+        Best sg_best = reduce_best(local_best);
+        if (lane == 0) partial[sg] = sg_best;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg == 0) {
+            Best win = reduce_best(lane < 8 ? partial[lane] : Best{-INFINITY, UINT_MAX});
+            if (lane == 0) {
+                dst[r] = win;
+                win_token = win.token;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint wt = win_token;
+        if (local_best.token == wt && wt != UINT_MAX) {
+            uint next_i = ++idx[local_slot];
+            uint b = tid + local_slot * 256;
+            cur[local_slot] = next_i < p.k ? row_tiles[b * p.k + next_i] : Best{-INFINITY, UINT_MAX};
+            local_best = cur[0];
+            local_slot = 0;
+            #pragma unroll
+            for (uint s = 1; s < 4; ++s) {
+                if (cur[s].score > local_best.score
+                    || (cur[s].score == local_best.score && cur[s].token < local_best.token)) {
+                    local_best = cur[s];
+                    local_slot = s;
+                }
+            }
+        }
+    }
+}

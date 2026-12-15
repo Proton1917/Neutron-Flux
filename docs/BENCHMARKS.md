@@ -41,6 +41,27 @@
 
 真实权重逐位验证测试（`verified_rows_and_partial_commit_match_single_steps`）通过，单步与 2 至 8 行验证及部分提交的 248,320 维 FP32 logits 逐位一致；64 token 逐层追踪对比中，第 0 层 `after_attention` 相对原实现 RMS 仅 `5.26e-9`，64 个首选 token 全部一致，2,560 组专家路由一致 2,532 组（98.91%）。1,024 档第 2 个续写词因微弱浮点舍入平局从 `build` 变为 `populate`，使该档每轮提交数由 1.95 变为 1.63，单轮 GPU 耗时仍下降 10.8%。
 
+### 非贪心采样、GPU Top-K 与 GQA-8 融合解码注意力
+
+针对日常对话（`temperature = 1.0, top_p = 0.95, top_k = 20`）与图文长上下文（> 2,048 触发 QSA 稀疏注意力）解码路径进一步实施三项无损优化：
+
+1. **GPU Top-K 选择（`topk_tiles` + `topk_merge`）**：`k <= 64` 且无惩罚项/工具约束时在 GPU 端直接提取有序前 K 项（零屏障 1-SIMD 组覆盖 512 词表分块 + 单线程组多路游标归并，平分取更小词表编号），免去每轮验证拷贝 `count × 248,320 × 4 B` 至 CPU 及单核扫描全词表。M4 Pro 独立微基准测得 `k = 20` 时 `rows = 1` 耗时 `31.5 µs`、`rows = 4` 耗时 `74.7 µs`、`rows = 8` 耗时 `132.4 µs`。真实权重 `verify` 测试核对 4 行掩码 Top-20 与全词表 FP32 排序逐位一致；`sampling::tests::top_k_matches_full_scan_and_preserves_target_distribution` 通过 32,768 次投机验证零偏差检验及双精度 `q` 归一化边界检查。
+2. **无损多候选温度 MTP**：`temperature > 0` 时改由 GPU Top-K 提取 MTP 自身多候选分布 `q_mtp`，结合真实权重 202 个创意中文 `(MTP0, MAIN0)` 配对分析（单层 MTP 平均首选概率 `0.678`，略平于 40 层主干的 `0.779`）将草稿温度轻微锐化为 `0.85 × temperature` 并沿用目标 `top_k / top_p` 与工具符掩码，零采样方差期望接受率由原贪心单点分布 `42.32%` 提升至 `45.86%`（`q_top1 ∈ [0.50, 0.65)` 区间由 `27.6%` 升至 `35.4%`），并按实测边际验证成本采用 `(keep, extend) = (0.50, 0.98)`（高接受率段 `(0.30, 0.88)`）及动态词表窗口。主模型验证仍基于完整目标分布执行拒绝采样与残差重采样，输出分布数学无损。
+3. **GQA-8 融合解码注意力（`attention_apply_gqa_bf16` / `attention_apply_gqa_int8`）**：`rows <= 8` 时改为每线程组 8 个 SIMD 组分别持有同一 KV 头的 8 个查询头、共享 8 行 KV 线程组缓存（BF16 占 8 KB、INT8 占 4 KB 并外提缩放因子）且免去组内归约，`SPLIT_TOKENS = 64` 配合支持多于 32 分片的 `attention_finish`。独立微基准在 `pos = 3500`（稀疏 2,051 token）下 BF16 KV 提速 `1.75×–2.86×`（`rows = 4`：`500.5 → 196.3 µs`；`rows = 8`：`686.5 → 240.0 µs`），INT8 KV 提速 `1.23×–1.54×`，`rows = 1..=8` 跨 2,048 稀疏边界全词表 FP32 logits 逐位一致。
+
+单实例实测（Unbound MLX 4bit、BF16 KV、`context_length = 8192`、40/40 常驻专家层、非思考创意中文 384 token、`temperature = 1.0, top_p = 0.95, top_k = 20`，`nflux run --stats` 持续解码口径）：
+
+| 场景 | 输入 token | 模式 | 采样 | 解码 tok/s | 解码 GPU 耗时 | 每轮平均提交 |
+| --- | ---: | --- | --- | ---: | ---: | ---: |
+| 短中文创意 | 74 | Plain | `T=1.0, p=0.95, k=20` | 76.50 | 4.81 s | 1.00 |
+| 短中文创意 | 74 | MTP | `T=1.0, p=0.95, k=20` | 82.80 | 4.32 s | 1.47 |
+| 短中文创意 | 74 | MTP | 贪心 `T=0` | 87.39 | 4.15 s | 1.48 |
+| 稀疏长中文 | 2,603 | Plain | `T=1.0, p=0.95, k=20` | 74.92 | 4.90 s | 1.00 |
+| 稀疏长中文 | 2,603 | MTP | `T=1.0, p=0.95, k=20` | 81.50 | 4.42 s | 1.49 |
+| 稀疏长中文 | 2,603 | MTP | 贪心 `T=0` | 91.68 | 3.96 s | 1.62 |
+
+同版 `nflux bench --suite full --decode mtp --kv bf16 --context-length 16384 --lengths 1024,4096,8192 --output-tokens 128` 验收通过（任务几何平均 `120.93 tok/s`，4K 代码 `155.38 tok/s`，全部任务 `same_token_ids = true`，`pressure_peak = 1`，`swap_peak_delta = 0`）；`validation/openai_sdk.py --cases vision chat chat-tool cancel` 在 8080 实服务上全部通过。另在 48 GiB 机器上观察到，当系统压缩内存升至约 `10.5 GiB` 且服务以 `--context-length 262144` 启动时，启动期按全窗口预留 KV 会暂时降低初始常驻专家层数，经多轮请求由 `balance()` 逐步回涨至满常驻后恢复稳态速度。
+
 ## 默认解码器与公开基线
 
 测试使用 [3bb54c1 中的 MTP 实现](https://github.com/Proton1917/Neutron-Flux/tree/3bb54c1790ad5a4baa220fc5bf134d9ee0ecce8a) 和 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) 的 [MLX 4bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)。`auto` 选择原生 MTP，使用 BF16 KV、1,024 行分块和 262,144 个位置。编译环境为 Xcode 27.3 和 Metal 32023.928。每个请求从头预填充，按贪心方式续写 128 个 token。两组测试分别交替运行四档输入。前四档各预热两次、正式测七次，后四档各测三次。测量后提交的 DFlash2 缓存修正只涉及外置草稿。

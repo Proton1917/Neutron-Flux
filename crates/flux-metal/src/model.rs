@@ -96,11 +96,13 @@ pub enum Output {
     Last,
     All,
     Greedy([u32; 2]),
+    TopK { k: usize, mask: [u32; 2] },
 }
 
 pub struct Forward {
     pub logits: Vec<Vec<f32>>,
     pub greedy: Vec<u32>,
+    pub top_k: Vec<Vec<(u32, f32)>>,
     pub gpu_seconds: f64,
 }
 
@@ -114,6 +116,9 @@ pub struct Proposal {
 pub struct DraftPlan {
     pub depth: usize,
     pub high_acceptance: bool,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub mask: [u32; 2],
 }
 
 impl From<usize> for DraftPlan {
@@ -121,6 +126,9 @@ impl From<usize> for DraftPlan {
         Self {
             depth,
             high_acceptance: false,
+            top_k: 0,
+            top_p: 1.0,
+            mask: [u32::MAX; 2],
         }
     }
 }
@@ -370,17 +378,14 @@ impl Model {
         &mut self,
         session: &mut Session,
         tokens: &[u32],
-        mask: Option<[u32; 2]>,
+        output: Output,
     ) -> Result<Forward> {
         ensure!(tokens.len() <= self.draft_width(), "候选块超过当前草稿宽度");
+        ensure!(output != Output::None, "验证块必须返回输出");
         autoreleasepool(|_| match (self, session) {
-            (Self::Qwen4(model), Session::Qwen4(state)) => model.forward(
-                state,
-                tokens,
-                mask.map_or(Output::All, Output::Greedy),
-                true,
-                None,
-            ),
+            (Self::Qwen4(model), Session::Qwen4(state)) => {
+                model.forward(state, tokens, output, true, None)
+            }
             _ => bail!("当前会话没有可验证的草稿"),
         })
     }

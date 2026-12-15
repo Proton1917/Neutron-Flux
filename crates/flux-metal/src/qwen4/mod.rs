@@ -18,7 +18,7 @@ use flux_models::{
     vision::{Image, VisionConfig},
 };
 
-use crate::dense::Matrix;
+use crate::dense::{Matrix, TOPK_MAX, TOPK_TILE, TopEntry};
 use crate::device::{Buffer, Encoder, Gpu};
 use crate::{DecodeMode, DraftPlan, Forward, Options, Output, Proposal};
 pub(crate) use attention::PAGE_TOKENS;
@@ -129,6 +129,8 @@ struct Work {
     logits: Buffer,
     top: Buffer,
     winners: Buffer,
+    topk_tiles: Buffer,
+    topk_out: Buffer,
 }
 
 impl Work {
@@ -158,6 +160,10 @@ impl Work {
             logits: gpu.alloc(dflash::BLOCK_SIZE * VOCAB * 4)?,
             top: gpu.alloc(dflash::BLOCK_SIZE * VOCAB.div_ceil(2048) * 8)?,
             winners: gpu.alloc(dflash::BLOCK_SIZE * 4)?,
+            topk_tiles: gpu.alloc(
+                dflash::BLOCK_SIZE * VOCAB.div_ceil(TOPK_TILE) * TOPK_MAX * size_of::<TopEntry>(),
+            )?,
+            topk_out: gpu.alloc(dflash::BLOCK_SIZE * TOPK_MAX * size_of::<TopEntry>())?,
         })
     }
 }
@@ -654,10 +660,25 @@ impl Qwen4 {
         let rows = match output {
             Output::None => 0,
             Output::Last => 1,
-            Output::All | Output::Greedy(_) => n,
+            Output::All | Output::Greedy(_) | Output::TopK { .. } => n,
         };
-        let mut logits = Vec::with_capacity(rows);
+        if let Output::TopK { k, .. } = output {
+            ensure!(
+                (1..=TOPK_MAX).contains(&k),
+                "GPU Top-K 仅支持 1 到 {TOPK_MAX}，收到 {k}"
+            );
+        }
+        let mut logits = Vec::with_capacity(if matches!(output, Output::Last | Output::All) {
+            rows
+        } else {
+            0
+        });
         let mut greedy = Vec::new();
+        let mut top_k = Vec::with_capacity(if matches!(output, Output::TopK { .. }) {
+            rows
+        } else {
+            0
+        });
         if rows > 0 {
             self.mixer.mix(
                 &enc,
@@ -674,16 +695,46 @@ impl Qwen4 {
                     &work.logits,
                     count,
                 );
-                if let Output::Greedy(mask) = output {
-                    enc.greedy(&work.logits, &work.top, &work.winners, count, VOCAB, mask);
+                match output {
+                    Output::Greedy(mask) => {
+                        enc.greedy(&work.logits, &work.top, &work.winners, count, VOCAB, mask);
+                    }
+                    Output::TopK { k, mask } => {
+                        enc.top_k(
+                            &work.logits,
+                            &work.topk_tiles,
+                            &work.topk_out,
+                            count,
+                            VOCAB,
+                            k,
+                            mask,
+                        );
+                    }
+                    Output::None | Output::Last | Output::All => {}
                 }
                 gpu_seconds += enc.mark("mixer_and_head", 0.)?;
                 gpu_seconds += enc.finish()?;
-                if let Output::Greedy(_) = output {
-                    greedy.extend(work.winners.read::<u32>(count));
-                } else {
-                    for t in 0..count {
-                        logits.push(work.logits.slice(t * VOCAB * 4).read(VOCAB));
+                match output {
+                    Output::Greedy(_) => {
+                        greedy.extend(work.winners.read::<u32>(count));
+                    }
+                    Output::TopK { k, .. } => {
+                        let entries = work.topk_out.read::<TopEntry>(count * k);
+                        for chunk in entries.chunks_exact(k) {
+                            let row: Vec<_> = chunk
+                                .iter()
+                                .filter(|entry| {
+                                    entry.token != u32::MAX && entry.score > f32::NEG_INFINITY
+                                })
+                                .map(|entry| (entry.token, entry.score))
+                                .collect();
+                            top_k.push(row);
+                        }
+                    }
+                    Output::None | Output::Last | Output::All => {
+                        for t in 0..count {
+                            logits.push(work.logits.slice(t * VOCAB * 4).read(VOCAB));
+                        }
                     }
                 }
                 if first + count == rows {
@@ -697,7 +748,10 @@ impl Qwen4 {
         for command in submitted {
             gpu_seconds += command.wait()?;
         }
-        ensure!(!greedy.contains(&u32::MAX), "输出层缺少有限的候选分数");
+        ensure!(
+            !greedy.contains(&u32::MAX) && top_k.iter().all(|row| !row.is_empty()),
+            "输出层缺少有限的候选分数"
+        );
         if let Some(previous) = &mut state.deferred {
             previous.accepted = 0;
         }
@@ -719,6 +773,7 @@ impl Qwen4 {
         Ok(Forward {
             logits,
             greedy,
+            top_k,
             gpu_seconds,
         })
     }
@@ -739,10 +794,10 @@ impl Qwen4 {
             .take(32)
             .copied()
             .fold(anchor, u32::max) as usize;
-        let outputs = if temperature != 0.0 {
-            VOCAB
-        } else if self.mtp.is_some() {
+        let outputs = if self.mtp.is_some() {
             (high + 1).next_multiple_of(16384).clamp(49152, VOCAB)
+        } else if temperature != 0.0 {
+            VOCAB
         } else if high < 98304 {
             98304
         } else {
@@ -759,7 +814,16 @@ impl Qwen4 {
                 "MTP 缓存与主模型位置有差异"
             );
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
-            return model.propose(&self.gpu, &self.work, mtp, &head, anchor, plan);
+            return model.propose(
+                &self.gpu,
+                &self.work,
+                mtp,
+                &head,
+                anchor,
+                temperature,
+                uniforms,
+                plan,
+            );
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;
         let draft = state.draft.as_ref().context("会话缺少草稿缓存")?;
