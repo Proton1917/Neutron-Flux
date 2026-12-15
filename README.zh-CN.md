@@ -13,16 +13,21 @@
 
 # Neutron Flux（中子流）
 
-**Neutron Flux 是用 Rust 编写的本地大模型推理引擎。** 用同一个 `nflux` 程序就能在终端对话，或启动兼容 OpenAI Chat Completions 和 Responses 的服务。Apple Silicon 后端使用手写 Metal 内核，直接读取量化权重。
+**Neutron Flux 是用 Rust 编写的本地大模型推理引擎。** 用同一个 `nflux` 程序就能在终端对话，或启动兼容 OpenAI Chat Completions 和 Responses 的服务。Apple Silicon 使用 Metal，Linux 上的 NVIDIA GPU 使用 [CUDA](docs/CUDA.md)。两个后端都直接读取量化权重。
 
-在配备 48 GiB 统一内存的 M4 Pro 上，引擎已用一次请求处理 **262,016 个输入 token，并生成 128 个 token**。多个请求可以[共享长文档的前缀缓存](#共享前缀)，主模型也可以[一次验证多个草稿 token](docs/SPECULATIVE.md)。
+在 RTX PRO 6000 Blackwell 上，4K 输入的重复 C++ 代码续写达到 **698.3 tok/s**。同一块 GPU 用温度 1.0 对 3,434 个 token 的图文输入写中文短评，达到 **313.7 tok/s**。两项都是单路七次测量的中位数。[查看完整测量结果](docs/BENCHMARKS.md#nvidia-g4)
+
+G4 和配备 48 GiB 统一内存的 M4 Pro 均已在一次请求内处理 **262,016 个输入 token，并生成 128 个 token**。多个请求可以[共享长文档的前缀缓存](#共享前缀)，主模型也可以[一次验证多个草稿 token](docs/SPECULATIVE.md)。
 
 ## 快速开始
 
-构建环境为 Apple Silicon Mac、Rust 1.90 及以上版本，以及支持 Metal 3.2 的 Xcode。发布程序内嵌编译好的 Metal 库。运行 `xcrun metal --version` 时如提示缺少组件，可执行 `xcodebuild -downloadComponent MetalToolchain`。
+使用 Rust 1.90 或更高版本，Cargo 按系统选择计算后端。
+
+* **Apple Silicon** 使用支持 Metal 3.2 的 Xcode。运行 `xcrun metal --version` 时如提示缺少组件，可执行 `xcodebuild -downloadComponent MetalToolchain`。
+* **Linux 与 NVIDIA GPU** 使用 CUDA Toolkit、cuBLAS 和支持 C++17 的宿主编译器。实测环境为 CUDA 13 和 RTX PRO 6000 Blackwell Server Edition。工具链安装在其他目录时设置 `CUDA_HOME`，默认目录为 `/usr/local/cuda`。跨设备构建可用 `NFLUX_CUDA_ARCH` 指定目标架构，例如 `sm_120`。
 
 ```sh
-git clone https://github.com/Proton1917/Neutron-Flux.git
+git clone --branch cuda/blackwell https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
@@ -32,8 +37,9 @@ export PATH="$PWD/target/release:$PATH"
 
 | 架构 | 已实测权重 | 生成方式 |
 | --- | --- | --- |
-| [Qwen4 MoE](docs/QWEN4.md) | AutoRound W4A16、[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit | 普通解码、MTP、DFlash2 和自动选择验证长度 |
-| [稠密 Llama](docs/LLAMA.md) | SmolLM2 135M Instruct，MLX 8bit | 普通解码、文本对话、前缀复用 |
+| [Qwen4 MoE](docs/QWEN4.md) · CUDA | [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit | 普通解码、原生 MTP、BF16 KV、图文输入 |
+| [Qwen4 MoE](docs/QWEN4.md) · Metal | AutoRound W4A16 和 MLX 4bit | 普通解码、MTP、DFlash2 和自动选择验证长度 |
+| [稠密 Llama](docs/LLAMA.md) · Metal | SmolLM2 135M Instruct，MLX 8bit | 普通解码、文本对话、前缀复用 |
 
 ```sh
 export MODEL="/path/to/your/checkpoint"
@@ -46,7 +52,7 @@ nflux run --model "$MODEL" --prompt '1+1 等于几？只回答数字。' --stats
 ### 本地服务
 
 ```sh
-nflux serve --model "$MODEL" --backend metal --port 8080
+nflux serve --model "$MODEL" --port 8080
 ```
 
 服务监听本机回环地址。在另一个终端用 OpenAI SDK 读取服务公布的模型 ID，再发起流式请求。
@@ -65,7 +71,7 @@ for event in client.responses.create(
 
 ### 读取截图
 
-在 `GET /v1/models` 的 `capabilities` 中看到 `image` 后，就可以用下面的代码发送本地图片。Metal 视觉编码器和语言模型在同一台 Mac 上运行。把图片放在问题前面，追问时可以复用图片所在的前缀。
+在 `GET /v1/models` 的 `capabilities` 中看到 `image` 后，就可以用下面的代码发送本地图片。视觉编码器和语言模型在同一块 GPU 上运行。把图片放在问题前面，追问时可以复用图片所在的前缀。
 
 ```python
 from base64 import b64encode
@@ -88,10 +94,10 @@ print(answer.output_text)
 
 | 参数 | 工作方式 |
 | --- | --- |
-| `--decode auto` | 默认优先使用模型自带的 MTP。显式指定 `--draft` 时采用自适应 DFlash2。两者都缺少时使用普通解码。 |
+| `--decode auto` | 默认优先使用模型自带的 MTP。Metal 后端显式指定 `--draft` 时采用自适应 DFlash2。 |
 | `--decode plain` | 主模型每步生成一个 token。 |
 | `--decode mtp` | 使用随模型提供的 MTP 预测头，根据置信度决定预测长度，每轮最多提出七个候选。 |
-| `--decode dflash2` | [草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)同时预测七个候选。通过 `--draft` 指定目录，或将草稿放在主模型目录旁的 `Dflash2/` 中。 |
+| `--decode dflash2` · Metal | [草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)同时预测七个候选。通过 `--draft` 指定目录，或将草稿放在主模型目录旁的 `Dflash2/` 中。 |
 
 ## 引擎设计
 
@@ -99,6 +105,7 @@ print(answer.output_text)
 | --- | --- |
 | **模型加载** | 读取模型配置和 Safetensors 索引。各模型实现分别处理权重布局、分词协议与注意力规则。 |
 | **Metal 计算** | 单 token 投影使用 SIMD 归约，提示词分块使用矩阵指令。权重保留原始精度。 |
+| **CUDA 计算** | 用 CUDA Graphs 重放短块，预填充时按专家为输入分组。各分支共享分页 KV，主模型始终用完整词表验证草稿。 |
 | **内存管理** | 将稠密权重映射到 Metal 共享缓冲区。GPU 计算前一层时，独立 I/O 线程提前读取稀疏嵌入行。 |
 | **文本生成** | 草稿模型提出候选，主模型决定接受哪些 token，并把对应状态写入会话。 |
 | **推理服务** | Chat Completions、Responses 和 [Pro-API](https://github.com/Proton1917/Pro-API) 协作推理共用一个调度器。 |
@@ -114,6 +121,22 @@ print(answer.output_text)
 图中时间从客户端发出请求一直计到接收完回复。两次回答分别输出 9 和 5 个 token，测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai)、INT8 KV 和 MTP。要复用缓存，请把共用文档放在前面，把不同的问题放在末尾。系统消息或工具列表变化时，编码后的前缀也可能变化。[查看 API 示例和缓存统计](docs/API.md)。
 
 ## 真机测量
+
+### NVIDIA RTX PRO 6000 Blackwell
+
+Colab G4 单卡 · MLX 4bit · BF16 KV · 原生 MTP · 每个请求生成 128 个 token
+
+| 输入 token | 任务 | 预填充中位数 tok/s | 解码中位数 tok/s | 解码范围 tok/s |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | 代码，贪心 | 3,450 | 387.11 | 386.91–387.57 |
+| 4,096 | 代码，贪心 | 3,031 | 698.27 | 698.10–700.23 |
+| 8,192 | 代码，贪心 | 2,917 | 452.30 | 452.01–452.52 |
+| 16,384 | 代码，贪心 | 2,848 | 393.96 | 393.67–394.16 |
+| 3,434 | 图文短评，温度 1.0 | — | 313.70 | 305.19–365.59 |
+
+代码测试每次从头预填充。4K 处的 C++ 绑定代码重复较多，主模型平均每轮提交 6.68 个 token。图文请求复用 2,048 个文字 token，使用 top-p 0.95、top-k 20，平均每轮提交 1.70 个 token。解码速度按首个 token 之后的 127 个间隔计算。[CUDA 构建与验证](docs/CUDA.md)
+
+### Apple Silicon
 
 Apple M4 Pro · 20 核 GPU · 48 GiB 统一内存 · macOS 27.2.1
 

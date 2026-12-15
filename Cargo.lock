@@ -689,6 +689,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "flux-cuda"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "flux-core",
+ "flux-models",
+ "safetensors",
+]
+
+[[package]]
 name = "flux-metal"
 version = "0.1.0"
 dependencies = [
@@ -696,6 +707,7 @@ dependencies = [
  "block2",
  "bytemuck",
  "dispatch2",
+ "flux-core",
  "flux-models",
  "half",
  "libc",
@@ -741,6 +753,7 @@ dependencies = [
  "anyhow",
  "bytemuck",
  "flux-core",
+ "flux-cuda",
  "flux-metal",
  "flux-models",
  "rand 0.10.5",
@@ -1415,7 +1428,6 @@ dependencies = [
  "clap",
  "flux-bench",
  "flux-core",
- "flux-metal",
  "flux-models",
  "flux-runtime",
  "flux-server",

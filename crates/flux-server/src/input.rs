@@ -15,7 +15,7 @@ pub(crate) struct ChatRequest {
     n: Option<usize>,
     logprobs: Option<bool>,
     response_format: Option<Value>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "options")]
     pub(crate) options: Options,
 }
 
@@ -48,7 +48,7 @@ pub(crate) struct ResponsesRequest {
     background: Option<bool>,
     conversation: Option<Value>,
     text: Option<TextOptions>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "options")]
     pub(crate) options: Options,
 }
 
@@ -84,6 +84,12 @@ fn check_text_format(param: &'static str, format: Option<&Value>) -> Result<(), 
     Ok(())
 }
 
+// arbitrary_precision 会把小数交给 Serde 的通用缓冲区。先还原为 JSON 数值，再按请求字段取值。
+fn options<'de, D: serde::Deserializer<'de>>(input: D) -> Result<Options, D::Error> {
+    let fields = serde_json::Map::deserialize(input)?;
+    serde_json::from_value(Value::Object(fields)).map_err(serde::de::Error::custom)
+}
+
 #[derive(Deserialize)]
 pub(crate) struct Options {
     pub(crate) model: Option<String>,
@@ -110,6 +116,28 @@ pub(crate) struct Options {
 pub(crate) struct ReasoningOptions {
     pub(crate) effort: Option<String>,
     pub(crate) summary: Option<String>,
+}
+
+#[test]
+fn sdk_sampling_numbers() -> anyhow::Result<()> {
+    let chat: ChatRequest = serde_json::from_str(
+        r#"{"messages":[{"role":"user","content":"你好"}],"temperature":1.0,"top_p":0.95,"top_k":20}"#,
+    )?;
+    let response: ResponsesRequest = serde_json::from_str(
+        r#"{"input":"你好","temperature":1.0,"top_p":0.95,"top_k":20,"frequency_penalty":0.2,"presence_penalty":-0.1,"pro":{"routes":[{"temperature":0.8}]}}"#,
+    )?;
+    for options in [&chat.options, &response.options] {
+        assert_eq!(options.temperature, Some(1.));
+        assert_eq!(options.top_p, Some(0.95));
+        assert_eq!(options.top_k, Some(20));
+    }
+    assert_eq!(response.options.frequency_penalty, Some(0.2));
+    assert_eq!(response.options.presence_penalty, Some(-0.1));
+    let Some(ProControls::Options(pro)) = response.options.pro else {
+        anyhow::bail!("缺少 Pro 路线")
+    };
+    assert_eq!(pro.routes.unwrap()[0].temperature, Some(0.8));
+    Ok(())
 }
 
 #[derive(Deserialize)]

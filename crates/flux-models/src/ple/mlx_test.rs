@@ -75,11 +75,7 @@ fn split_affine_rows_match_source_tensors() -> Result<()> {
             biases: part(name(id, "biases"))?,
         });
     }
-    for mode in [
-        #[cfg(target_os = "macos")]
-        PleMode::Direct,
-        PleMode::Mmap,
-    ] {
+    let verify = |mode| -> Result<()> {
         let storage = Storage::open_mlx(parts.clone(), mode)?;
         let mut reader = Reader::new(storage, lookup.clone(), mode, 512 * 1024)?;
         let mut stats = PleStats::default();
@@ -88,6 +84,9 @@ fn split_affine_rows_match_source_tensors() -> Result<()> {
         assert_eq!(reader.read(Query::Rows(ids.clone()), &mut stats)?, expected);
         assert_eq!(stats.storage_reads, reads);
         assert_eq!(stats.cache_hit_rows, 3 * parts.len() as u64);
-    }
-    Ok(())
+        Ok(())
+    };
+    #[cfg(target_os = "macos")]
+    verify(PleMode::Direct)?;
+    verify(PleMode::Mmap)
 }

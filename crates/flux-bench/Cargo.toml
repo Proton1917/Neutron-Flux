@@ -9,7 +9,6 @@ rust-version.workspace = true
 [dependencies]
 flux-core.workspace = true
 flux-models.workspace = true
-flux-metal.workspace = true
 flux-runtime.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
@@ -17,4 +16,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 libc.workspace = true
 uuid.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+flux-metal.workspace = true
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo"] }

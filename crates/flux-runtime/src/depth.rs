@@ -1,4 +1,4 @@
-use flux_metal::DraftPlan;
+use crate::backend::DraftPlan;
 
 #[derive(Clone, Copy, Default)]
 struct Rate {
@@ -65,8 +65,8 @@ impl Native {
 
     pub(crate) fn choose(&self, limit: usize) -> DraftPlan {
         DraftPlan {
+            depth: self.depth(limit),
             high_acceptance: self.rounds == 0 || self.tokens >= 3.5 * self.weight,
-            ..DraftPlan::from(self.depth(limit))
         }
     }
 

@@ -47,11 +47,6 @@ impl<'a> Sampler<'a> {
         Ok(self.draw(1.0))
     }
 
-    pub(crate) fn sample_top_k(&mut self, pairs: &[(u32, f32)]) -> Result<u32> {
-        self.target_top_k(pairs)?;
-        Ok(self.draw(1.0))
-    }
-
     pub(crate) fn verify(
         &mut self,
         logits: &mut [f32],
@@ -60,20 +55,30 @@ impl<'a> Sampler<'a> {
         draft: &[(u32, f32)],
     ) -> Result<Decision> {
         self.target(logits, allowed)?;
-        self.verify_candidates(token, draft)
+        self.decide(token, draft)
     }
 
-    pub(crate) fn verify_top_k(
+    pub(crate) fn ranked(
         &mut self,
-        pairs: &[(u32, f32)],
-        token: u32,
-        draft: &[(u32, f32)],
-    ) -> Result<Decision> {
-        self.target_top_k(pairs)?;
-        self.verify_candidates(token, draft)
+        selected: &[flux_models::execution::RankedToken],
+    ) -> Result<()> {
+        self.candidates.clear();
+        let limit = match (self.params.temperature, self.params.top_k) {
+            (0.0, _) => 1,
+            (_, 0) => selected.len(),
+            (_, k) => k.min(selected.len()),
+        };
+        self.candidates
+            .extend(selected.iter().take(limit).filter_map(|r| {
+                (r.score > f32::NEG_INFINITY).then_some(Candidate {
+                    id: r.id,
+                    weight: f64::from(r.score),
+                })
+            }));
+        self.normalize()
     }
 
-    fn verify_candidates(&mut self, token: u32, draft: &[(u32, f32)]) -> Result<Decision> {
+    pub(crate) fn decide(&mut self, token: u32, draft: &[(u32, f32)]) -> Result<Decision> {
         if self.params.temperature == 0.0 {
             let argmax = self.candidates[0].id;
             return Ok(if token == argmax {
@@ -114,7 +119,7 @@ impl<'a> Sampler<'a> {
         Ok(Decision::Replace(self.draw(mass)))
     }
 
-    fn draw(&mut self, mass: f64) -> u32 {
+    pub(crate) fn draw(&mut self, mass: f64) -> u32 {
         if self.candidates.len() == 1 {
             return self.candidates[0].id;
         }
@@ -130,25 +135,6 @@ impl<'a> Sampler<'a> {
             }
         }
         last
-    }
-
-    fn target_top_k(&mut self, pairs: &[(u32, f32)]) -> Result<()> {
-        let scores = &mut self.candidates;
-        scores.clear();
-        let limit = match (self.params.temperature, self.params.top_k) {
-            (0.0, _) => 1,
-            (_, 0) => pairs.len(),
-            (_, k) => k.min(pairs.len()),
-        };
-        for &(id, logit) in pairs.iter().take(limit) {
-            if logit > f32::NEG_INFINITY {
-                scores.push(Candidate {
-                    id,
-                    weight: f64::from(logit),
-                });
-            }
-        }
-        self.finish_target()
     }
 
     fn target(&mut self, logits: &mut [f32], allowed: &[u32]) -> Result<()> {
@@ -216,10 +202,10 @@ impl<'a> Sampler<'a> {
             }
             scores.sort_unstable_by(by_score);
         }
-        self.finish_target()
+        self.normalize()
     }
 
-    fn finish_target(&mut self) -> Result<()> {
+    fn normalize(&mut self) -> Result<()> {
         let scores = &mut self.candidates;
         let max = scores.first().context("目标模型缺少候选 token")?.weight;
         ensure!(max.is_finite(), "目标模型输出的最大 logit 应为有限值");
@@ -391,22 +377,26 @@ mod tests {
         let mut full = Sampler::new(&params);
         let mut sparse = Sampler::new(&params);
 
-        let mut pairs: Vec<(u32, f32)> = logits
+        let mut pairs: Vec<flux_models::execution::RankedToken> = logits
             .iter()
             .enumerate()
             .filter(|&(_, &v)| v > f32::NEG_INFINITY)
-            .map(|(i, &v)| (i as u32, v))
+            .map(|(i, &score)| flux_models::execution::RankedToken {
+                score,
+                id: i as u32,
+            })
             .collect();
-        pairs.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        pairs.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
         pairs.truncate(params.top_k);
 
         for _ in 0..64 {
             let a = full.sample(&mut logits.clone(), &[])?;
-            let b = sparse.sample_top_k(&pairs)?;
+            sparse.ranked(&pairs)?;
+            let b = sparse.draw(1.0);
             assert_eq!(a, b);
         }
 
-        // 构造偏置且仅覆盖部分支持集的草稿分布 q，检验 verify_top_k 保持目标分布精确无偏。
+        // 构造偏置且仅覆盖部分支持集的草稿分布 q，检验 ranked + decide 保持目标分布精确无偏。
         let draft: Vec<(u32, f32)> = vec![
             (5, 0.30),
             (17, 0.20),
@@ -416,7 +406,7 @@ mod tests {
             (180, 0.10), // 目标 top_k=6 支持集之外的候选
         ];
         let mut exact_target = Sampler::new(&params);
-        exact_target.target_top_k(&pairs)?;
+        exact_target.ranked(&pairs)?;
         let expected: Vec<(u32, f64)> = exact_target
             .candidates
             .iter()
@@ -442,7 +432,8 @@ mod tests {
                     break;
                 }
             }
-            let out = match verifier.verify_top_k(&pairs, proposed, &draft)? {
+            verifier.ranked(&pairs)?;
+            let out = match verifier.decide(proposed, &draft)? {
                 Decision::Accept => {
                     accepted += 1;
                     proposed
@@ -468,8 +459,9 @@ mod tests {
         let identical_draft: Vec<(u32, f32)> =
             expected.iter().map(|&(id, p)| (id, p as f32)).collect();
         for &(id, _) in &identical_draft {
+            verifier.ranked(&pairs)?;
             assert!(matches!(
-                verifier.verify_top_k(&pairs, id, &identical_draft)?,
+                verifier.decide(id, &identical_draft)?,
                 Decision::Accept
             ));
         }

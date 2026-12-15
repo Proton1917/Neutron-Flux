@@ -20,7 +20,7 @@ use flux_models::{
 
 use crate::dense::{Matrix, TOPK_MAX, TOPK_TILE, TopEntry};
 use crate::device::{Buffer, Encoder, Gpu};
-use crate::{DecodeMode, DraftPlan, Forward, Options, Output, Proposal};
+use crate::{DecodeMode, DraftPlan, Forward, Options, Output, Proposal, RankedToken};
 pub(crate) use attention::PAGE_TOKENS;
 use attention::{AttentionScratch, AttentionState};
 use dflash::{DFlash, DFlashSession};
@@ -660,6 +660,7 @@ impl Qwen4 {
         let rows = match output {
             Output::None => 0,
             Output::Last => 1,
+            Output::TopK { .. } if !verify => 1,
             Output::All | Output::Greedy(_) | Output::TopK { .. } => n,
         };
         if let Output::TopK { k, .. } = output {
@@ -674,7 +675,7 @@ impl Qwen4 {
             0
         });
         let mut greedy = Vec::new();
-        let mut top_k = Vec::with_capacity(if matches!(output, Output::TopK { .. }) {
+        let mut ranked = Vec::with_capacity(if matches!(output, Output::TopK { .. }) {
             rows
         } else {
             0
@@ -726,9 +727,12 @@ impl Qwen4 {
                                 .filter(|entry| {
                                     entry.token != u32::MAX && entry.score > f32::NEG_INFINITY
                                 })
-                                .map(|entry| (entry.token, entry.score))
+                                .map(|entry| RankedToken {
+                                    score: entry.score,
+                                    id: entry.token,
+                                })
                                 .collect();
-                            top_k.push(row);
+                            ranked.push(row);
                         }
                     }
                     Output::None | Output::Last | Output::All => {
@@ -749,7 +753,7 @@ impl Qwen4 {
             gpu_seconds += command.wait()?;
         }
         ensure!(
-            !greedy.contains(&u32::MAX) && top_k.iter().all(|row| !row.is_empty()),
+            !greedy.contains(&u32::MAX) && ranked.iter().all(|row| !row.is_empty()),
             "输出层缺少有限的候选分数"
         );
         if let Some(previous) = &mut state.deferred {
@@ -772,8 +776,8 @@ impl Qwen4 {
         }
         Ok(Forward {
             logits,
+            ranked,
             greedy,
-            top_k,
             gpu_seconds,
         })
     }
@@ -782,10 +786,11 @@ impl Qwen4 {
         &self,
         state: &mut State,
         anchor: u32,
-        temperature: f32,
+        sampling: &flux_core::Sampling,
         uniforms: &[f32],
         plan: DraftPlan,
     ) -> Result<Proposal> {
+        let temperature = sampling.temperature;
         // 只改变草稿输出层的行数。主模型仍使用原始矩阵验证整个词表。
         let high = state
             .tokens
@@ -815,14 +820,7 @@ impl Qwen4 {
             );
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
             return model.propose(
-                &self.gpu,
-                &self.work,
-                mtp,
-                &head,
-                anchor,
-                temperature,
-                uniforms,
-                plan,
+                &self.gpu, &self.work, mtp, &head, anchor, sampling, uniforms, plan,
             );
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;

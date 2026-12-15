@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use crate::backend::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
 use anyhow::{Context, Result};
 use flux_core::{Event, Usage};
-use flux_metal::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
 use flux_models::text::Tokenizer;
 
-use crate::cache::Active;
+use crate::cache::{Active, Scores};
 use crate::output::Output;
 use crate::sampling::{Decision, Sampler};
 use crate::{Job, Metrics};
@@ -21,7 +21,32 @@ struct Generation<'a> {
     tokens: Vec<u32>,
     block: Vec<u32>,
     uniforms: Vec<f32>,
-    head: Head,
+}
+
+pub(crate) fn output_head(request: &flux_core::GenerateRequest, tokenizer: &Tokenizer) -> Head {
+    let params = &request.sampling;
+    if params.frequency_penalty != 0. || params.presence_penalty != 0. || !request.tools.is_empty()
+    {
+        return Head::Last;
+    }
+    let mask = if request.raw_completion {
+        [u32::MAX; 2]
+    } else if let (Some(open), Some(close)) = (tokenizer.tool_open_id(), tokenizer.tool_close_id())
+    {
+        [open, close]
+    } else {
+        [u32::MAX; 2]
+    };
+    if params.temperature == 0. {
+        return Head::Greedy(mask);
+    }
+    if (1..=64).contains(&params.top_k) {
+        return Head::TopK {
+            k: params.top_k,
+            mask,
+        };
+    }
+    Head::Last
 }
 
 impl Generation<'_> {
@@ -37,6 +62,18 @@ impl Generation<'_> {
         self.accept(token)
     }
 
+    fn next_row(&mut self, result: &mut crate::backend::Forward, row: usize) -> Result<()> {
+        if let Some(&id) = result.greedy.get(row) {
+            return self.accept(id);
+        }
+        if let Some(scores) = result.ranked.get(row) {
+            self.sampler.ranked(scores)?;
+            let id = self.sampler.draw(1.);
+            return self.accept(id);
+        }
+        self.next(result.logits.get_mut(row).context("解码缺少 logits")?)
+    }
+
     fn single_step(
         &mut self,
         model: &mut Model,
@@ -44,25 +81,9 @@ impl Generation<'_> {
         anchor: u32,
         metrics: &mut Metrics,
     ) -> Result<()> {
-        let output = match self.head {
-            Head::All => Head::Last,
-            other => other,
-        };
-        let result = model.forward(session, &[anchor], output)?;
+        let mut result = model.forward(session, &[anchor], self.job.head)?;
         metrics.gpu_seconds += result.gpu_seconds;
-        if let Some(&id) = result.greedy.first() {
-            self.accept(id)
-        } else if let Some(pairs) = result.top_k.first() {
-            let token = self.sampler.sample_top_k(pairs)?;
-            self.accept(token)
-        } else {
-            let mut logits = result
-                .logits
-                .into_iter()
-                .next()
-                .context("单步解码缺少 logits")?;
-            self.next(&mut logits)
-        }
+        self.next_row(&mut result, 0)
     }
 
     fn speculate(
@@ -76,13 +97,7 @@ impl Generation<'_> {
         let start = Instant::now();
         let request = &self.job.request;
         self.sampler.uniforms(&mut self.uniforms);
-        let proposal = model.propose(
-            session,
-            anchor,
-            request.sampling.temperature,
-            &self.uniforms,
-            plan,
-        )?;
+        let proposal = model.propose(session, anchor, &request.sampling, &self.uniforms, plan)?;
         metrics.gpu_seconds += proposal.gpu_seconds;
         self.job.check()?;
         let available = request.max_tokens - self.output.usage.completion_tokens;
@@ -101,27 +116,36 @@ impl Generation<'_> {
             metrics.verify_seconds += start.elapsed().as_secs_f64();
             return Ok(1);
         }
-        let mut result = model.verify(session, &self.block, self.head)?;
+        let mut result = model.verify(session, &self.block, self.job.head)?;
         metrics.gpu_seconds += result.gpu_seconds;
         // 每行 logits 预测下一位置。修正 token 或全接受后的下一 token 留作下轮锚点。
         let mut committed = 1;
         let decision = (|| -> Result<Option<u32>> {
             for (index, &token) in proposal.tokens[..count].iter().enumerate() {
                 self.job.check()?;
-                let action = if let Some(&winner) = result.greedy.get(index) {
-                    if winner == token {
-                        Decision::Accept
-                    } else {
-                        Decision::Replace(winner)
+                let action = match self.job.head {
+                    Head::Greedy(_) => {
+                        let winner = result.greedy[index];
+                        if winner == token {
+                            Decision::Accept
+                        } else {
+                            Decision::Replace(winner)
+                        }
                     }
-                } else if let Some(pairs) = result.top_k.get(index) {
-                    self.sampler
-                        .verify_top_k(pairs, token, &proposal.distributions[index])?
-                } else {
-                    let logits = &mut result.logits[index];
-                    let allowed = self.output.constrain(logits);
-                    self.sampler
-                        .verify(logits, allowed, token, &proposal.distributions[index])?
+                    Head::TopK { .. } => {
+                        self.sampler.ranked(&result.ranked[index])?;
+                        self.sampler.decide(token, &proposal.distributions[index])?
+                    }
+                    _ => {
+                        let logits = &mut result.logits[index];
+                        let allowed = self.output.constrain(logits);
+                        self.sampler.verify(
+                            logits,
+                            allowed,
+                            token,
+                            &proposal.distributions[index],
+                        )?
+                    }
                 };
                 match action {
                     Decision::Accept => {
@@ -144,14 +168,7 @@ impl Generation<'_> {
         match decision? {
             Some(token) => self.accept(token)?,
             None if self.output.finish.is_none() => {
-                if let Some(&token) = result.greedy.get(count) {
-                    self.accept(token)?;
-                } else if let Some(pairs) = result.top_k.get(count) {
-                    let token = self.sampler.sample_top_k(pairs)?;
-                    self.accept(token)?;
-                } else {
-                    self.next(&mut result.logits[count])?;
-                }
+                self.next_row(&mut result, count)?;
             }
             None => {}
         }
@@ -175,30 +192,6 @@ pub(crate) async fn generate(
     };
     job.send(Event::Usage(usage.clone())).await?;
     let width = model.borrow().draft_width();
-    let params = &job.request.sampling;
-    let mask = if job.request.raw_completion {
-        [u32::MAX; 2]
-    } else if let (Some(open), Some(close)) = (tokenizer.tool_open_id(), tokenizer.tool_close_id())
-    {
-        [open, close]
-    } else {
-        [u32::MAX; 2]
-    };
-    let fast_select = params.frequency_penalty == 0.
-        && params.presence_penalty == 0.
-        && job.request.tools.is_empty();
-    let head = if !fast_select {
-        Head::All
-    } else if params.temperature == 0.0 {
-        Head::Greedy(mask)
-    } else if (1..=64).contains(&params.top_k) {
-        Head::TopK {
-            k: params.top_k,
-            mask,
-        }
-    } else {
-        Head::All
-    };
     let mut generation = Generation {
         job,
         sampler: Sampler::new(&job.request.sampling),
@@ -207,16 +200,17 @@ pub(crate) async fn generate(
         tokens: Vec::with_capacity(width),
         block: Vec::with_capacity(width),
         uniforms: vec![0.0; width - 1],
-        head,
     };
     let mut adaptive = (options.decode == DecodeMode::Auto).then(|| Adaptive::new(width - 1));
     let mut native = (options.decode == DecodeMode::Mtp).then(|| Native::new(width - 1));
-    let draft_mask = if job.request.tools.is_empty() {
-        mask
-    } else {
-        [u32::MAX; 2]
-    };
-    generation.next(&mut active.logits)?;
+    match &mut active.logits {
+        Scores::Dense(logits) => generation.next(logits)?,
+        Scores::Ranked(_, scores) => {
+            generation.sampler.ranked(scores)?;
+            let token = generation.sampler.draw(1.);
+            generation.accept(token)?;
+        }
+    }
     metrics.first_token_seconds = job.start.elapsed().as_secs_f64();
     loop {
         let anchor = *generation.tokens.last().unwrap();
@@ -247,18 +241,21 @@ pub(crate) async fn generate(
         }
         tokio::task::yield_now().await;
         job.check()?;
-        if flux_metal::Memory::pressure_level()? != 1 {
+        #[cfg(target_os = "macos")]
+        if crate::backend::Memory::pressure_level()? != 1 {
             active.relieve_pressure(model, job).await?;
         }
-        let page_tokens = model.borrow().page_tokens();
-        let next_pos = active.session.len();
-        if next_pos.is_multiple_of(page_tokens) && job.request.clamp_max_tokens {
-            active.ensure_page_headroom(model, job).await?;
+        if job.request.clamp_max_tokens {
+            let page_tokens = model.borrow().page_tokens();
+            let offset = active.session.len() % page_tokens;
+            if offset == 0 || offset + width > page_tokens {
+                active.ensure_page_headroom(model, job).await?;
+            }
         }
         let session = &mut active.session;
         let slots = options.context_length - session.len();
         let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
-        let mut plan = if width <= 1 || slots < width || remaining <= 1 {
+        let plan = if width <= 1 || slots < width || remaining <= 1 {
             DraftPlan::from(0)
         } else if let Some(plan) = &adaptive {
             plan.choose(remaining).into()
@@ -268,9 +265,6 @@ pub(crate) async fn generate(
                 .as_ref()
                 .map_or(limit.into(), |plan| plan.choose(limit))
         };
-        plan.top_k = params.top_k;
-        plan.top_p = params.top_p;
-        plan.mask = draft_mask;
         let depth = plan.depth;
         let mut model = model.borrow_mut();
         let before = metrics.drafted;

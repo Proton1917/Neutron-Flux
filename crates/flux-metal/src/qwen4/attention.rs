@@ -34,29 +34,11 @@ pub(super) struct Positions {
 
 impl Positions {
     pub(super) fn new(gpu: &Gpu, images: &[flux_models::vision::Image]) -> Result<Self> {
-        let mut triples = Vec::new();
-        let mut cursor = 0;
-        for image in images {
-            ensure!(image.start >= triples.len(), "图片位置重叠");
-            while triples.len() < image.start {
-                triples.push([cursor; 3]);
-                cursor += 1;
-            }
-            for y in 0..image.rows as u32 {
-                for x in 0..image.columns as u32 {
-                    triples.push([cursor, cursor + y, cursor + x]);
-                }
-            }
-            cursor += image.rows.max(image.columns) as u32;
-        }
+        let (triples, delta) = flux_models::vision::positions(images)?;
         let end = u32::try_from(triples.len())?;
         let table = gpu.alloc(size_of_val(triples.as_slice()))?;
         table.write(&triples);
-        Ok(Self {
-            table,
-            end,
-            delta: end - cursor,
-        })
+        Ok(Self { table, end, delta })
     }
 }
 

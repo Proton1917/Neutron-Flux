@@ -6,7 +6,8 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 
-[dependencies]
+[target.'cfg(target_os = "macos")'.dependencies]
+flux-core.workspace = true
 flux-models.workspace = true
 safetensors.workspace = true
 serde_json.workspace = true

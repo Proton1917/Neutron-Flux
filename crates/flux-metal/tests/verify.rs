@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -67,15 +69,18 @@ fn verified_rows_and_partial_commit_match_single_steps() -> Result<()> {
         &continuation[..4],
         Output::TopK { k: 20, mask },
     )?;
-    ensure!(topk.top_k.len() == 4, "GPU Top-K 返回行数不匹配");
-    for (row, (full, got)) in expected.iter().take(4).zip(&topk.top_k).enumerate() {
-        let mut ranked: Vec<(u32, f32)> = full
+    ensure!(topk.ranked.len() == 4, "GPU Top-K 返回行数不匹配");
+    for (row, (full, got)) in expected.iter().take(4).zip(&topk.ranked).enumerate() {
+        let mut ranked: Vec<flux_metal::RankedToken> = full
             .iter()
             .enumerate()
             .filter(|&(i, _)| i as u32 != mask[0] && i as u32 != mask[1])
-            .map(|(i, &v)| (i as u32, v))
+            .map(|(i, &score)| flux_metal::RankedToken {
+                score,
+                id: i as u32,
+            })
             .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.id.cmp(&b.id)));
         ranked.truncate(20);
         ensure!(
             got == &ranked,

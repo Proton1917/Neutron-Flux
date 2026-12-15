@@ -161,7 +161,7 @@ impl Mtp {
         state: &mut MtpState,
         head: &Matrix,
         anchor: u32,
-        temperature: f32,
+        sampling: &flux_core::Sampling,
         uniforms: &[f32],
         plan: DraftPlan,
     ) -> Result<Proposal> {
@@ -172,15 +172,16 @@ impl Mtp {
             distributions: Vec::with_capacity(depth),
             gpu_seconds: 0.0,
         };
+        let temperature = sampling.temperature;
         if temperature > 0.0 {
             ensure!(
                 temperature.is_finite() && uniforms.len() >= depth,
                 "MTP 温度采样参数无效"
             );
-            let draft_k = if plan.top_k == 0 {
+            let draft_k = if sampling.top_k == 0 {
                 TOPK_MAX
             } else {
-                plan.top_k.clamp(1, TOPK_MAX)
+                sampling.top_k.clamp(1, TOPK_MAX)
             };
             // 单层 MTP 的输出分布略平于 40 层主干；轻微锐化草稿温度提高重合度且保持无损。
             let draft_temp = temperature * 0.85;
@@ -200,10 +201,11 @@ impl Mtp {
                     head,
                     draft.tokens.is_empty(),
                     draft_k,
-                    plan.mask,
+                    [u32::MAX; 2],
                 )?;
                 draft.gpu_seconds += seconds;
-                let sampled = sample_draft(&entries, temperature, draft_temp, plan.top_p, uniform)?;
+                let sampled =
+                    sample_draft(&entries, temperature, draft_temp, sampling.top_p, uniform)?;
                 confidence *= sampled.top1_prob;
                 if confidence < keep {
                     break;

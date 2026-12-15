@@ -1,5 +1,5 @@
 use crate::{
-    Forward, KvFormat, Memory, Options, Output,
+    Forward, KvFormat, Memory, Options, Output, RankedToken,
     dense::{Affine, Matrix, TOPK_MAX, TOPK_TILE, TopEntry},
     device::{Buffer, Encoder, Gpu},
 };
@@ -400,8 +400,8 @@ impl Llama {
         }
         let mut result = Forward {
             logits: Vec::new(),
+            ranked: Vec::new(),
             greedy: Vec::new(),
-            top_k: Vec::new(),
             gpu_seconds: 0.,
         };
         if let Output::TopK { k, .. } = output {
@@ -412,7 +412,12 @@ impl Llama {
         }
         if output != Output::None {
             self.norm.apply(&enc, w, c, n);
-            for row in (if output == Output::Last { n - 1 } else { 0 })..n {
+            let start = if matches!(output, Output::Last | Output::TopK { .. }) {
+                n - 1
+            } else {
+                0
+            };
+            for row in start..n {
                 self.head
                     .encode(&enc, &w.x.slice(row * c.hidden_size * 4), &w.logits, 1);
                 match output {
@@ -447,10 +452,13 @@ impl Llama {
                             .filter(|entry| {
                                 entry.token != u32::MAX && entry.score > f32::NEG_INFINITY
                             })
-                            .map(|entry| (entry.token, entry.score))
+                            .map(|entry| RankedToken {
+                                score: entry.score,
+                                id: entry.token,
+                            })
                             .collect();
                         ensure!(!row.is_empty(), "输出层缺少有效候选");
-                        result.top_k.push(row);
+                        result.ranked.push(row);
                     }
                     Output::None | Output::Last | Output::All => {
                         result.logits.push(w.logits.read(c.vocab_size));

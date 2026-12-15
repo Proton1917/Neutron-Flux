@@ -19,6 +19,9 @@ fn version(tool: &str, args: &[&str]) -> String {
 }
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
+        return;
+    }
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-env-changed=DEVELOPER_DIR");
