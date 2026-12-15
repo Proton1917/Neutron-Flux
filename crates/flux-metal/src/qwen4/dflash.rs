@@ -255,9 +255,10 @@ impl DFlash {
                 tensor.shape()
             );
             let offset = tensor.data().as_ptr() as usize - mapped.as_ptr() as usize;
+            // 草稿权重最宽的向量读取是 bfloat4。Safetensors 的首个张量可从 8 字节边界开始。
             ensure!(
-                offset.is_multiple_of(16),
-                "DFlash2 张量 {name} 需要 16 字节对齐"
+                offset.is_multiple_of(8),
+                "DFlash2 张量 {name} 需要 8 字节对齐"
             );
             Ok(weight_buffer.range(offset, tensor.data().len()))
         };
@@ -838,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "通过 NEUTRON_FLUX_MODEL 指定真实 MLX MoE 权重，同级目录放置 Dflash2"]
+    #[ignore = "通过 NEUTRON_FLUX_MODEL 指定真实 MLX MoE 权重，可用 NEUTRON_FLUX_DRAFT 指定草稿"]
     fn dflash_full_commit_matches_single_step_cache() -> Result<()> {
         let root =
             PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
@@ -847,6 +848,7 @@ mod tests {
             &root,
             Options {
                 decode: DecodeMode::Dflash2,
+                draft: env::var_os("NEUTRON_FLUX_DRAFT").map(PathBuf::from),
                 context_length: 4096,
                 ..Options::default()
             },

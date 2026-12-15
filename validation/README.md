@@ -1,6 +1,6 @@
 # Qwen4 文本前向参考计算
 
-在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令需要同级的 `Dflash2/` 目录，逐层比较整块提交和单步提交写入的草稿 KV。
+在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
 
 ```sh
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test verify -- --ignored
