@@ -1,0 +1,235 @@
+#pragma once
+
+#include <cuda_runtime.h>
+#include <cuda_bf16.h>
+#include <cublas_v2.h>
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+namespace flux {
+using bf16 = __nv_bfloat16;
+using u32 = uint32_t;
+using std::string;
+
+constexpr int Hidden = 2048;
+constexpr int Width = 4 * Hidden;
+constexpr int Vocab = 248320;
+constexpr int PageTokens = 2048;
+constexpr int Layers = 40;
+constexpr int LinearLayers = 30;
+constexpr int StateSize = 32 * 128 * 128;
+constexpr int History = 16;
+constexpr int DraftWidth = 8;
+constexpr int MaxGroups = 512;
+
+inline void require(bool condition, const string &description) {
+    if (!condition)
+        throw std::runtime_error(description);
+}
+
+inline void check(cudaError_t result) {
+    if (result != cudaSuccess)
+        throw std::runtime_error(cudaGetErrorString(result));
+}
+
+inline void check(cublasStatus_t result) {
+    if (result != CUBLAS_STATUS_SUCCESS)
+        throw std::runtime_error(cublasGetStatusString(result));
+}
+
+inline std::atomic<size_t> allocated{0};
+
+struct Buffer {
+    void *ptr = nullptr;
+    size_t bytes;
+
+    explicit Buffer(size_t bytes) : bytes(bytes) {
+        if (bytes)
+            check(cudaMalloc(&ptr, bytes));
+        allocated += bytes;
+    }
+    Buffer(const Buffer &) = delete;
+    Buffer &operator=(const Buffer &) = delete;
+    ~Buffer() {
+        if (ptr)
+            cudaFree(ptr);
+        allocated -= bytes;
+    }
+    template <typename T> T *as() const { return static_cast<T *>(ptr); }
+};
+
+struct Stream {
+    cudaStream_t value;
+    Stream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
+    ~Stream() { cudaStreamDestroy(value); }
+    operator cudaStream_t() const { return value; }
+};
+
+struct Blas {
+    cublasHandle_t value;
+    Blas() { check(cublasCreate(&value)); }
+    ~Blas() { cublasDestroy(value); }
+};
+
+struct Event {
+    cudaEvent_t value;
+    Event() { check(cudaEventCreate(&value)); }
+    ~Event() { cudaEventDestroy(value); }
+};
+
+struct Device {
+    Stream stream;
+    Blas blas;
+    Event begin, end;
+
+    Device() {
+        check(cublasSetStream(blas.value, stream));
+        check(cublasSetMathMode(blas.value, CUBLAS_PEDANTIC_MATH));
+    }
+    void start() { check(cudaEventRecord(begin.value, stream)); }
+    double finish() {
+        check(cudaGetLastError());
+        check(cudaEventRecord(end.value, stream));
+        check(cudaEventSynchronize(end.value));
+        float ms;
+        check(cudaEventElapsedTime(&ms, begin.value, end.value));
+        return ms * 0.001;
+    }
+    void upload(void *gpu, const void *host, size_t n) {
+        check(cudaMemcpyAsync(gpu, host, n, cudaMemcpyHostToDevice, stream));
+    }
+    void read(void *host, const void *gpu, size_t n) {
+        check(cudaMemcpyAsync(host, gpu, n, cudaMemcpyDeviceToHost, stream));
+    }
+};
+
+// 每页覆盖同一段位置上的所有全注意力层。相邻四个原始索引键共用一个压缩键。
+struct KvPage {
+    bf16 k[PageTokens][512];
+    bf16 v[PageTokens][512];
+    float raw[PageTokens][128];
+    bf16 compact[PageTokens / 4][128];
+};
+
+struct State {
+    float recurrent[LinearLayers][StateSize];
+    // 卷积最多回看 9 行，环长再容纳 7 个可以被拒绝的候选位置。
+    float convolution[LinearLayers + 1][History][Width];
+    float previous[DraftWidth][Width];
+};
+
+struct Params {
+    State *state;
+    KvPage **pages;
+    float *checkpoints;
+    int position;
+    const u32 *coordinates;
+    int grid_end, delta;
+    __device__ int rotary_position(int token, int col) const {
+        return token < grid_end ? coordinates[token * 3 + (col & 31) % 3] : token - delta;
+    }
+    __device__ KvPage &page(int layer, int token) const { return pages[token / PageTokens][layer]; }
+};
+
+struct VisualRange {
+    int start;
+    std::shared_ptr<Buffer> features;
+};
+
+struct Session {
+    size_t context;
+    int full;
+    Buffer state, table;
+    std::vector<std::shared_ptr<Buffer>> pages;
+    // 每轮验证只保存候选位置的递归状态，KV 和卷积由提交长度决定有效范围。
+    std::unique_ptr<Buffer> checkpoints;
+    std::shared_ptr<Buffer> coordinates;
+    int grid_end = 0, delta = 0;
+    std::vector<VisualRange> images;
+
+    Session(size_t limit, int layers, const Session *source)
+        : context(limit), full(layers), state(sizeof(State)),
+          table(((limit + PageTokens - 1) / PageTokens) * sizeof(KvPage *)) {
+        if (source) {
+            require(source->context == context && source->full == full, "CUDA 会话的上下文或层数有误");
+            pages = source->pages;
+            coordinates = source->coordinates;
+            grid_end = source->grid_end;
+            delta = source->delta;
+            images = source->images;
+            check(cudaMemcpy(state.ptr, source->state.ptr, state.bytes, cudaMemcpyDeviceToDevice));
+            check(cudaMemcpy(table.ptr, source->table.ptr, pages.size() * sizeof(KvPage *),
+                             cudaMemcpyDeviceToDevice));
+        } else {
+            check(cudaMemset(state.ptr, 0, state.bytes));
+        }
+        check(cudaStreamSynchronize(nullptr));
+    }
+
+    void prepare(Device &gpu, size_t pos, size_t count) {
+        require(pos + count <= context && count > 0, "CUDA KV 的位置超出上限");
+        // MTP 的首个写入位置可能在主干位置的前一页。
+        size_t first = (pos - size_t(full > 10 && pos > 0)) / PageTokens;
+        size_t end = (pos + count + PageTokens - 1) / PageTokens;
+        require(first <= pages.size(), "CUDA KV 缺少历史页");
+        for (size_t i = first; i < end; ++i) {
+            if (i < pages.size() && pages[i].unique())
+                continue;
+            auto page = std::make_shared<Buffer>(sizeof(KvPage) * full);
+            if (i < pages.size()) {
+                if (i * PageTokens < pos) {
+                    check(cudaMemcpyAsync(page->ptr, pages[i]->ptr, page->bytes, cudaMemcpyDeviceToDevice,
+                                          gpu.stream));
+                }
+                pages[i] = page;
+            } else {
+                pages.push_back(page);
+            }
+            gpu.upload(table.as<KvPage *>() + i, &page->ptr, sizeof(void *));
+        }
+    }
+};
+
+__device__ __forceinline__ float warp_sum(float x) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+        x += __shfl_xor_sync(0xffffffff, x, i);
+    return x;
+}
+
+__device__ __forceinline__ float warp_max(float x) {
+#pragma unroll
+    for (int i = 16; i; i >>= 1)
+        x = fmaxf(x, __shfl_xor_sync(0xffffffff, x, i));
+    return x;
+}
+
+template <bool Max = false> __device__ __forceinline__ float reduce(float x) {
+    __shared__ float sums[32];
+    int lane = threadIdx.x & 31;
+    int warp = threadIdx.x >> 5;
+    x = Max ? warp_max(x) : warp_sum(x);
+    __syncthreads();
+    if (!lane)
+        sums[warp] = x;
+    __syncthreads();
+    x = lane < blockDim.x / 32 ? sums[lane] : (Max ? -INFINITY : 0.f);
+    return Max ? warp_max(x) : warp_sum(x);
+}
+
+__device__ __forceinline__ float sigmoid(float v) {
+    return 1.f / (1.f + expf(-v));
+}
+__device__ __forceinline__ float silu(float v) {
+    return v / (1.f + expf(-v));
+}
+}

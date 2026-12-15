@@ -5,6 +5,11 @@ mod output;
 mod runtime;
 mod sampling;
 
+#[cfg(target_os = "linux")]
+pub use flux_cuda as backend;
+#[cfg(target_os = "macos")]
+pub use flux_metal as backend;
+
 use flux_models::ple::PleStats;
 use runtime::Job;
 

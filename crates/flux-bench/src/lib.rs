@@ -1,19 +1,29 @@
 mod full;
+#[cfg(target_os = "linux")]
+#[path = "cuda_memory.rs"]
 pub mod memory;
+#[cfg(target_os = "macos")]
+pub mod memory;
+#[cfg(target_os = "macos")]
 pub mod ple;
 mod prompt;
 
 pub use full::full;
 pub use prompt::{continuation, prefix};
 
+#[cfg(target_os = "macos")]
 use anyhow::Result;
 use flux_core::Usage;
+#[cfg(target_os = "macos")]
 use flux_metal::Gpu;
+#[cfg(target_os = "macos")]
 use flux_models::{Architecture, ModelInfo, tokenizer::Tokenizer};
 use flux_runtime::Metrics;
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
+#[cfg(target_os = "macos")]
 pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
     match ModelInfo::open(root)?.architecture {
         Architecture::Llama => {
@@ -33,6 +43,11 @@ pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
 }
 
 pub fn summary(m: &Metrics, usage: &Usage) -> Value {
+    let device_bytes = if cfg!(target_os = "linux") {
+        "cuda_bytes"
+    } else {
+        "metal_bytes"
+    };
     let new_input = usage.prompt_tokens - usage.cached_tokens;
     let duration = if m.output_tokens > 1 {
         m.token_seconds[m.output_tokens - 1] - m.token_seconds[0]
@@ -49,7 +64,7 @@ pub fn summary(m: &Metrics, usage: &Usage) -> Value {
         "prefill_s":m.prefill_seconds,"ttft_s":m.first_token_seconds,
         "prefill_tps":(new_input>0 && m.prefill_seconds>0.0).then(|| new_input as f64/m.prefill_seconds),
         "decode_tps":(duration>0.0).then(|| (m.output_tokens-1) as f64/duration),
-        "total_s":m.elapsed_seconds,"gpu_s":m.gpu_seconds,"metal_bytes":m.allocated_bytes,
+        "total_s":m.elapsed_seconds,"gpu_s":m.gpu_seconds,(device_bytes):m.allocated_bytes,
         "prefill_gpu_s":m.prefill_gpu_seconds,"decode_gpu_s":m.gpu_seconds-m.prefill_gpu_seconds,
         "resident_expert_layers": m.resident_expert_layers, "plain_steps": m.plain_steps,
         "p95_token_ms":intervals.get((intervals.len()*95).div_ceil(100).saturating_sub(1)),

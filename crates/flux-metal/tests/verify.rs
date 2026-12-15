@@ -1,3 +1,5 @@
+#![cfg(target_os = "macos")]
+
 use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};

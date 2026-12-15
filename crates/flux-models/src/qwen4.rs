@@ -371,26 +371,37 @@ impl Model {
         &map[tensor.offset..tensor.offset + tensor.bytes]
     }
 
+    pub fn text_tensors(&self, mtp: bool) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.tensors.iter().filter_map(move |(name, tensor)| {
+            let keep = match component(name) {
+                Component::Text => !name.starts_with(PLE),
+                Component::Mtp => mtp,
+                Component::Ple | Component::Vision => false,
+            };
+            keep.then_some((name.as_str(), tensor))
+        })
+    }
+
+    pub fn vision_tensors(&self) -> impl Iterator<Item = (&str, &Tensor)> {
+        self.tensors.iter().filter_map(|(name, tensor)| {
+            (component(name) == Component::Vision).then_some((name.as_str(), tensor))
+        })
+    }
+
     pub fn device_tensors(
         &self,
         mtp: bool,
         resident_layers: usize,
     ) -> impl Iterator<Item = &Tensor> {
-        self.tensors.iter().filter_map(move |(name, tensor)| {
-            let keep = match component(name) {
-                Component::Text => {
-                    let streamed = name
-                        .split_once(".mlp.experts.")
-                        .or_else(|| name.split_once(".mlp.switch_mlp."))
-                        .and_then(|(prefix, _)| prefix.rsplit('.').next())
-                        .and_then(|layer| layer.parse::<usize>().ok())
-                        .is_some_and(|layer| layer >= resident_layers);
-                    !name.contains(".embed_tokens.") && !name.starts_with(PLE) && !streamed
-                }
-                Component::Mtp => mtp,
-                Component::Ple | Component::Vision => false,
-            };
-            keep.then_some(tensor)
+        self.text_tensors(mtp).filter_map(move |(name, tensor)| {
+            let streamed = name
+                .split_once(".mlp.experts.")
+                .or_else(|| name.split_once(".mlp.switch_mlp."))
+                .and_then(|(prefix, _)| prefix.rsplit('.').next())
+                .and_then(|layer| layer.parse::<usize>().ok())
+                .is_some_and(|layer| layer >= resident_layers);
+            (component(name) == Component::Mtp || (!name.contains(".embed_tokens.") && !streamed))
+                .then_some(tensor)
         })
     }
 

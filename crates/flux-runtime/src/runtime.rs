@@ -5,9 +5,9 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
+use crate::backend::{Model, Options};
 use anyhow::{Result, ensure};
 use flux_core::{Engine, EngineError, Event, GenerateRequest};
-use flux_metal::{Model, Options};
 use flux_models::text::Tokenizer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::LocalSet;
@@ -34,6 +34,7 @@ pub type Events = mpsc::Receiver<Result<Event>>;
 
 pub(crate) struct Job {
     pub(crate) request: GenerateRequest,
+    pub(crate) head: crate::backend::Output,
     pub(crate) start: Instant,
     pub(crate) cache: bool,
     pub(crate) metrics: Option<oneshot::Sender<Metrics>>,
@@ -70,7 +71,7 @@ impl Runtime {
         let shutdown = CancellationToken::new();
         let stop = shutdown.clone();
         let worker = thread::Builder::new()
-            .name("flux-metal".into())
+            .name("flux-inference".into())
             .spawn(move || {
                 let result = Worker::load(&root, options);
                 match result {
@@ -144,6 +145,7 @@ impl Runtime {
             .map_err(|_| EngineError::Busy)?;
         let (events, rx) = mpsc::channel(EVENT_BUFFER);
         let job = Job {
+            head: decode::output_head(&request, &self.tokenizer),
             request,
             raw_prompt,
             cache,

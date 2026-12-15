@@ -1,6 +1,6 @@
 [package]
 name = "neutron-flux"
-description = "Neutron Flux, a native LLM inference engine for Apple Silicon"
+description = "Neutron Flux, a native LLM inference engine for Apple Silicon and NVIDIA GPUs"
 license.workspace = true
 repository.workspace = true
 version.workspace = true
@@ -15,7 +15,6 @@ path = "src/main.rs"
 anyhow.workspace = true
 clap.workspace = true
 flux-models.workspace = true
-flux-metal.workspace = true
 flux-bench.workspace = true
 flux-core.workspace = true
 flux-runtime.workspace = true

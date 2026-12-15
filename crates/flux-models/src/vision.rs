@@ -46,6 +46,27 @@ impl Image {
     }
 }
 
+// 所有注意力层共用 T/H/W 坐标。最后一张图之后的绝对位置可直接减去偏移量。
+pub fn positions(images: &[Image]) -> Result<(Vec<[u32; 3]>, u32)> {
+    let mut triples = Vec::new();
+    let mut cursor = 0;
+    for image in images {
+        ensure!(image.start >= triples.len(), "图片位置重叠");
+        while triples.len() < image.start {
+            triples.push([cursor; 3]);
+            cursor += 1;
+        }
+        for y in 0..image.rows as u32 {
+            for x in 0..image.columns as u32 {
+                triples.push([cursor, cursor + y, cursor + x]);
+            }
+        }
+        cursor += image.rows.max(image.columns) as u32;
+    }
+    let end = u32::try_from(triples.len())?;
+    Ok((triples, end - cursor))
+}
+
 pub struct EncodedPrompt {
     pub tokens: Vec<u32>,
     pub images: Vec<Image>,

@@ -1,12 +1,12 @@
 use std::cell::RefCell;
 use std::time::Instant;
 
+use crate::backend::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
 use anyhow::{Context, Result};
 use flux_core::{Event, Usage};
-use flux_metal::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
 use flux_models::text::Tokenizer;
 
-use crate::cache::Active;
+use crate::cache::{Active, Scores};
 use crate::output::Output;
 use crate::sampling::{Decision, Sampler};
 use crate::{Job, Metrics};
@@ -21,7 +21,33 @@ struct Generation<'a> {
     tokens: Vec<u32>,
     block: Vec<u32>,
     uniforms: Vec<f32>,
-    greedy: Option<[u32; 2]>,
+}
+
+pub(crate) fn output_head(request: &flux_core::GenerateRequest, tokenizer: &Tokenizer) -> Head {
+    let params = &request.sampling;
+    if params.frequency_penalty != 0. || params.presence_penalty != 0. || !request.tools.is_empty()
+    {
+        return Head::Last;
+    }
+    let mask = if request.raw_completion {
+        [u32::MAX; 2]
+    } else {
+        [
+            tokenizer.tool_open_id().unwrap_or(u32::MAX),
+            tokenizer.tool_close_id().unwrap_or(u32::MAX),
+        ]
+    };
+    if params.temperature == 0. {
+        return Head::Greedy(mask);
+    }
+    #[cfg(target_os = "linux")]
+    if (1..=64).contains(&params.top_k) {
+        return Head::TopK {
+            k: params.top_k,
+            mask,
+        };
+    }
+    Head::Last
 }
 
 impl Generation<'_> {
@@ -37,6 +63,19 @@ impl Generation<'_> {
         self.accept(token)
     }
 
+    fn next_row(&mut self, result: &mut crate::backend::Forward, row: usize) -> Result<()> {
+        if let Some(&id) = result.greedy.get(row) {
+            return self.accept(id);
+        }
+        #[cfg(target_os = "linux")]
+        if let Some(scores) = result.ranked.get(row) {
+            self.sampler.ranked(scores)?;
+            let id = self.sampler.draw(1.);
+            return self.accept(id);
+        }
+        self.next(result.logits.get_mut(row).context("解码缺少 logits")?)
+    }
+
     fn single_step(
         &mut self,
         model: &mut Model,
@@ -44,22 +83,9 @@ impl Generation<'_> {
         anchor: u32,
         metrics: &mut Metrics,
     ) -> Result<()> {
-        let result = model.forward(
-            session,
-            &[anchor],
-            self.greedy.map_or(Head::Last, Head::Greedy),
-        )?;
+        let mut result = model.forward(session, &[anchor], self.job.head)?;
         metrics.gpu_seconds += result.gpu_seconds;
-        if let Some(&id) = result.greedy.first() {
-            self.accept(id)
-        } else {
-            let mut logits = result
-                .logits
-                .into_iter()
-                .next()
-                .context("单步解码缺少 logits")?;
-            self.next(&mut logits)
-        }
+        self.next_row(&mut result, 0)
     }
 
     fn speculate(
@@ -76,7 +102,10 @@ impl Generation<'_> {
         let proposal = model.propose(
             session,
             anchor,
+            #[cfg(target_os = "macos")]
             request.sampling.temperature,
+            #[cfg(target_os = "linux")]
+            &request.sampling,
             &self.uniforms,
             plan,
         )?;
@@ -98,24 +127,47 @@ impl Generation<'_> {
             metrics.verify_seconds += start.elapsed().as_secs_f64();
             return Ok(1);
         }
-        let mut result = model.verify(session, &self.block, self.greedy)?;
+        #[cfg(target_os = "macos")]
+        let mut result = model.verify(
+            session,
+            &self.block,
+            match self.job.head {
+                Head::Greedy(mask) => Some(mask),
+                _ => None,
+            },
+        )?;
+        #[cfg(target_os = "linux")]
+        let mut result = model.verify(session, &self.block, self.job.head)?;
         metrics.gpu_seconds += result.gpu_seconds;
         // 每行 logits 预测下一位置。修正 token 或全接受后的下一 token 留作下轮锚点。
         let mut committed = 1;
         let decision = (|| -> Result<Option<u32>> {
             for (index, &token) in proposal.tokens[..count].iter().enumerate() {
                 self.job.check()?;
-                let action = if let Some(&winner) = result.greedy.get(index) {
-                    if winner == token {
-                        Decision::Accept
-                    } else {
-                        Decision::Replace(winner)
+                let action = match self.job.head {
+                    Head::Greedy(_) => {
+                        let winner = result.greedy[index];
+                        if winner == token {
+                            Decision::Accept
+                        } else {
+                            Decision::Replace(winner)
+                        }
                     }
-                } else {
-                    let logits = &mut result.logits[index];
-                    let allowed = self.output.constrain(logits);
-                    self.sampler
-                        .verify(logits, allowed, token, &proposal.distributions[index])?
+                    #[cfg(target_os = "linux")]
+                    Head::TopK { .. } => {
+                        self.sampler.ranked(&result.ranked[index])?;
+                        self.sampler.decide(token, &proposal.distributions[index])?
+                    }
+                    _ => {
+                        let logits = &mut result.logits[index];
+                        let allowed = self.output.constrain(logits);
+                        self.sampler.verify(
+                            logits,
+                            allowed,
+                            token,
+                            &proposal.distributions[index],
+                        )?
+                    }
                 };
                 match action {
                     Decision::Accept => {
@@ -138,11 +190,7 @@ impl Generation<'_> {
         match decision? {
             Some(token) => self.accept(token)?,
             None if self.output.finish.is_none() => {
-                if let Some(&token) = result.greedy.get(count) {
-                    self.accept(token)?;
-                } else {
-                    self.next(&mut result.logits[count])?;
-                }
+                self.next_row(&mut result, count)?;
             }
             None => {}
         }
@@ -166,21 +214,6 @@ pub(crate) async fn generate(
     };
     job.send(Event::Usage(usage.clone())).await?;
     let width = model.borrow().draft_width();
-    let params = &job.request.sampling;
-    let greedy = (params.temperature == 0.0
-        && params.frequency_penalty == 0.
-        && params.presence_penalty == 0.
-        && job.request.tools.is_empty())
-    .then(|| {
-        if job.request.raw_completion {
-            [u32::MAX; 2]
-        } else {
-            [
-                tokenizer.tool_open_id().unwrap_or(u32::MAX),
-                tokenizer.tool_close_id().unwrap_or(u32::MAX),
-            ]
-        }
-    });
     let mut generation = Generation {
         job,
         sampler: Sampler::new(&job.request.sampling),
@@ -189,11 +222,18 @@ pub(crate) async fn generate(
         tokens: Vec::with_capacity(width),
         block: Vec::with_capacity(width),
         uniforms: vec![0.0; width - 1],
-        greedy,
     };
     let mut adaptive = (options.decode == DecodeMode::Auto).then(|| Adaptive::new(width - 1));
     let mut native = (options.decode == DecodeMode::Mtp).then(|| Native::new(width - 1));
-    generation.next(&mut active.logits)?;
+    match &mut active.logits {
+        Scores::Dense(logits) => generation.next(logits)?,
+        #[cfg(target_os = "linux")]
+        Scores::Ranked(_, scores) => {
+            generation.sampler.ranked(scores)?;
+            let token = generation.sampler.draw(1.);
+            generation.accept(token)?;
+        }
+    }
     metrics.first_token_seconds = job.start.elapsed().as_secs_f64();
     loop {
         let anchor = *generation.tokens.last().unwrap();
@@ -224,8 +264,9 @@ pub(crate) async fn generate(
         }
         tokio::task::yield_now().await;
         job.check()?;
+        #[cfg(target_os = "macos")]
         anyhow::ensure!(
-            flux_metal::Memory::pressure_level()? == 1,
+            crate::backend::Memory::pressure_level()? == 1,
             "系统内存压力升高，当前生成已停止"
         );
         let session = &mut active.session;

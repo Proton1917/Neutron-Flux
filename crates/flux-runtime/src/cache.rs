@@ -3,8 +3,8 @@ use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
+use crate::backend::{Memory, Model, Options, Output, Session};
 use anyhow::{Context, Result};
-use flux_metal::{Model, Options, Output, Session};
 use flux_models::vision::{EncodedPrompt, Image};
 use tokio::sync::{Mutex, Notify};
 
@@ -12,15 +12,29 @@ use crate::{Job, Metrics};
 
 const SNAPSHOTS: usize = 3;
 
+#[derive(Clone)]
+pub(crate) enum Scores {
+    Dense(Vec<f32>),
+    #[cfg(target_os = "linux")]
+    Ranked(Output, Vec<flux_models::execution::RankedToken>),
+}
+
 struct Snapshot {
     tokens: Vec<u32>,
     images: Rc<[Image]>,
     session: Session,
-    logits: Vec<f32>,
+    logits: Scores,
 }
 
 impl Snapshot {
-    fn matches(&self, prompt: &Prompt) -> bool {
+    fn matches(&self, prompt: &Prompt, _head: Output) -> bool {
+        // 继续追加时复用 KV。复用完整提示的末行时，候选数与屏蔽项也要匹配。
+        #[cfg(target_os = "linux")]
+        if self.tokens.len() == prompt.tokens.len()
+            && matches!(self.logits,Scores::Ranked(head,_) if head!=_head)
+        {
+            return false;
+        }
         // 占位符只能表明图像 token 的数量。比较快照内每张图片的位置和像素，允许在其后追加图片。
         prompt.tokens.starts_with(&self.tokens)
             && prompt.images.starts_with(&self.images)
@@ -64,7 +78,7 @@ pub(crate) struct PrefixCache {
 
 pub(crate) struct Active<'a> {
     pub(crate) session: Session,
-    pub(crate) logits: Vec<f32>,
+    pub(crate) logits: Scores,
     pub(crate) cached: usize,
     reservation: usize,
     owner: &'a PrefixCache,
@@ -144,7 +158,8 @@ impl PrefixCache {
     }
 
     fn available(&self, model: &RefCell<Model>) -> Result<usize> {
-        let memory = flux_metal::Memory::read()?;
+        let memory = Memory::read()?;
+        #[cfg(target_os = "macos")]
         anyhow::ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
         Ok(memory.headroom().min(
             self.limit
@@ -156,12 +171,13 @@ impl PrefixCache {
         // GPU 命令结束、Metal 释放缓冲区和系统归还固定页是三个时点。
         // 先等待上一批页面归还，再按实际缺口缩减常驻权重。
         let mut available = self.available(model)?;
-        for attempt in 0..20 {
+        for _attempt in 0..20 {
             if available >= needed {
                 break;
             }
             job.check()?;
-            if attempt == 4 {
+            #[cfg(target_os = "macos")]
+            if _attempt == 4 {
                 model
                     .borrow_mut()
                     .balance_memory(available, needed, false)?;
@@ -188,7 +204,7 @@ impl PrefixCache {
             cache
                 .iter()
                 .enumerate()
-                .filter(|(_, snapshot)| snapshot.matches(&prompt))
+                .filter(|(_, snapshot)| snapshot.matches(&prompt, job.head))
                 .max_by_key(|(_, snapshot)| snapshot.tokens.len())
                 .map(|(index, _)| index)
         } else {
@@ -217,7 +233,7 @@ impl PrefixCache {
                     model.borrow().fork(&snapshot.session)?,
                     snapshot.logits.clone(),
                 ),
-                None => (model.borrow().new_session()?, Vec::new()),
+                None => (model.borrow().new_session()?, Scores::Dense(Vec::new())),
             };
             let additional = self.reserved.get() + pages * self.page_bytes;
             let mut available = self.available(model)?;
@@ -274,6 +290,7 @@ impl PrefixCache {
                 cache.pop_front();
                 available = self.available(model)?;
             }
+            #[cfg(target_os = "macos")]
             if offset > cached {
                 // 第一批真正提交后再评估常驻权重。路由表只在批次间切换。
                 model.borrow_mut().balance_memory(
@@ -303,10 +320,15 @@ impl PrefixCache {
                     free >> 20
                 );
             }
+            #[cfg(target_os = "macos")]
             let first_chunk = offset == cached;
             let final_chunk = end == tokens.len();
             let output = if final_chunk || branch {
-                Output::Last
+                match job.head {
+                    #[cfg(target_os = "linux")]
+                    Output::TopK { .. } => job.head,
+                    _ => Output::Last,
+                }
             } else {
                 Output::None
             };
@@ -317,11 +339,24 @@ impl PrefixCache {
             offset = end;
             job.check()?;
             if final_chunk || branch {
-                active.logits = result
-                    .logits
-                    .into_iter()
-                    .next()
-                    .context("预填充缺少末行 logits")?;
+                active.logits = match output {
+                    #[cfg(target_os = "linux")]
+                    Output::TopK { .. } => Scores::Ranked(
+                        output,
+                        result
+                            .ranked
+                            .into_iter()
+                            .next()
+                            .context("预填充缺少 Top-K")?,
+                    ),
+                    _ => Scores::Dense(
+                        result
+                            .logits
+                            .into_iter()
+                            .next()
+                            .context("预填充缺少末行 logits")?,
+                    ),
+                };
                 if job.cache {
                     let future = (tokens.len() / self.page_tokens - offset / self.page_tokens)
                         * self.page_bytes;
@@ -331,7 +366,7 @@ impl PrefixCache {
                     }
                     let needed = active.session.private_bytes() + future + self.reserved.get();
                     if model.info().allocated_bytes + needed <= self.limit
-                        && needed <= flux_metal::Memory::read()?.headroom()
+                        && needed <= Memory::read()?.headroom()
                     {
                         cache.push_back(Snapshot {
                             tokens: tokens[..offset].to_vec(),
@@ -344,7 +379,9 @@ impl PrefixCache {
             }
             if !final_chunk {
                 tokio::task::yield_now().await;
-            } else if first_chunk {
+            }
+            #[cfg(target_os = "macos")]
+            if final_chunk && first_chunk {
                 // 短提示在一个分块内完成，也要在权重实际驻留后按剩余 KV 预算调整专家层。
                 let available = self.available(model)?;
                 model

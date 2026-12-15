@@ -1,0 +1,16 @@
+[package]
+name = "flux-cuda"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+anyhow.workspace = true
+flux-core.workspace = true
+flux-models.workspace = true
+safetensors.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+bytemuck = { workspace = true, features = ["extern_crate_std"] }

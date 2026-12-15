@@ -55,6 +55,23 @@ impl<'a> Sampler<'a> {
         draft: &[(u32, f32)],
     ) -> Result<Decision> {
         self.target(logits, allowed)?;
+        self.decide(token, draft)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn ranked(
+        &mut self,
+        selected: &[flux_models::execution::RankedToken],
+    ) -> Result<()> {
+        self.candidates.clear();
+        self.candidates.extend(selected.iter().map(|r| Candidate {
+            id: r.id,
+            weight: r.score as f64,
+        }));
+        self.normalize()
+    }
+
+    pub(crate) fn decide(&mut self, token: u32, draft: &[(u32, f32)]) -> Result<Decision> {
         if self.params.temperature == 0.0 {
             let argmax = self.candidates[0].id;
             return Ok(if token == argmax {
@@ -91,7 +108,7 @@ impl<'a> Sampler<'a> {
         Ok(Decision::Replace(self.draw(mass)))
     }
 
-    fn draw(&mut self, mass: f64) -> u32 {
+    pub(crate) fn draw(&mut self, mass: f64) -> u32 {
         if self.candidates.len() == 1 {
             return self.candidates[0].id;
         }
@@ -174,6 +191,11 @@ impl<'a> Sampler<'a> {
             }
             scores.sort_unstable_by(by_score);
         }
+        self.normalize()
+    }
+
+    fn normalize(&mut self) -> Result<()> {
+        let scores = &mut self.candidates;
         let max = scores.first().context("目标模型缺少候选 token")?.weight;
         ensure!(max.is_finite(), "目标模型输出的最大 logit 应为有限值");
         if scores.len() == 1 {

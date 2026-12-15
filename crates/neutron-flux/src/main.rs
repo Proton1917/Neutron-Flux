@@ -8,9 +8,9 @@ use std::{
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
-use flux_metal::{DecodeMode, Gpu, KvFormat, Options};
 use flux_models::{ModelInfo, ple::PleMode, text::Tokenizer};
 use flux_runtime::Runtime;
+use flux_runtime::backend::{DecodeMode, Gpu, KvFormat, Options};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "nflux",
     version,
-    about = "Neutron Flux · Native LLM inference on Apple Silicon"
+    about = "Neutron Flux · Native LLM inference on Apple Silicon and NVIDIA GPUs"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -27,7 +27,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 检查分片、模型配置、分词器和 Metal 设备
+    /// 检查分片、模型配置、分词器和 GPU
     Inspect {
         #[arg(long)]
         model: PathBuf,
@@ -63,7 +63,8 @@ enum Command {
     Bench {
         #[command(flatten)]
         config: Config,
-        #[arg(long, value_enum, default_value_t = Suite::Hardware)]
+        #[cfg_attr(target_os="macos",arg(long, value_enum, default_value_t = Suite::Hardware))]
+        #[cfg_attr(target_os="linux",arg(long, value_enum, default_value_t = Suite::Corpus))]
         suite: Suite,
         #[arg(long, value_delimiter = ',')]
         lengths: Vec<usize>,
@@ -73,7 +74,8 @@ enum Command {
         input_file: Option<PathBuf>,
         #[arg(long)]
         benchmark_id: Option<uuid::Uuid>,
-        #[arg(long)]
+        #[cfg_attr(target_os = "macos", arg(long))]
+        #[cfg_attr(target_os = "linux", arg(skip))]
         trace_output: Option<PathBuf>,
     },
 }
@@ -82,20 +84,25 @@ enum Command {
 struct Config {
     #[arg(long)]
     model: PathBuf,
-    #[arg(long,default_value="metal", value_parser=["metal"])]
+    #[cfg_attr(target_os="macos", arg(long,default_value="metal", value_parser=["metal"]))]
+    #[cfg_attr(target_os="linux", arg(long,default_value="cuda", value_parser=["cuda"]))]
     backend: String,
     #[arg(long, value_parser=clap::value_parser!(u32).range(2..))]
     context_length: Option<u32>,
     #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
-    #[arg(long,default_value="bf16", value_parser=["bf16","int8"])]
+    #[cfg_attr(target_os="macos",arg(long,default_value="bf16", value_parser=["bf16","int8"]))]
+    #[cfg_attr(target_os="linux",arg(long,default_value="bf16", value_parser=["bf16"]))]
     kv: String,
-    #[arg(long,default_value="direct",value_parser=["direct","mmap"])]
+    #[cfg_attr(target_os="macos",arg(long,default_value="direct",value_parser=["direct","mmap"]))]
+    #[cfg_attr(target_os="linux",arg(long,default_value="mmap",value_parser=["mmap"]))]
     ple: String,
     /// 默认自动选择。完整基准未指定此项时依次测量所有可用方式
-    #[arg(long,value_parser=["plain","dflash2","mtp","auto"])]
+    #[cfg_attr(target_os="macos",arg(long,value_parser=["plain","dflash2","mtp","auto"]))]
+    #[cfg_attr(target_os="linux",arg(long,value_parser=["plain","mtp","auto"]))]
     decode: Option<String>,
-    #[arg(long)]
+    #[cfg_attr(target_os = "macos", arg(long))]
+    #[cfg_attr(target_os = "linux", arg(skip))]
     draft: Option<PathBuf>,
 }
 
@@ -128,11 +135,15 @@ impl Config {
 
 #[derive(Clone, Copy, ValueEnum)]
 enum Suite {
+    #[cfg(target_os = "macos")]
     Hardware,
+    #[cfg(target_os = "macos")]
     Ple,
     Prefix,
     Corpus,
+    #[cfg(target_os = "macos")]
     Trace,
+    #[cfg(target_os = "macos")]
     Profile,
     Full,
 }
@@ -143,7 +154,8 @@ fn inspect(root: &Path) -> Result<()> {
     let (shards, stats) = metadata.inventory(root)?;
     let tokenizer = Tokenizer::open(root)?;
     let prompt = tokenizer.chat(&[json!({"role":"user","content":"你好"})], &[], false)?;
-    let info = Gpu::new()?.info();
+    let gpu = Gpu::new()?;
+    let info = gpu.info();
     let draft = Options::default().draft_path(root)?;
     println!(
         "{}",
@@ -154,7 +166,7 @@ fn inspect(root: &Path) -> Result<()> {
             "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
             "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
             "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
-            "dflash2": (metadata.supports_dflash2() && draft.join("model.safetensors").is_file()).then_some(draft),
+            "dflash2": (cfg!(target_os="macos") && metadata.supports_dflash2() && draft.join("model.safetensors").is_file()).then_some(draft),
             "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
             "inspect_ms": start.elapsed().as_secs_f64() * 1e3
         }))?
@@ -319,6 +331,8 @@ async fn main() -> Result<()> {
             benchmark_id,
             trace_output,
         } => {
+            #[cfg(target_os = "linux")]
+            let _ = trace_output;
             let model = &config.model;
             let monitor = flux_bench::memory::Monitor::start()?;
             let lengths = if lengths.is_empty() && !matches!(suite, Suite::Full) {
@@ -332,6 +346,7 @@ async fn main() -> Result<()> {
                 128
             });
             let mut result = match suite {
+                #[cfg(target_os = "macos")]
                 Suite::Hardware | Suite::Ple => {
                     flux_bench::components(model, matches!(suite, Suite::Ple))?
                 }
@@ -347,6 +362,7 @@ async fn main() -> Result<()> {
                         if metadata.supports_mtp() {
                             modes.push(DecodeMode::Mtp);
                         }
+                        #[cfg(target_os = "macos")]
                         if metadata.supports_dflash2()
                             && options.draft_path(model)?.join("config.json").is_file()
                         {
@@ -390,19 +406,22 @@ async fn main() -> Result<()> {
                     )
                     .await?
                 }
+                #[cfg(target_os = "macos")]
                 Suite::Trace => {
                     let (Some(input), Some(out)) = (input_file, trace_output) else {
                         anyhow::bail!("trace 需要 --input-file 和 --trace-output");
                     };
-                    flux_metal::Model::load(model, config.options())?.trace(&input, &out)?
+                    flux_runtime::backend::Model::load(model, config.options())?
+                        .trace(&input, &out)?
                 }
+                #[cfg(target_os = "macos")]
                 Suite::Profile => {
                     let text = match input_file {
                         Some(path) => std::fs::read_to_string(path)?,
                         None => include_str!("../../flux-runtime/src/cache.rs").to_owned(),
                     };
                     let tokens = Tokenizer::open(model)?.encode_ordinary(&text)?;
-                    flux_metal::Model::load(model, config.options())?.profile(&tokens)?
+                    flux_runtime::backend::Model::load(model, config.options())?.profile(&tokens)?
                 }
             };
             result["memory"] = monitor.finish()?;

@@ -1,4 +1,4 @@
-use flux_metal::DraftPlan;
+use crate::backend::DraftPlan;
 
 #[derive(Clone, Copy, Default)]
 struct Rate {

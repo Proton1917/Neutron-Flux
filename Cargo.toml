@@ -13,6 +13,7 @@ rust-version = "1.90"
 flux-core = { path = "crates/flux-core" }
 flux-models = { path = "crates/flux-models" }
 flux-metal = { path = "crates/flux-metal" }
+flux-cuda = { path = "crates/flux-cuda" }
 flux-runtime = { path = "crates/flux-runtime" }
 flux-server = { path = "crates/flux-server" }
 flux-bench = { path = "crates/flux-bench" }
