@@ -13,16 +13,21 @@
 
 # Neutron Flux
 
-**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. Its Apple Silicon backend uses hand-written Metal kernels and reads quantized checkpoints directly.
+**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. Choose Metal on Apple Silicon or [CUDA on Linux](docs/CUDA.md) with an NVIDIA GPU. Both backends read quantized checkpoints directly.
 
-On a 48 GiB M4 Pro, Neutron Flux processed **262,016 input tokens and generated 128 more** in a single request. It can also [share a long document between independent requests](#shared-prefixes) and [verify several draft tokens in one pass](docs/SPECULATIVE.md).
+On an RTX PRO 6000 Blackwell, a single stream decoded **698.3 tok/s** at 4K in a repeated C++ passage. A Chinese image critique with temperature 1.0 reached **313.7 tok/s** at 3,434 input tokens. Both numbers are medians of seven runs. [See the full measurements](docs/BENCHMARKS.md#nvidia-g4).
+
+Both the G4 and a 48 GiB M4 Pro processed **262,016 input tokens and generated 128 more** in one request. Neutron Flux can [share a long document between independent requests](#shared-prefixes) and [verify several draft tokens in one pass](docs/SPECULATIVE.md).
 
 ## Quick start
 
-Build on an Apple Silicon Mac with Rust 1.90+ and an Xcode installation that supports Metal 3.2. The release binary embeds the compiled shaders. If `xcrun metal --version` reports a missing component, install it with `xcodebuild -downloadComponent MetalToolchain`.
+Use Rust 1.90 or newer. Cargo selects the backend for the host.
+
+* **Apple Silicon** requires an Xcode installation that supports Metal 3.2. If `xcrun metal --version` reports a missing component, run `xcodebuild -downloadComponent MetalToolchain`.
+* **Linux with NVIDIA** requires the CUDA toolkit, cuBLAS and a supported C++17 host compiler. We tested CUDA 13 on an RTX PRO 6000 Blackwell Server Edition. Set `CUDA_HOME` if the toolkit lives outside `/usr/local/cuda`. When building without a visible GPU, set `NFLUX_CUDA_ARCH` to the target architecture, such as `sm_120`.
 
 ```sh
-git clone https://github.com/Proton1917/Neutron-Flux.git
+git clone --branch cuda/blackwell https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
@@ -32,8 +37,9 @@ Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuratio
 
 | Architecture | Tested weights | Decoder support |
 | --- | --- | --- |
-| [Qwen4 MoE](docs/QWEN4.md) | AutoRound W4A16 and [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) in MLX 4-bit | Plain, MTP, DFlash2 and automatic depth selection |
-| [Dense Llama](docs/LLAMA.md) | SmolLM2 135M Instruct, MLX 8-bit | Plain text generation, chat and prefix reuse |
+| [Qwen4 MoE](docs/QWEN4.md) · CUDA | [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit | Plain and native MTP, BF16 KV, text and images |
+| [Qwen4 MoE](docs/QWEN4.md) · Metal | AutoRound W4A16 and MLX 4-bit | Plain, MTP, DFlash2 and automatic depth selection |
+| [Dense Llama](docs/LLAMA.md) · Metal | SmolLM2 135M Instruct, MLX 8-bit | Plain text generation, chat and prefix reuse |
 
 ```sh
 export MODEL="/path/to/your/checkpoint"
@@ -46,7 +52,7 @@ Omit `--prompt` for an interactive session. Use `/clear` to start a fresh conver
 ### Serve locally
 
 ```sh
-nflux serve --model "$MODEL" --backend metal --port 8080
+nflux serve --model "$MODEL" --port 8080
 ```
 
 The server listens on loopback. Discover its model ID with the SDK, then stream a response.
@@ -65,7 +71,7 @@ for event in client.responses.create(
 
 ### Read a screenshot
 
-When `GET /v1/models` lists `image` under `capabilities`, send a local file as a data URL. The Metal encoder runs on the same Mac as the language model. Put the image before the question so follow-up requests can reuse the image prefix.
+When `GET /v1/models` lists `image` under `capabilities`, send a local file as a data URL. The vision encoder runs on the same GPU as the language model. Put the image before the question so follow-up requests can reuse the image prefix.
 
 ```python
 from base64 import b64encode
@@ -88,10 +94,10 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 
 | Flag | How it runs |
 | --- | --- |
-| `--decode auto` | Default. Use an available native MTP head first. An explicit `--draft` selects adaptive DFlash2. If the checkpoint has neither option, use plain decoding. |
+| `--decode auto` | Default. Use an available native MTP head first. On Metal, an explicit `--draft` selects adaptive DFlash2. |
 | `--decode plain` | The target model generates one token per step. |
 | `--decode mtp` | The checkpoint's MTP head proposes up to seven tokens. Confidence controls how far it looks ahead. |
-| `--decode dflash2` | A [separate draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) proposes seven tokens at once. Pass its directory with `--draft` or place it in `Dflash2/` beside the target directory. |
+| `--decode dflash2` · Metal | A [separate draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) proposes seven tokens at once. Pass its directory with `--draft` or place it in `Dflash2/` beside the target directory. |
 
 ## Inside the engine
 
@@ -99,6 +105,7 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 | --- | --- |
 | **Model loading** | Reads the checkpoint configuration and Safetensors index. Model-specific code interprets tensor layouts, tokenization and attention rules. |
 | **Metal execution** | Uses SIMD reductions for single-token projections and matrix instructions for prompt blocks. Weights keep their original precision. |
+| **CUDA execution** | Replays short blocks with CUDA Graphs, groups prompt tokens by expert, and shares paged KV between branches. The target model scores the full vocabulary when verifying draft tokens. |
 | **Memory** | Maps dense weights into shared Metal buffers. I/O workers fetch sparse embedding rows from SSD while the GPU computes the preceding layer. |
 | **Generation** | Separates the target model from draft proposals. The target decides which tokens become part of the session. |
 | **Serving** | Connects Chat Completions, Responses and [Pro-API](https://github.com/Proton1917/Pro-API) to a shared inference scheduler. |
@@ -114,6 +121,22 @@ In a [long-document test](validation/long_context.py), a first request with 258,
 These are complete client timings for two short answers, nine and five tokens respectively. The run used [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), INT8 KV and MTP. To reuse a prefix, put the shared material first and the question last. Changes to the system message or tool list can change the encoded prefix. [API examples and cache accounting](docs/API.md)
 
 ## On the bench
+
+### NVIDIA RTX PRO 6000 Blackwell
+
+One GPU on Colab G4 · MLX 4-bit · BF16 KV · native MTP · 128 generated tokens per request
+
+| Input | Workload | Median prefill, tok/s | Median decode, tok/s | Decode range |
+| ---: | --- | ---: | ---: | ---: |
+| 1,024 | Code, greedy | 3,450 | 387.11 | 386.91–387.57 |
+| 4,096 | Code, greedy | 3,031 | 698.27 | 698.10–700.23 |
+| 8,192 | Code, greedy | 2,917 | 452.30 | 452.01–452.52 |
+| 16,384 | Code, greedy | 2,848 | 393.96 | 393.67–394.16 |
+| 3,434 | Image and text, temperature 1.0 | — | 313.70 | 305.19–365.59 |
+
+The code tests start with an empty KV cache. The 4K passage repeats C++ bindings, where the model committed 6.68 tokens per round. The image request reused 2,048 text tokens, used top-p 0.95 and top-k 20, and committed 1.70 tokens per round. Decode counts the 127 intervals following the first token. [CUDA setup and validation](docs/CUDA.md)
+
+### Apple Silicon
 
 Apple M4 Pro · 20 GPU cores · 48 GiB unified memory · macOS 27.2.1
 
