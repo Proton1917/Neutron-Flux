@@ -65,6 +65,7 @@ impl Setup {
             ));
         }
         request.max_tokens = max_tokens;
+        request.clamp_max_tokens = output_limit.is_none();
         if let Some(temperature) = options.temperature {
             request.sampling.temperature = range("temperature", temperature, 0.0, 2.0)?;
         }

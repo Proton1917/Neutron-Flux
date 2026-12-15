@@ -228,26 +228,26 @@ impl Mtp {
         self.mixer.inject_normalize(&enc, work, 1);
         self.mixer.mix_normalized(&enc, work, 1, None);
         head.draft_token(&enc, &work.mixed, &work.logits);
-        enc.greedy(
-            &work.logits,
-            &work.top,
-            &work.winners,
-            1,
-            head.outputs,
-            [u32::MAX; 2],
-        );
         let blocks = head.outputs.div_ceil(2048);
         enc.dispatch(
-            "draft_mass",
-            &[&work.logits, &work.winners, &work.top],
+            "greedy_tiles_mass",
+            &[&work.logits, &work.top],
             &[head.outputs as u32],
             [blocks, 1, 1],
             256,
         );
+        enc.dispatch(
+            "greedy_tokens_mass",
+            &[&work.top, &work.winners],
+            &[blocks as u32],
+            [1, 1, 1],
+            32,
+        );
         let gpu_seconds = time + enc.finish()?;
-        let id = work.winners.read::<u32>(1)[0];
+        let result = work.winners.read::<u32>(2);
+        let id = result[0];
         ensure!(id != u32::MAX, "MTP 缺少有限的候选分数");
-        let mass = work.top.read::<f32>(blocks).into_iter().sum::<f32>();
+        let mass = f32::from_bits(result[1]);
         Ok((id, mass.recip(), gpu_seconds))
     }
 }

@@ -1,10 +1,12 @@
+use std::collections::VecDeque;
+
 use anyhow::Result;
 use flux_models::vision::{Image, VisionConfig};
 use half::bf16;
 use safetensors::Dtype;
 
 use super::weights::{HostTensor, Mapped};
-use crate::device::{Buffer, Encoder, Gpu};
+use crate::device::{Buffer, Encoder, Gpu, Submission};
 
 pub(super) struct Vision {
     pub(super) config: VisionConfig,
@@ -35,15 +37,9 @@ struct Layer<T = HostTensor> {
     inputs: usize,
 }
 
+// 视觉内核直接以字节对齐打包类型读取原始权重，所有检查点分片均可零拷贝映射。
 fn bind(gpu: &Gpu, tensor: &HostTensor) -> Result<Buffer> {
-    let data = tensor.data();
-    if data.as_ptr().addr().is_multiple_of(8) {
-        tensor.bind(gpu)
-    } else {
-        let buffer = gpu.alloc(data.len())?;
-        buffer.write(data);
-        Ok(buffer)
-    }
+    tensor.bind(gpu)
 }
 
 impl Layer {
@@ -57,6 +53,13 @@ impl Layer {
     }
 }
 
+const MODE_FP32: u32 = 0;
+const MODE_QKV: u32 = 1;
+const MODE_RESIDUAL_FP32: u32 = 2;
+const MODE_GELU_TANH: u32 = 3;
+const MODE_GELU_EXACT: u32 = 4;
+const MODE_BF16: u32 = 5;
+
 impl Layer<Buffer> {
     fn normalize(&self, enc: &Encoder<'_>, x: &Buffer, out: &Buffer, rows: usize) {
         enc.dispatch(
@@ -68,24 +71,36 @@ impl Layer<Buffer> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn project(
         &self,
         enc: &Encoder<'_>,
         x: &Buffer,
         out: &Buffer,
         rows: usize,
-        rows_per_head: Option<usize>,
+        rows_per_head: usize,
+        in_stride: usize,
+        out_stride: usize,
+        mode: u32,
     ) {
+        let (kernel, tile_n) = if cfg!(metal4) {
+            ("vision_linear_mpp", 64)
+        } else {
+            ("vision_linear", 32)
+        };
         enc.dispatch(
-            "vision_linear",
+            kernel,
             &[x, &self.weight, &self.bias, out],
             &[
                 self.inputs as u32,
                 self.outputs as u32,
                 rows as u32,
-                rows_per_head.unwrap_or_default() as u32,
+                rows_per_head as u32,
+                in_stride as u32,
+                out_stride as u32,
+                mode,
             ],
-            [self.outputs.div_ceil(32), rows.div_ceil(64), 1],
+            [self.outputs.div_ceil(tile_n), rows.div_ceil(64), 1],
             128,
         );
     }
@@ -152,18 +167,22 @@ impl Vision {
         check: &impl Fn() -> Result<()>,
     ) -> Result<Vec<bf16>> {
         let cfg = &self.config;
-        let n = image.token_count() * cfg.spatial_merge_size.pow(2);
+        let tokens = image.token_count();
+        let merge_area = cfg.spatial_merge_size.pow(2);
+        let n = tokens * merge_area;
         let h = cfg.hidden_size;
-        // 矩阵核每次读 16 行，合并后的每行占用 4 个 patch。
-        let rows = n.next_multiple_of(64);
+        let f_stride = cfg.intermediate_size.next_multiple_of(64);
+        // 保持 FP32 激活与残差流确保精度，按合并后 64 token 对齐供 Metal 4 MPP 块读取。
+        let rows = tokens.next_multiple_of(64) * merge_area;
         let state = gpu.alloc(rows * h * 4)?;
-        let scratch = gpu.alloc(rows * h * 4)?;
-        let qkv = gpu.alloc(rows * 3 * h * 4)?;
+        let scratch =
+            gpu.alloc((rows * h).max(tokens.next_multiple_of(64) * cfg.out_hidden_size) * 4)?;
+        let qkv = gpu.alloc(rows * (3 * h).max(1536) * 4)?;
         let rope = gpu.alloc(n * (h / cfg.num_heads) * 4)?;
-        let tile = rows.min(4096);
-        let inner = gpu.alloc(tile * cfg.intermediate_size * 4)?;
-        // 每个命令在创建编码器前完成分配和绑定。大图按查询分块，每块仍遍历全部键值。
-        let chunk = (1_usize << 24) / rows / 32 * 32;
+        let tile = rows.min(4608);
+        let inner = gpu.alloc(tile * f_stride * 4)?;
+        // 大图按查询分块以便及时响应取消，每块仍遍历全部键值。
+        let chunk = ((1_usize << 25) / rows / 32 * 32).max(32);
         let rgb = gpu.alloc(image.rgb.len())?;
         rgb.write(&image.rgb);
         let patch = self.patch.bind(gpu)?;
@@ -175,7 +194,7 @@ impl Vision {
         params.extend(cfg.image_std.map(f32::to_bits));
         let enc = gpu.encoder()?;
         enc.dispatch("vision_patches", &[&rgb, &qkv], &params, [n, 1, 1], 128);
-        patch.project(&enc, &qkv, &state, n, None);
+        patch.project(&enc, &qkv, &state, n, 0, patch.inputs, h, MODE_FP32);
         enc.dispatch(
             "vision_position",
             &[&state, &position, &rope],
@@ -188,11 +207,16 @@ impl Vision {
             [n, 1, 1],
             128,
         );
-        enc.finish()?;
-        drop(rgb);
+        let mut inflight: VecDeque<(Submission, Vec<Buffer>)> = VecDeque::with_capacity(3);
+        inflight.push_back((enc.submit(), vec![rgb, patch.weight, patch.bias, position]));
 
         for block in &self.blocks {
             check()?;
+            if inflight.len() >= 2
+                && let Some((submission, _held)) = inflight.pop_front()
+            {
+                submission.wait()?;
+            }
             let norm = block.norm.bind(gpu)?;
             let attention = block.qkv.bind(gpu)?;
             let projection = block.projection.bind(gpu)?;
@@ -201,7 +225,7 @@ impl Vision {
             let down = block.mlp.down.bind(gpu)?;
             let mut enc = gpu.encoder()?;
             norm.normalize(&enc, &state, &scratch, n);
-            attention.project(&enc, &scratch, &qkv, n, Some(rows));
+            attention.project(&enc, &scratch, &qkv, n, rows, h, 3 * h, MODE_QKV);
             enc.dispatch(
                 "vision_rotate",
                 &[&qkv, &rope],
@@ -215,7 +239,8 @@ impl Vision {
             );
             for first in (0..n).step_by(chunk) {
                 if first > 0 {
-                    enc.finish()?;
+                    let sub = enc.submit();
+                    sub.wait()?;
                     check()?;
                     enc = gpu.encoder()?;
                 }
@@ -223,59 +248,73 @@ impl Vision {
                     "vision_attention",
                     &[&qkv, &scratch],
                     &[n as u32, first as u32, rows as u32],
-                    [(n - first).min(chunk).div_ceil(8), cfg.num_heads, 1],
-                    32,
+                    [(n - first).min(chunk).div_ceil(32), cfg.num_heads, 1],
+                    128,
                 );
             }
-            // 注意力读完 QKV 后，投影输出复用同一缓冲区。
-            let projected = &qkv;
             for first in (0..n).step_by(tile) {
                 if first > 0 {
-                    enc.finish()?;
+                    let sub = enc.submit();
+                    sub.wait()?;
                     check()?;
                     enc = gpu.encoder()?;
                 }
                 let count = tile.min(n - first);
                 let x = state.slice(first * h * 4);
                 let y = scratch.slice(first * h * 4);
-                projection.project(&enc, &y, projected, count, None);
-                residual(&enc, &x, projected, count * h);
+                projection.project(&enc, &y, &x, count, 0, h, h, MODE_RESIDUAL_FP32);
                 mlp_norm.normalize(&enc, &x, &y, count);
-                up.project(&enc, &y, &inner, count, None);
-                gelu(&enc, &inner, count * cfg.intermediate_size, false);
-                down.project(&enc, &inner, projected, count, None);
-                residual(&enc, &x, projected, count * h);
+                up.project(&enc, &y, &inner, count, 0, h, f_stride, MODE_GELU_TANH);
+                down.project(&enc, &inner, &x, count, 0, f_stride, h, MODE_RESIDUAL_FP32);
             }
-            enc.finish()?;
+            let held = vec![
+                norm.weight,
+                norm.bias,
+                attention.weight,
+                attention.bias,
+                projection.weight,
+                projection.bias,
+                mlp_norm.weight,
+                mlp_norm.bias,
+                up.weight,
+                up.bias,
+                down.weight,
+                down.bias,
+            ];
+            inflight.push_back((enc.submit(), held));
         }
-        let tokens = image.token_count();
         let norm = self.merger.norm.bind(gpu)?;
         let up = self.merger.up.bind(gpu)?;
         let down = self.merger.down.bind(gpu)?;
         let enc = gpu.encoder()?;
         norm.normalize(&enc, &state, &scratch, n);
-        up.project(&enc, &scratch, &state, tokens, None);
-        gelu(&enc, &state, n * h, true);
-        down.project(&enc, &state, &qkv, tokens, None);
-        let size = tokens * cfg.out_hidden_size;
-        enc.dispatch(
-            "vision_output",
-            &[&qkv, &scratch],
-            &[],
-            [size / 128, 1, 1],
-            128,
+        up.project(
+            &enc,
+            &scratch,
+            &qkv,
+            tokens,
+            0,
+            up.inputs,
+            up.outputs,
+            MODE_GELU_EXACT,
+        );
+        down.project(
+            &enc,
+            &qkv,
+            &scratch,
+            tokens,
+            0,
+            down.inputs,
+            cfg.out_hidden_size,
+            MODE_BF16,
         );
         enc.finish()?;
+        while let Some((submission, _held)) = inflight.pop_front() {
+            submission.wait()?;
+        }
+        let size = tokens * cfg.out_hidden_size;
         Ok(scratch.read(size))
     }
-}
-
-fn residual(enc: &Encoder<'_>, x: &Buffer, delta: &Buffer, size: usize) {
-    enc.dispatch("vision_add", &[x, delta], &[], [size / 128, 1, 1], 128);
-}
-
-fn gelu(enc: &Encoder<'_>, x: &Buffer, size: usize, exact: bool) {
-    enc.dispatch("vision_gelu", &[x], &[exact as u32], [size / 64, 1, 1], 64);
 }
 
 #[test]

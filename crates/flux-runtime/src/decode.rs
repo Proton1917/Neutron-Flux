@@ -265,10 +265,16 @@ pub(crate) async fn generate(
         tokio::task::yield_now().await;
         job.check()?;
         #[cfg(target_os = "macos")]
-        anyhow::ensure!(
-            crate::backend::Memory::pressure_level()? == 1,
-            "系统内存压力升高，当前生成已停止"
-        );
+        if crate::backend::Memory::pressure_level()? != 1 {
+            active.relieve_pressure(model, job).await?;
+        }
+        if job.request.clamp_max_tokens {
+            let page_tokens = model.borrow().page_tokens();
+            let offset = active.session.len() % page_tokens;
+            if offset == 0 || offset + width > page_tokens {
+                active.ensure_page_headroom(model, job).await?;
+            }
+        }
         let session = &mut active.session;
         let slots = options.context_length - session.len();
         let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;

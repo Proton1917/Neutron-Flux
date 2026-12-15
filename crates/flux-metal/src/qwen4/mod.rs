@@ -111,6 +111,7 @@ struct Work {
     normalized: Buffer,
     gates: Buffer,
     gains: Buffer,
+    gain_partials: Buffer,
     low: Buffer,
     mixed: Buffer,
     block: Buffer,
@@ -139,6 +140,7 @@ impl Work {
             normalized: floats(WIDTH)?,
             gates: floats(WIDTH)?,
             gains: floats(STREAMS)?,
+            gain_partials: floats(STREAMS * STREAMS)?,
             low: floats(256)?,
             mixed: floats(HIDDEN)?,
             block: floats(HIDDEN)?,
@@ -241,6 +243,7 @@ pub struct Qwen4 {
     linear: usize,
     full: usize,
     pub(crate) resident_expert_layers: usize,
+    growth_cooldown: u8,
     staging: Option<std::rc::Rc<moe::Staging>>,
     work: Work,
     draft: Option<DFlash>,
@@ -365,6 +368,7 @@ impl Qwen4 {
             linear,
             full,
             resident_expert_layers: resident,
+            growth_cooldown: 0,
             staging,
             work,
             draft,
@@ -384,10 +388,11 @@ impl Qwen4 {
             return Ok(());
         }
         let bytes = moe::routed_bytes(true);
-        // 保留至少两个专家层的余量，避免系统压缩增长时连续换入换出。
+        // 保留至少两个专家层的安全余量，缩减后进入冷却期避免在临界内存处反复震荡。
         let current = self.resident_expert_layers;
-        if headroom < remaining + bytes && current > 0 {
-            let drop = (remaining + 2 * bytes - headroom).div_ceil(bytes)
+        if headroom < remaining + 2 * bytes && current > 0 {
+            self.last_image = None;
+            let drop = (remaining + 3 * bytes - headroom).div_ceil(bytes)
                 + usize::from(self.staging.is_none());
             if self.staging.is_none() {
                 self.staging = Some(std::rc::Rc::new(moe::Staging::new(&self.gpu, true)?));
@@ -398,21 +403,48 @@ impl Qwen4 {
                 self.layers[i].moe.place(&self.gpu, self.staging.as_ref())?;
                 self.resident_expert_layers = i;
             }
-        } else if allow_growth && current < LAYERS && headroom > remaining + 4 * bytes {
-            // macOS 固定映射页和压缩旧页都需要时间。每次只使用一半新增余量，再按实际用量调整。
-            let count = ((headroom - remaining - 3 * bytes) / bytes).div_ceil(2);
-            let target = LAYERS.min(current + count);
-            while self.resident_expert_layers < target {
-                self.layers[self.resident_expert_layers]
-                    .moe
-                    .place(&self.gpu, None)?;
-                self.resident_expert_layers += 1;
-            }
-            if target == LAYERS {
-                self.staging = None;
+            self.growth_cooldown = 4;
+        } else if allow_growth && current < LAYERS {
+            if self.growth_cooldown > 0 {
+                self.growth_cooldown -= 1;
+            } else if headroom > remaining + 5 * bytes {
+                // macOS 固定映射页与压缩器回收均有滞后，每次最多递增两层以平滑内存波动。
+                let count = ((headroom - remaining - 4 * bytes) / bytes)
+                    .div_ceil(2)
+                    .min(2);
+                let target = LAYERS.min(current + count);
+                while self.resident_expert_layers < target {
+                    self.layers[self.resident_expert_layers]
+                        .moe
+                        .place(&self.gpu, None)?;
+                    self.resident_expert_layers += 1;
+                }
+                if target == LAYERS {
+                    self.staging = None;
+                }
             }
         }
         Ok(())
+    }
+
+    pub(crate) fn shed_under_pressure(&mut self, drop_layers: usize) -> Result<bool> {
+        ensure!(self.pending.is_none(), "当前还有未提交的验证块");
+        let mut freed = self.last_image.take().is_some();
+        if self.head.affine.is_none() || self.resident_expert_layers == 0 || drop_layers == 0 {
+            return Ok(freed);
+        }
+        if self.staging.is_none() {
+            self.staging = Some(std::rc::Rc::new(moe::Staging::new(&self.gpu, true)?));
+        }
+        let target = self.resident_expert_layers.saturating_sub(drop_layers);
+        while self.resident_expert_layers > target {
+            let i = self.resident_expert_layers - 1;
+            self.layers[i].moe.place(&self.gpu, self.staging.as_ref())?;
+            self.resident_expert_layers = i;
+            freed = true;
+        }
+        self.growth_cooldown = 6;
+        Ok(freed)
     }
 
     pub(crate) fn session(&self) -> Result<State> {

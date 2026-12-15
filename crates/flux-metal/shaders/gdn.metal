@@ -107,18 +107,36 @@ kernel void scan_state(device const float4 *qkv [[buffer(0)]],
         float4 q = qkv[t * 2048 + qk];
         float4 k = qkv[t * 2048 + qk + 512];
         float dotk[Columns], v[Columns];
-        #pragma unroll
-        for (uint j = 0; j < Columns; ++j) {
-            v[j] = ((device const float *)qkv)[t * 8192 + 4096 + column + j];
-            s[j] *= gates.x;
-            dotk[j] = dot(k, s[j]);
-        }
-        #pragma unroll
-        for (uint j = 0; j < Columns; ++j) {
-            float delta = (v[j] - simd_sum(dotk[j])) * gates.y;
-            s[j] = fma(k, delta, s[j]);
-            float y = simd_sum(dot(q, s[j]));
-            if (lane == 0) output[t * 4096 + column + j] = y;
+        if (Columns == 4) {
+            float4 v4 = qkv[t * 2048 + 1024 + column / 4];
+            #pragma unroll
+            for (uint j = 0; j < Columns; ++j) {
+                v[j] = v4[j];
+                s[j] *= gates.x;
+                dotk[j] = dot(k, s[j]);
+            }
+            float4 y4;
+            #pragma unroll
+            for (uint j = 0; j < Columns; ++j) {
+                float delta = (v[j] - simd_sum(dotk[j])) * gates.y;
+                s[j] = fma(k, delta, s[j]);
+                y4[j] = simd_sum(dot(q, s[j]));
+            }
+            if (lane == 0) ((device float4 *)output)[t * 1024 + column / 4] = y4;
+        } else {
+            #pragma unroll
+            for (uint j = 0; j < Columns; ++j) {
+                v[j] = ((device const float *)qkv)[t * 8192 + 4096 + column + j];
+                s[j] *= gates.x;
+                dotk[j] = dot(k, s[j]);
+            }
+            #pragma unroll
+            for (uint j = 0; j < Columns; ++j) {
+                float delta = (v[j] - simd_sum(dotk[j])) * gates.y;
+                s[j] = fma(k, delta, s[j]);
+                float y = simd_sum(dot(q, s[j]));
+                if (lane == 0) output[t * 4096 + column + j] = y;
+            }
         }
     }
     for (uint j = 0; j < Columns; ++j) state[(column + j) * 32 + lane] = s[j];

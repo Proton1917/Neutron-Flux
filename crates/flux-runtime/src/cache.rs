@@ -84,6 +84,35 @@ pub(crate) struct Active<'a> {
     owner: &'a PrefixCache,
 }
 
+impl Active<'_> {
+    #[cfg(target_os = "macos")]
+    pub(crate) async fn relieve_pressure(&self, model: &RefCell<Model>, job: &Job) -> Result<()> {
+        self.owner.relieve_pressure(model, job).await
+    }
+
+    pub(crate) async fn ensure_page_headroom(
+        &self,
+        model: &RefCell<Model>,
+        job: &Job,
+    ) -> Result<()> {
+        let needed = self.owner.page_bytes;
+        let available = self.owner.available_or_recover(model, job).await?;
+        if available < needed {
+            if let Ok(mut cache) = self.owner.snapshots.try_lock() {
+                cache.clear();
+            }
+            let free = self.owner.reclaim(model, job, needed).await?;
+            anyhow::ensure!(
+                free >= needed,
+                "解码扩展 KV 缓存需要 {} MiB，当前可用 {} MiB",
+                needed >> 20,
+                free >> 20
+            );
+        }
+        Ok(())
+    }
+}
+
 impl Drop for Active<'_> {
     fn drop(&mut self) {
         self.owner.reserved.update(|bytes| bytes - self.reservation);
@@ -161,16 +190,54 @@ impl PrefixCache {
         let memory = Memory::read()?;
         #[cfg(target_os = "macos")]
         anyhow::ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
-        Ok(memory.headroom().min(
-            self.limit
-                .saturating_sub(model.borrow().info().allocated_bytes),
-        ))
+        let allocated = model.borrow().info().allocated_bytes;
+        // 空闲时 Metal 会暂时归还已映射的文件页；重新计算时这些页会再次固定，先扣除估算的未固定权重。
+        let headroom = memory.headroom();
+        #[cfg(target_os = "macos")]
+        let headroom = headroom.saturating_sub(allocated.saturating_sub(memory.wired));
+        Ok(headroom.min(self.limit.saturating_sub(allocated)))
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn wait_pressure_green(model: &RefCell<Model>, job: &Job) -> Result<()> {
+        model.borrow_mut().shed_under_pressure(4)?;
+        for attempt in 0..10 {
+            job.check()?;
+            if Memory::pressure_level()? == 1 {
+                return Ok(());
+            }
+            if attempt == 5 {
+                model.borrow_mut().shed_under_pressure(4)?;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        anyhow::ensure!(
+            Memory::pressure_level()? == 1,
+            "系统内存压力升高，当前生成已停止"
+        );
+        Ok(())
+    }
+
+    async fn available_or_recover(&self, model: &RefCell<Model>, _job: &Job) -> Result<usize> {
+        #[cfg(target_os = "macos")]
+        if Memory::pressure_level()? != 1 {
+            self.relieve_pressure(model, _job).await?;
+        }
+        self.available(model)
+    }
+
+    #[cfg(target_os = "macos")]
+    async fn relieve_pressure(&self, model: &RefCell<Model>, job: &Job) -> Result<()> {
+        if let Ok(mut cache) = self.snapshots.try_lock() {
+            cache.clear();
+        }
+        Self::wait_pressure_green(model, job).await
     }
 
     async fn reclaim(&self, model: &RefCell<Model>, job: &Job, needed: usize) -> Result<usize> {
         // GPU 命令结束、Metal 释放缓冲区和系统归还固定页是三个时点。
         // 先等待上一批页面归还，再按实际缺口缩减常驻权重。
-        let mut available = self.available(model)?;
+        let mut available = self.available_or_recover(model, job).await?;
         for _attempt in 0..20 {
             if available >= needed {
                 break;
@@ -183,7 +250,7 @@ impl PrefixCache {
                     .balance_memory(available, needed, false)?;
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
-            available = self.available(model)?;
+            available = self.available_or_recover(model, job).await?;
         }
         Ok(available)
     }
@@ -215,7 +282,13 @@ impl PrefixCache {
             cache.push_back(snapshot);
         }
         let cached = hit.map_or(0, |_| cache.back().unwrap().tokens.len());
-        let total_pages = (tokens.len() + job.request.max_tokens).div_ceil(self.page_tokens);
+        // 省略输出上限时默认按 65536 上限生成，但 KV 页按需分配，准入先预留 8192 token 避免挤压前缀缓存。
+        let planned_output = if job.request.clamp_max_tokens {
+            job.request.max_tokens.min(8192)
+        } else {
+            job.request.max_tokens
+        };
+        let total_pages = (tokens.len() + planned_output).div_ceil(self.page_tokens);
         // 尾页发生写时复制，完整共享页已经计入 Metal 的实际分配量。
         let pages = total_pages - cached / self.page_tokens;
         // 服务空闲时 Metal 可以暂时归还映射页。下一批会重新固定这些页，
@@ -236,6 +309,14 @@ impl PrefixCache {
                 None => (model.borrow().new_session()?, Scores::Dense(Vec::new())),
             };
             let additional = self.reserved.get() + pages * self.page_bytes;
+            #[cfg(target_os = "macos")]
+            if Memory::pressure_level()? != 1 {
+                let keep = cached != 0;
+                while cache.len() > usize::from(keep) {
+                    cache.pop_front();
+                }
+                Self::wait_pressure_green(model, job).await?;
+            }
             let mut available = self.available(model)?;
             while cache.len() > usize::from(cached != 0) && available < additional {
                 cache.pop_front();
@@ -285,6 +366,11 @@ impl PrefixCache {
             let remaining = (tokens.len() / self.page_tokens - offset / self.page_tokens)
                 * self.page_bytes
                 + self.reserved.get();
+            #[cfg(target_os = "macos")]
+            if Memory::pressure_level()? != 1 {
+                cache.clear();
+                Self::wait_pressure_green(model, job).await?;
+            }
             let mut available = self.available(model)?;
             while !cache.is_empty() && available < remaining {
                 cache.pop_front();

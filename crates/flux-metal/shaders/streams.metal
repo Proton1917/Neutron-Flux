@@ -71,6 +71,91 @@ kernel void hc_residual_rms(device float4 *x [[buffer(0)]],
     normalize_branch(a, b, weight, output, branch, tid, lane, sg, scratch);
 }
 
+// 预填充时在归一化寄存器内顺带完成四路注入门的分枝点积，避免后续重读整张 8192 维归一化激活。
+inline void normalize_branch_inject(float4 a, float4 b, device const bfloat4 *weight,
+                                    device float4 *output, device const uint *inj_words,
+                                    device const bfloat *inj_scales, device const bfloat *inj_biases,
+                                    device float4 *partials, uint branch, uint tid, uint lane,
+                                    uint sg, threadgroup float *scratch, threadgroup float4 *p_scratch) {
+    uint base = branch * 512 + tid * 2;
+    uint w = (branch % 4) * 512 + tid * 2;
+    float sum = streams::reduce_sum(dot(a, a) + dot(b, b), scratch, lane, sg);
+    float inv = rsqrt(sum * (1.0f / 2048.0f) + 1e-6f);
+    float4 na = a * inv * (1.0f + float4(weight[w]));
+    float4 nb = b * inv * (1.0f + float4(weight[w + 1]));
+    output[base] = na;
+    output[base + 1] = nb;
+    float4 ev = float4(na.xz, nb.xz);
+    float4 od = float4(na.yw, nb.yw) * (1.0f / 16.0f);
+    float total = dot(na + nb, float4(1));
+    uint b_id = branch % 4;
+    float4 acc;
+    #pragma unroll
+    for (uint c = 0; c < 4; ++c) {
+        uint wi = c * 1024 + b_id * 256 + tid;
+        uint q = inj_words[wi];
+        float4 lo = float4(as_type<uchar4>(q & 0x0f0f0f0fu));
+        float4 hi = float4(as_type<uchar4>(q & 0xf0f0f0f0u));
+        float d = dot(lo, ev) + dot(hi, od);
+        acc[c] = fma(float(inj_scales[wi / 8]), d, float(inj_biases[wi / 8]) * total);
+    }
+    float4 sums = streams::reduce_sum(acc, p_scratch, lane, sg);
+    if (tid == 0) partials[branch] = sums;
+}
+
+kernel void hc_rms_inject(device const float4 *input [[buffer(0)]],
+                          device const bfloat4 *weight [[buffer(1)]],
+                          device float4 *output [[buffer(2)]],
+                          device const uint *inj_words [[buffer(3)]],
+                          device const bfloat *inj_scales [[buffer(4)]],
+                          device const bfloat *inj_biases [[buffer(5)]],
+                          device float4 *partials [[buffer(6)]],
+                          uint branch [[threadgroup_position_in_grid]],
+                          uint tid [[thread_position_in_threadgroup]],
+                          uint lane [[thread_index_in_simdgroup]],
+                          uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    threadgroup float4 p_scratch[8];
+    uint base = branch * 512 + tid * 2;
+    normalize_branch_inject(input[base], input[base + 1], weight, output, inj_words, inj_scales,
+                            inj_biases, partials, branch, tid, lane, sg, scratch, p_scratch);
+}
+
+kernel void hc_residual_rms_inject(device float4 *x [[buffer(0)]],
+                                   device const bfloat4 *weight [[buffer(1)]],
+                                   device float4 *output [[buffer(2)]],
+                                   device const float4 *block [[buffer(3)]],
+                                   device const float *gate [[buffer(4)]],
+                                   device const uint *inj_words [[buffer(5)]],
+                                   device const bfloat *inj_scales [[buffer(6)]],
+                                   device const bfloat *inj_biases [[buffer(7)]],
+                                   device float4 *partials [[buffer(8)]],
+                                   uint branch [[threadgroup_position_in_grid]],
+                                   uint tid [[thread_position_in_threadgroup]],
+                                   uint lane [[thread_index_in_simdgroup]],
+                                   uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float scratch[8];
+    threadgroup float4 p_scratch[8];
+    uint base = branch * 512 + tid * 2;
+    uint j = (branch / 4) * 512 + tid * 2;
+    float gain = 2.0f * (1.0f / (1.0f + exp(-gate[branch] * .25f)));
+    float4 a = fma(block[j], gain, x[base]);
+    float4 b = fma(block[j + 1], gain, x[base + 1]);
+    x[base] = a;
+    x[base + 1] = b;
+    normalize_branch_inject(a, b, weight, output, inj_words, inj_scales, inj_biases,
+                            partials, branch, tid, lane, sg, scratch, p_scratch);
+}
+
+kernel void hc_gain_sum(device const float4 *partials [[buffer(0)]],
+                        device float4 *gains [[buffer(1)]],
+                        constant uint &rows [[buffer(2)]],
+                        uint row [[thread_position_in_grid]]) {
+    if (row >= rows) return;
+    uint base = row * 4;
+    gains[row] = partials[base] + partials[base + 1] + partials[base + 2] + partials[base + 3];
+}
+
 kernel void hc_silu(device float4 *x [[buffer(0)]], uint i [[thread_position_in_grid]]) {
     float4 a = x[i] * .25f;
     x[i] = a * streams::sigmoid(a);

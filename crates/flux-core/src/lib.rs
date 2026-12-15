@@ -49,6 +49,8 @@ pub struct GenerateRequest {
     pub reasoning_effort: Option<String>,
     pub preserve_thinking: bool,
     pub max_tokens: usize,
+    /// 调用方未显式指定输出上限时，按剩余上下文窗口自动裁剪默认上限。
+    pub clamp_max_tokens: bool,
     pub sampling: Sampling,
 }
 
@@ -63,7 +65,8 @@ impl Default for GenerateRequest {
             thinking: false,
             reasoning_effort: None,
             preserve_thinking: false,
-            max_tokens: 1024,
+            max_tokens: 65_536,
+            clamp_max_tokens: false,
             sampling: Sampling::default(),
         }
     }
