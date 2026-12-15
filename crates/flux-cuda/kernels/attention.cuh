@@ -12,47 +12,54 @@ __device__ __forceinline__ float rotary(const Params *p, float x, float mate, in
     return x * c + (col < 32 ? -mate : mate) * s;
 }
 
-// MTP 将当前位置的隐藏状态与下一个词配对，shift 将它映射回前一个 KV 位置。
-__global__ void prepare_kv(const Params *p, int layer, int shift, float *q, const float *k,
-                           const float *v, const bf16 *qw, const bf16 *kw) {
+// 融合 prepare_kv 与 prepare_index，每全注意力层省去一次内核启动。
+__global__ void prepare_kv_index(const Params *p, int layer, int shift, float *q, const float *k,
+                                 const float *v, float *qk, const bf16 *qw, const bf16 *kw,
+                                 const bf16 *iq) {
+    pdl_wait();
     int head = blockIdx.x;
     int row = blockIdx.y;
     int pos = p->position + shift + row;
     int col = threadIdx.x;
-    bool query = head < 16;
-    int base = query ? row * Width + head * 512 : row * 512 + (head - 16) * 256;
-    const float *x = query ? q + base : k + base;
-    const bf16 *weight = query ? qw : kw;
-    float a = x[col];
-    float b = x[col ^ 32];
-    float r = rsqrtf(reduce(a * a) / 256.f + 1e-6f);
-    float y =
-        rotary(p, a * r * (1.f + float(weight[col])), b * r * (1.f + float(weight[col ^ 32])), pos, col);
-    if (query) {
-        q[base + col] = y;
-    } else {
-        auto &page = p->page(layer, pos);
-        int i = (head - 16) * 256 + col;
-        page.k[pos % PageTokens][i] = bf16(y);
-        page.v[pos % PageTokens][i] = bf16(v[base + col]);
-    }
-}
-
-__global__ void prepare_index(const Params *p, int layer, int shift, float *qk, const bf16 *qw) {
-    int row = blockIdx.y;
-    int pos = p->position + shift + row;
-    int col = threadIdx.x;
-    float *src = qk + row * 640 + blockIdx.x * 128;
-    if (blockIdx.x == 4) {
-        p->page(layer, pos).raw[pos % PageTokens][col] = src[col];
+    if (head < 18) {
+        bool query = head < 16;
+        int base = query ? row * Width + head * 512 : row * 512 + (head - 16) * 256;
+        const float *x = query ? q + base : k + base;
+        const bf16 *weight = query ? qw : kw;
+        float a = x[col];
+        float b = x[col ^ 32];
+        float r = rsqrtf(reduce(a * a) / 256.f + 1e-6f);
+        float y = rotary(p, a * r * (1.f + float(weight[col])), b * r * (1.f + float(weight[col ^ 32])),
+                         pos, col);
+        if (query) {
+            q[base + col] = y;
+        } else {
+            auto &page = p->page(layer, pos);
+            int i = (head - 16) * 256 + col;
+            page.k[pos % PageTokens][i] = bf16(y);
+            page.v[pos % PageTokens][i] = bf16(v[base + col]);
+        }
+        pdl_signal();
         return;
     }
-    float a = src[col], b = src[col ^ 32];
+    int ih = head - 18;
+    float *src = qk + row * 640 + ih * 128;
+    if (ih == 4) {
+        if (col < 128)
+            p->page(layer, pos).raw[pos % PageTokens][col] = src[col];
+        pdl_signal();
+        return;
+    }
+    float a = col < 128 ? src[col] : 0.f;
+    float b = col < 128 ? src[col ^ 32] : 0.f;
     float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
-    src[col] = rotary(p, a * r * (1.f + float(qw[col])), b * r * (1.f + float(qw[col ^ 32])), pos, col);
+    if (col < 128)
+        src[col] = rotary(p, a * r * (1.f + float(iq[col])), b * r * (1.f + float(iq[col ^ 32])), pos, col);
+    pdl_signal();
 }
 
 __global__ void compress_index(const Params *p, int layer, int shift, const bf16 *weight) {
+    pdl_wait();
     int pos = p->position + shift + blockIdx.x;
     if ((pos & 3) != 3)
         return;
@@ -68,10 +75,12 @@ __global__ void compress_index(const Params *p, int layer, int shift, const bf16
     float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
     page.compact[first / 4][col] = bf16(rotary(p, a * r * (1.f + float(weight[col])),
                                                b * r * (1.f + float(weight[col ^ 32])), pos - 3, col));
+    pdl_signal();
 }
 
 __global__ void index_scores(const Params *p, int layer, int shift, const float *qk, float *scores,
                              int pitch) {
+    pdl_wait();
     int row = blockIdx.y;
     int groups = (p->position + shift + row + 1) / 4;
     if (groups <= MaxGroups)
@@ -91,10 +100,12 @@ __global__ void index_scores(const Params *p, int layer, int shift, const float 
         if (lane == 0)
             scores[row * pitch + g] = total;
     }
+    pdl_signal();
 }
 
 // QSA 分数非负。按最高有效字节逐次缩小第 512 名的范围，保留完整的 FP32 比较精度。
 __global__ void select_groups(const Params *p, int shift, const float *scores, int pitch, u32 *selected) {
+    pdl_wait();
     int row = blockIdx.x;
     int groups = (p->position + shift + row + 1) / 4;
     if (groups <= MaxGroups)
@@ -151,6 +162,7 @@ __global__ void select_groups(const Params *p, int shift, const float *scores, i
         if (higher + min(equal, rank) == MaxGroups)
             break;
     }
+    pdl_signal();
 }
 
 __device__ __forceinline__ int source_token(const u32 *selection, int visible, int i) {
@@ -161,9 +173,9 @@ __device__ __forceinline__ int source_token(const u32 *selection, int visible, i
     return (visible & ~3) + i - 2048;
 }
 
-constexpr int Tile = 64;
+constexpr int Tile = 32;
 constexpr int Parts = (MaxGroups * 4 + 3 + Tile - 1) / Tile;
-constexpr int PartSize = 258;
+constexpr int PartSize = 260;
 
 template <bool Split>
 __global__ void attention(const Params *p, int layer, int shift, const float *query, const u32 *groups,
@@ -242,9 +254,11 @@ __global__ void attention(const Params *p, int layer, int shift, const float *qu
     }
 }
 
-// 先按每个分片的局部最大值归一化，再以全局最大值合并，保留完整的 Softmax 分母。
+// 先按每个分片的局部最大值归一化，再以全局最大值合并；短批次直接打包进 xp/gsum 供 o_proj 使用。
+template <bool PackX>
 __global__ void merge_attention(const Params *p, int shift, const float *query, const float *shards,
-                                float *out) {
+                                float *out, uint4 *xp, float4 *gsum) {
+    pdl_wait();
     int row = blockIdx.y;
     int head = blockIdx.x;
     int visible = p->position + shift + row + 1;
@@ -263,7 +277,197 @@ __global__ void merge_attention(const Params *p, int shift, const float *query, 
     float y = 0;
     for (int i = 0; i < parts; ++i)
         y = fmaf(data[i * PartSize + t], scales[i], y);
-    out[row * 4096 + head * 256 + t] = (y / denom) * sigmoid(query[row * Width + head * 512 + 256 + t]);
+    float val = (y / denom) * sigmoid(query[row * Width + head * 512 + 256 + t]);
+    if constexpr (PackX) {
+        __shared__ float s_out[256];
+        s_out[t] = val;
+        __syncthreads();
+        if (t < 64) {
+            int g_local = t >> 4;
+            int s = (t >> 2) & 3;
+            int tid4 = t & 3;
+            int k0 = g_local * 64 + s * 16 + tid4 * 2;
+            float2 v0 = make_float2(s_out[k0], s_out[k0 + 1]);
+            float2 v1 = make_float2(s_out[k0 + 8], s_out[k0 + 9]);
+            int g = head * 4 + g_local;
+            xp[(g * 4 + s) * 32 + row * 4 + tid4] = split_f16_pair(v0, v1);
+            float ls = (v0.x + v0.y) + (v1.x + v1.y);
+            ls += __shfl_xor_sync(0xffffffff, ls, 1);
+            ls += __shfl_xor_sync(0xffffffff, ls, 2);
+            if (tid4 == 0)
+                reinterpret_cast<float *>(gsum + g * 8 + row)[s] = ls;
+        }
+    } else {
+        out[row * 4096 + head * 256 + t] = val;
+    }
+    pdl_signal();
+}
+
+// 4-warp GQA-8 Tensor Core BF16 解码注意力（Tile=32，128-bit 协作载入 K/V，4 warp 分担 QK 与 PV）。
+__global__ void attention_gqa_tc(const Params *p, int layer, int shift, const float * __restrict__ query,
+                                 const u32 * __restrict__ groups, float * __restrict__ out) {
+    pdl_wait();
+    int kv_head = blockIdx.x;
+    int row = blockIdx.y;
+    int part = blockIdx.z;
+    int visible = p->position + shift + row + 1;
+    int total_len = min(visible / 4, MaxGroups) * 4 + visible % 4;
+    int block_first = part * Tile;
+    int block_cnt = min(Tile, total_len - block_first);
+    if (block_cnt <= 0)
+        return;
+
+    int warp = threadIdx.x >> 5; // 0..3
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    const u32 *selection = groups + row * MaxGroups;
+    int key_offset = kv_head * 256;
+
+    __shared__ int s_pos[Tile];
+    if (threadIdx.x < block_cnt)
+        s_pos[threadIdx.x] = source_token(selection, visible, block_first + threadIdx.x);
+    __syncthreads();
+
+    __align__(16) __shared__ bf16 skv[Tile][256 + 8];
+    for (int t = warp; t < Tile; t += 4) {
+        if (t < block_cnt) {
+            int pos = s_pos[t];
+            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(
+                p->page(layer, pos).k[pos % PageTokens] + key_offset)[lane];
+        } else {
+            reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
+        }
+    }
+    __syncthreads();
+
+    int t_half = warp >> 1;
+    int k_half = warp & 1;
+    int t0_base = t_half * 16;
+    const float *qh = query + row * Width + (kv_head * 8 + gid) * 512 + k_half * 128;
+    float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < 128; k += 16) {
+        int kk = k_half * 128 + k;
+        u32 a[4] = {
+            *reinterpret_cast<const u32 *>(&skv[t0_base + gid][kk + tid4 * 2]),
+            *reinterpret_cast<const u32 *>(&skv[t0_base + gid + 8][kk + tid4 * 2]),
+            *reinterpret_cast<const u32 *>(&skv[t0_base + gid][kk + 8 + tid4 * 2]),
+            *reinterpret_cast<const u32 *>(&skv[t0_base + gid + 8][kk + 8 + tid4 * 2]),
+        };
+        float2 v0 = *reinterpret_cast<const float2 *>(qh + k + tid4 * 2);
+        float2 v1 = *reinterpret_cast<const float2 *>(qh + k + 8 + tid4 * 2);
+        __nv_bfloat162 h0 = __float22bfloat162_rn(v0), h1 = __float22bfloat162_rn(v1);
+        float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
+        __nv_bfloat162 l0 = __float22bfloat162_rn(make_float2(v0.x - f0.x, v0.y - f0.y));
+        __nv_bfloat162 l1 = __float22bfloat162_rn(make_float2(v1.x - f1.x, v1.y - f1.y));
+        u32 bhi[2] = {*reinterpret_cast<const u32 *>(&h0), *reinterpret_cast<const u32 *>(&h1)};
+        u32 blo[2] = {*reinterpret_cast<const u32 *>(&l0), *reinterpret_cast<const u32 *>(&l1)};
+        mma_m16n8k16_bf16(sc, a, bhi, sc);
+        mma_m16n8k16_bf16(sc, a, blo, sc);
+    }
+
+    __shared__ float s_sc[2][2][8][16];
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    s_sc[t_half][k_half][c0][gid] = sc[0];
+    s_sc[t_half][k_half][c1][gid] = sc[1];
+    s_sc[t_half][k_half][c0][gid + 8] = sc[2];
+    s_sc[t_half][k_half][c1][gid + 8] = sc[3];
+    __syncthreads();
+
+    for (int t = warp; t < Tile; t += 4) {
+        if (t < block_cnt) {
+            int pos = s_pos[t];
+            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(
+                p->page(layer, pos).v[pos % PageTokens] + key_offset)[lane];
+        } else {
+            reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
+        }
+    }
+
+    __shared__ float s_peak[8], s_denom[8];
+    __align__(16) __shared__ bf16 s_phi[8][32];
+    __align__(16) __shared__ bf16 s_plo[8][32];
+    if (threadIdx.x < 64) {
+        int h = threadIdx.x >> 3;
+        int sub = threadIdx.x & 7;
+        int t0 = sub * 4;
+        auto get_sc = [&](int idx) -> float {
+            if (idx >= block_cnt)
+                return -INFINITY;
+            int th = idx >> 4, lo = idx & 15;
+            return (s_sc[th][0][h][lo] + s_sc[th][1][h][lo]) * (1.f / 16.f);
+        };
+        float w0 = get_sc(t0), w1 = get_sc(t0 + 1), w2 = get_sc(t0 + 2), w3 = get_sc(t0 + 3);
+        float pk = fmaxf(fmaxf(w0, w1), fmaxf(w2, w3));
+        pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 1));
+        pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 2));
+        pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 4));
+        w0 = expf(w0 - pk);
+        w1 = expf(w1 - pk);
+        w2 = expf(w2 - pk);
+        w3 = expf(w3 - pk);
+        float dm = (w0 + w1) + (w2 + w3);
+        dm += __shfl_xor_sync(0xffffffff, dm, 1);
+        dm += __shfl_xor_sync(0xffffffff, dm, 2);
+        dm += __shfl_xor_sync(0xffffffff, dm, 4);
+        if (sub == 0) {
+            s_peak[h] = pk;
+            s_denom[h] = dm;
+        }
+        auto split_store = [&](int idx, float v) {
+            bf16 hi = __float2bfloat16(v);
+            bf16 lo = __float2bfloat16(v - float(hi));
+            s_phi[h][idx] = hi;
+            s_plo[h][idx] = lo;
+        };
+        split_store(t0, w0);
+        split_store(t0 + 1, w1);
+        split_store(t0 + 2, w2);
+        split_store(t0 + 3, w3);
+    }
+    __syncthreads();
+
+    for (int tile = 0; tile < 4; ++tile) {
+        int d0 = warp * 64 + tile * 16;
+        float acc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int tk = 0; tk < Tile; tk += 16) {
+            auto load_vt = [&](int dm, int t_off) -> u32 {
+                __nv_bfloat162 pair = __halves2bfloat162(skv[t_off][dm], skv[t_off + 1][dm]);
+                return *reinterpret_cast<const u32 *>(&pair);
+            };
+            u32 a[4] = {
+                load_vt(d0 + gid, tk + tid4 * 2),
+                load_vt(d0 + gid + 8, tk + tid4 * 2),
+                load_vt(d0 + gid, tk + 8 + tid4 * 2),
+                load_vt(d0 + gid + 8, tk + 8 + tid4 * 2),
+            };
+            u32 bhi[2] = {
+                *reinterpret_cast<const u32 *>(&s_phi[gid][tk + tid4 * 2]),
+                *reinterpret_cast<const u32 *>(&s_phi[gid][tk + 8 + tid4 * 2]),
+            };
+            u32 blo[2] = {
+                *reinterpret_cast<const u32 *>(&s_plo[gid][tk + tid4 * 2]),
+                *reinterpret_cast<const u32 *>(&s_plo[gid][tk + 8 + tid4 * 2]),
+            };
+            mma_m16n8k16_bf16(acc, a, bhi, acc);
+            mma_m16n8k16_bf16(acc, a, blo, acc);
+        }
+        int base0 = ((row * 16 + kv_head * 8 + c0) * Parts + part) * PartSize;
+        int base1 = ((row * 16 + kv_head * 8 + c1) * Parts + part) * PartSize;
+        out[base0 + d0 + gid] = acc[0];
+        out[base0 + d0 + gid + 8] = acc[2];
+        out[base1 + d0 + gid] = acc[1];
+        out[base1 + d0 + gid + 8] = acc[3];
+    }
+    if (threadIdx.x < 8) {
+        int h = threadIdx.x;
+        int base = ((row * 16 + kv_head * 8 + h) * Parts + part) * PartSize;
+        out[base + 256] = s_peak[h];
+        out[base + 257] = s_denom[h];
+    }
+    pdl_signal();
 }
 
 struct Attention {
@@ -277,30 +481,40 @@ struct Attention {
           kw(w.param(s + ".k_norm.weight", {256})), iq(w.param(s + ".indexer.q_layernorm.weight", {128})),
           ik(w.param(s + ".indexer.k_layernorm.weight", {128})) {}
 
-    void run(Device &gpu, const Params *p, int layer, int shift, int n, int end, const float *x, float *y,
+    bool run(Device &gpu, const Params *p, int layer, int shift, int n, int end, const float *x, float *y,
              float *query, float *key, float *value, float *qk, float *context, float *scores,
-             u32 *selection, float *partial) const {
-        projections(gpu, x, n, {q, query}, {k, key}, {v, value}, {index, qk});
-        prepare_kv<<<dim3(18, n), 256, 0, gpu.stream>>>(p, layer, shift, query, key, value, qw, kw);
-        prepare_index<<<dim3(5, n), 128, 0, gpu.stream>>>(p, layer, shift, qk, iq);
-        compress_index<<<n, 128, 0, gpu.stream>>>(p, layer, shift, ik);
+             u32 *selection, float *partial, float *split_part, uint4 *xp, float4 *gsum,
+             bool x_ready = false, bool allow_split8 = false) const {
+        projections(gpu, x, n, xp, gsum, x_ready, {q, query}, {k, key}, {v, value}, {index, qk});
+        launch_pdl(dim3(23, n), 256, gpu.stream, prepare_kv_index, p, layer, shift, query,
+                   (const float *)key, (const float *)value, qk, qw, kw, iq);
+        launch_pdl(n, 128, gpu.stream, compress_index, p, layer, shift, ik);
         if (!y)
-            return;
+            return false;
         if (end / 4 > MaxGroups) {
             int pitch = end / 4;
-            index_scores<<<dim3(std::min((pitch + 7) / 8, 256), n), 256, 0, gpu.stream>>>(
-                p, layer, shift, qk, scores, pitch);
-            select_groups<<<n, 256, 0, gpu.stream>>>(p, shift, scores, pitch, selection);
+            launch_pdl(dim3(std::min((pitch + 7) / 8, 256), n), 256, gpu.stream, index_scores, p, layer,
+                       shift, (const float *)qk, scores, pitch);
+            launch_pdl(n, 256, gpu.stream, select_groups, p, shift, (const float *)scores, pitch,
+                       selection);
         }
         if (n <= DraftWidth) {
-            attention<true>
-                <<<dim3(16, n, Parts), 256, 0, gpu.stream>>>(p, layer, shift, query, selection, partial);
-            merge_attention<<<dim3(16, n), 256, 0, gpu.stream>>>(p, shift, query, partial, context);
+            launch_pdl(dim3(2, n, Parts), 128, gpu.stream, attention_gqa_tc, p, layer, shift,
+                       (const float *)query, (const u32 *)selection, partial);
+            if (allow_split8 && output.pw) {
+                launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<true>, p, shift,
+                           (const float *)query, (const float *)partial, context, xp, gsum);
+                linear_out_split8(gpu, output, context, split_part, xp, gsum, n, true);
+                return true;
+            }
+            launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<false>, p, shift,
+                       (const float *)query, (const float *)partial, context, xp, gsum);
         } else {
             attention<false>
                 <<<dim3(16, n), 256, 0, gpu.stream>>>(p, layer, shift, query, selection, context);
         }
-        linear(gpu, output, context, y, n);
+        linear(gpu, output, context, y, n, xp, gsum);
+        return false;
     }
 };
 }

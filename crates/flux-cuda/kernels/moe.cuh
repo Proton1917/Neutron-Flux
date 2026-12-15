@@ -3,30 +3,59 @@
 #include <cub/block/block_scan.cuh>
 
 namespace flux {
-__global__ void top_experts(const float *logits, u32 *ids, float *weights) {
-    int row = blockIdx.x;
-    int i = threadIdx.x;
-    float value = logits[row * 256 + i];
-    float peak = 0, denom = 0;
+__global__ void top_experts(const float *logits, u32 *ids, float *weights, int n) {
+    int row = blockIdx.x * 4 + (threadIdx.x >> 5);
+    if (row >= n)
+        return;
+    int lane = threadIdx.x & 31;
+    const float *src = logits + row * 256;
+    float vals[8];
+    float cur_v = -INFINITY;
+    u32 cur_id = UINT32_MAX;
+    int cur_j = 0;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        int id = j * 32 + lane;
+        float v = src[id];
+        vals[j] = v;
+        if (v > cur_v || (v == cur_v && u32(id) < cur_id)) {
+            cur_v = v;
+            cur_id = u32(id);
+            cur_j = j;
+        }
+    }
+    float peak = 0.f, denom = 0.f;
     float probs[8];
 #pragma unroll
-    for (int k = 0; k < 8; k++) {
-        auto pick = best({value, u32(i)});
+    for (int k = 0; k < 8; ++k) {
+        float best_v = warp_max(cur_v);
+        u32 best_id = __reduce_min_sync(0xffffffff, cur_v == best_v ? cur_id : UINT32_MAX);
         if (k == 0)
-            peak = pick.score;
-        if (i == 0)
-            ids[row * 8 + k] = pick.token;
-        if (i == pick.token)
-            value = -INFINITY;
-        probs[k] = expf(pick.score - peak);
+            peak = best_v;
+        if (!lane)
+            ids[row * 8 + k] = best_id;
+        probs[k] = expf(best_v - peak);
         denom += probs[k];
-        __syncthreads();
+        if (cur_id == best_id) {
+            vals[cur_j] = -INFINITY;
+            cur_v = -INFINITY;
+            cur_id = UINT32_MAX;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                int id = j * 32 + lane;
+                float v = vals[j];
+                if (v > cur_v || (v == cur_v && u32(id) < cur_id)) {
+                    cur_v = v;
+                    cur_id = u32(id);
+                    cur_j = j;
+                }
+            }
+        }
     }
-    if (i < 8)
-        weights[row * 8 + i] = probs[i] / denom;
+    if (lane < 8)
+        weights[row * 8 + lane] = probs[lane] / denom;
 }
 
-// 小批量将每个词的共享专家放在第九个槽位，与路由专家同时投影。
 __global__ void expert_router(Matrix router, Matrix shared, const float *x, float *logits,
                               float *weights) {
     int row = blockIdx.y;
@@ -43,67 +72,6 @@ __global__ void expert_router(Matrix router, Matrix shared, const float *x, floa
     }
 }
 
-template <int SharedBits>
-__global__ void routed_up(Matrix gate, Matrix up, Matrix gate_s, Matrix up_s, const float *x,
-                          const u32 *ids, float *inner, float *shared) {
-    int token = blockIdx.y / 9;
-    int rank = blockIdx.y % 9;
-    int column = blockIdx.x * 8 + threadIdx.x / 32;
-    auto *input = x + token * Hidden;
-    if (rank == 8) {
-        float a = dot<SharedBits>(gate_s, column, input);
-        float b = dot<SharedBits>(up_s, column, input);
-        if (!(threadIdx.x & 31))
-            shared[token * 512 + column] = silu(a) * b;
-    } else {
-        int slot = token * 8 + rank;
-        int row = ids[slot] * 512 + column;
-        float a = 0, b = 0;
-        int lane = threadIdx.x & 31;
-        // 同一条输入向量同时参与 Gate 和 Up，两个累加器保持各自的归约顺序。
-        for (int col = lane * 8; col < Hidden; col += 256) {
-            int i = row * Hidden + col;
-            u32 left = gate.packed[i / 8], right = up.packed[i / 8];
-            float gs = float(gate.scale[i / 64]), gb = float(gate.bias[i / 64]);
-            float us = float(up.scale[i / 64]), ub = float(up.bias[i / 64]);
-#pragma unroll
-            for (int j = 0; j < 8; j += 4) {
-                float4 data = *reinterpret_cast<const float4 *>(input + col + j);
-                float values[4] = {data.x, data.y, data.z, data.w};
-#pragma unroll
-                for (int d = 0; d < 4; d++) {
-                    int shift = (j + d) * 4;
-                    a = fmaf(fmaf(float((left >> shift) & 15), gs, gb), values[d], a);
-                    b = fmaf(fmaf(float((right >> shift) & 15), us, ub), values[d], b);
-                }
-            }
-        }
-        a = warp_sum(a);
-        b = warp_sum(b);
-        if (!(threadIdx.x & 31))
-            inner[slot * 512 + column] = silu(a) * b;
-    }
-}
-
-template <int SharedBits>
-__global__ void routed_down(Matrix w, Matrix down_s, const float *x, const float *shared, const u32 *ids,
-                            float *out, float *y) {
-    int token = blockIdx.y / 9;
-    int rank = blockIdx.y % 9;
-    int column = blockIdx.x * 8 + threadIdx.x / 32;
-    if (rank == 8) {
-        float v = dot<SharedBits>(down_s, column, shared + token * 512);
-        if (!(threadIdx.x & 31))
-            y[token * Hidden + column] = v;
-    } else {
-        int slot = token * 8 + rank;
-        float v = dot<4>(w, ids[slot] * Hidden + column, x + slot * 512);
-        if (!(threadIdx.x & 31))
-            out[slot * Hidden + column] = v;
-    }
-}
-
-// 每个 token 选出的八个专家各异，同一专家的槽位数至多等于批大小。
 struct ExpertTile {
     int expert, offset, count;
 };
@@ -136,66 +104,726 @@ __global__ void make_tiles(int n, Groups groups) {
         *groups.length = first + tiles;
 }
 
-// 按专家把八个槽位放在一起，同一份 4 位权重只解包一次。
-template <bool Up>
-__global__ void grouped(Matrix left, Matrix right, const float *x, Groups groups, float *out) {
-    if (blockIdx.y >= *groups.length)
-        return;
-    ExpertTile tile = groups.tiles[blockIdx.y];
-    int lane = threadIdx.x & 31;
-    int warp = threadIdx.x / 32;
-    int col = blockIdx.x * 8 + warp;
-    constexpr int K = Up ? Hidden : 512;
-    constexpr int O = Up ? 512 : Hidden;
-    int base = (tile.expert * O + col) * K;
-    int slot = warp < tile.count ? groups.slots[tile.offset + warp] : 0;
-    const float *src = x + (Up ? slot / 8 : slot) * K;
-    __shared__ float values[8][8][32];
-    float a[8] = {}, b[8] = {};
-    for (int k = 0; k < K; k += 256) {
-        int at = base + k + lane * 8;
-        u32 word = left.packed[at / 8];
-        float scale = float(left.scale[at / 64]), bias = float(left.bias[at / 64]);
-        u32 up_word = 0;
-        float up_scale = 0, up_bias = 0;
-        if constexpr (Up) {
-            up_word = right.packed[at / 8];
-            up_scale = float(right.scale[at / 64]);
-            up_bias = float(right.bias[at / 64]);
+__global__ void group_small_experts(const u32 *ids, int n, Groups groups) {
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ u32 s_ids[DraftWidth * 8];
+    int t = threadIdx.x;
+    int total = n * 8;
+    if (t < total)
+        s_ids[t] = ids[t];
+    __syncthreads();
+    uint64_t mask = 0;
+    for (int s = 0; s < total; ++s) {
+        if (s_ids[s] == u32(t))
+            mask |= 1ULL << s;
+    }
+    int count = __popcll(mask);
+    int tile_idx = 0;
+    Scan(tmp).ExclusiveSum(count > 0 ? 1 : 0, tile_idx);
+    if (count > 0) {
+        int off = tile_idx * DraftWidth;
+        int idx = 0;
+        while (mask) {
+            int s = __ffsll(mask) - 1;
+            groups.slots[off + idx++] = u32(s);
+            mask &= mask - 1;
         }
-        float4 lo = *reinterpret_cast<const float4 *>(src + k + lane * 8);
-        float4 hi = *reinterpret_cast<const float4 *>(src + k + lane * 8 + 4);
-        __syncthreads();
-        values[warp][0][lane] = lo.x;
-        values[warp][1][lane] = lo.y;
-        values[warp][2][lane] = lo.z;
-        values[warp][3][lane] = lo.w;
-        values[warp][4][lane] = hi.x;
-        values[warp][5][lane] = hi.y;
-        values[warp][6][lane] = hi.z;
-        values[warp][7][lane] = hi.w;
-        __syncthreads();
+        groups.tiles[tile_idx] = {t, off, count};
+    }
+    if (t == 255)
+        *groups.length = tile_idx + (count > 0 ? 1 : 0);
+}
+
+// 8-bit G64 Split-K m16n8k16（Splits=8, Warps=4 每 warp 恰好 1 组无循环，1.54us）。
+template <int Splits, int Warps>
+__global__ void router_shared_splitk(Matrix router, Matrix shared_gate, const uint4 * __restrict__ xp,
+                                     const float4 * __restrict__ gsum, float * __restrict__ partial,
+                                     int n) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int tile = blockIdx.x;
+    int split = blockIdx.y;
+    constexpr int k_groups = Hidden >> 6; // 32
+    constexpr int g_per = k_groups / Splits;
+    int g0 = split * g_per;
+    int g1 = g0 + g_per;
+    bool is_shared = tile == 16;
+    const Matrix &m = is_shared ? shared_gate : router;
+    int tile_m = is_shared ? 0 : tile;
+    const uint4 *w_tile = m.pw + size_t(tile_m) * k_groups * 64;
+    const uint2 *sb_tile = m.psb + size_t(tile_m) * k_groups * 8;
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    pdl_wait();
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int g = g0 + warp; g < g1; g += Warps) {
+        k16_group_accum<8>(w_tile, sb_tile, xp, gsum, g, lane, gid, c0, c1, n, d);
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float smem[Warps][32][4];
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float g = fmaf(float((word >> (4 * i)) & 15), scale, bias);
-            float u = fmaf(float((up_word >> (4 * i)) & 15), up_scale, up_bias);
+        for (int i = 0; i < 4; ++i)
+            smem[warp][lane][i] = d[i];
+        __syncthreads();
+        if (warp != 0)
+            return;
 #pragma unroll
-            for (int r = 0; r < 8; r++) {
-                float v = values[r][i][lane];
-                a[r] = fmaf(g, v, a[r]);
-                if constexpr (Up)
-                    b[r] = fmaf(u, v, b[r]);
+        for (int w = 1; w < Warps; ++w)
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                d[i] += smem[w][lane][i];
+    }
+    float *dst = partial + size_t(split) * n * 260;
+    if (is_shared) {
+        if (gid == 0) {
+            if (c0 < n)
+                dst[c0 * 260 + 256] = d[0];
+            if (c1 < n)
+                dst[c1 * 260 + 256] = d[1];
+        }
+    } else {
+        int r_lo = tile * 16 + gid, r_hi = r_lo + 8;
+        if (c0 < n) {
+            dst[c0 * 260 + r_lo] = d[0];
+            dst[c0 * 260 + r_hi] = d[2];
+        }
+        if (c1 < n) {
+            dst[c1 * 260 + r_lo] = d[1];
+            dst[c1 * 260 + r_hi] = d[3];
+        }
+    }
+    pdl_signal();
+}
+
+// 单块零栈帧融合：归约路由 Split-K + 共享专家门控 + Top-8 Softmax + 64-bit 掩码专家去重分片。
+template <int Splits>
+__global__ void top_experts_group_splitk(const float * __restrict__ partial, u32 * __restrict__ ids,
+                                         float * __restrict__ weights, float * __restrict__ gate_weight,
+                                         Groups groups, int n) {
+    pdl_wait();
+    using Scan = cub::BlockScan<int, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ u32 s_ids[DraftWidth * 8];
+    __shared__ float s_probs[DraftWidth][8];
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    if (warp < n) {
+        float vals[8];
+        float cur_v = -INFINITY;
+        u32 cur_id = UINT32_MAX;
+#pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int id = j * 32 + lane;
+            float v = 0.f;
+#pragma unroll
+            for (int sp = 0; sp < Splits; ++sp)
+                v += partial[(sp * n + warp) * 260 + id];
+            vals[j] = v;
+            if (v > cur_v || (v == cur_v && u32(id) < cur_id)) {
+                cur_v = v;
+                cur_id = u32(id);
             }
         }
-    }
+        float peak = 0.f, denom = 0.f;
 #pragma unroll
-    for (int r = 0; r < 8; r++) {
-        float value = warp_sum(a[r]);
-        if constexpr (Up)
-            value = silu(value) * warp_sum(b[r]);
-        if (!lane && r < tile.count)
-            out[groups.slots[tile.offset + r] * O + col] = value;
+        for (int k = 0; k < 8; ++k) {
+            float best_v = warp_max(cur_v);
+            u32 best_id = __reduce_min_sync(0xffffffff, cur_v == best_v ? cur_id : UINT32_MAX);
+            if (k == 0)
+                peak = best_v;
+            float p = expf(best_v - peak);
+            denom += p;
+            if (!lane) {
+                ids[warp * 8 + k] = best_id;
+                s_ids[warp * 8 + k] = best_id;
+                s_probs[warp][k] = p;
+            }
+            if (cur_id == best_id) {
+                cur_v = -INFINITY;
+                cur_id = UINT32_MAX;
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    u32 id = u32(j * 32 + lane);
+                    if (id == best_id)
+                        vals[j] = -INFINITY;
+                    float v = vals[j];
+                    if (v > cur_v || (v == cur_v && id < cur_id)) {
+                        cur_v = v;
+                        cur_id = id;
+                    }
+                }
+            }
+        }
+        if (lane < 8)
+            weights[warp * 8 + lane] = s_probs[warp][lane] / denom;
     }
+    if (warp == 0 && lane < n) {
+        float g = 0.f;
+#pragma unroll
+        for (int sp = 0; sp < Splits; ++sp)
+            g += partial[(sp * n + lane) * 260 + 256];
+        gate_weight[lane] = g;
+    }
+    if (n <= 1)
+        return;
+    __syncthreads();
+    int t = threadIdx.x;
+    int total = n * 8;
+    uint64_t mask = 0;
+    for (int s = 0; s < total; ++s) {
+        if (s_ids[s] == u32(t))
+            mask |= 1ULL << s;
+    }
+    int count = __popcll(mask);
+    int tile_idx = 0;
+    Scan(tmp).ExclusiveSum(count > 0 ? 1 : 0, tile_idx);
+    if (count > 0) {
+        int off = tile_idx * DraftWidth;
+        int idx = 0;
+        while (mask) {
+            int s = __ffsll(mask) - 1;
+            groups.slots[off + idx++] = u32(s);
+            mask &= mask - 1;
+        }
+        groups.tiles[tile_idx] = {t, off, count};
+    }
+    if (t == 255)
+        *groups.length = tile_idx + (count > 0 ? 1 : 0);
+    pdl_signal();
+}
+
+// 短批次（1 <= n <= 8）专家 Gate+Up：Warps=8 饱和 SM，使用预打包的双段 FP16 m16n8k16。
+template <int Warps, bool WithShared>
+__global__ void moe_up_k16(Matrix gate, Matrix up, Matrix gate_s, Matrix up_s,
+                           const uint4 * __restrict__ xp, const float4 * __restrict__ gsum,
+                           const u32 * __restrict__ ids, Groups groups, float * __restrict__ inner,
+                           float * __restrict__ shared, int n) {
+    pdl_wait();
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int tile_m = blockIdx.x;
+    constexpr int k_groups = Hidden >> 6; // 32
+
+    bool is_shared = WithShared && (blockIdx.y == u32(n * 8));
+    if (!is_shared && n > 1 && blockIdx.y >= *groups.length)
+        return;
+
+    __shared__ u32 s_slots[DraftWidth];
+    int cnt;
+    const uint4 *gw_tile, *uw_tile;
+    const uint2 *gsb_tile, *usb_tile;
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    int tok_gid, tok_c0, tok_c1;
+    u32 single_slot = 0;
+
+    if (is_shared) {
+        cnt = n;
+        size_t base_tile = size_t(tile_m) * k_groups;
+        gw_tile = gate_s.pw + base_tile * 32;
+        gsb_tile = gate_s.psb + base_tile * 8;
+        uw_tile = up_s.pw + base_tile * 32;
+        usb_tile = up_s.psb + base_tile * 8;
+        tok_gid = gid < cnt ? gid : -1;
+        tok_c0 = c0 < cnt ? c0 : -1;
+        tok_c1 = c1 < cnt ? c1 : -1;
+    } else if (n == 1) {
+        cnt = 1;
+        single_slot = blockIdx.y;
+        u32 expert = ids[single_slot];
+        size_t base_tile = (size_t(expert) * 32 + tile_m) * k_groups;
+        gw_tile = gate.pw + base_tile * 32;
+        gsb_tile = gate.psb + base_tile * 8;
+        uw_tile = up.pw + base_tile * 32;
+        usb_tile = up.psb + base_tile * 8;
+        tok_gid = gid == 0 ? 0 : -1;
+        tok_c0 = c0 == 0 ? 0 : -1;
+        tok_c1 = -1;
+    } else {
+        ExpertTile t = groups.tiles[blockIdx.y];
+        cnt = t.count;
+        if (threadIdx.x < cnt)
+            s_slots[threadIdx.x] = groups.slots[t.offset + threadIdx.x];
+        __syncthreads();
+        size_t base_tile = (size_t(t.expert) * 32 + tile_m) * k_groups;
+        gw_tile = gate.pw + base_tile * 32;
+        gsb_tile = gate.psb + base_tile * 8;
+        uw_tile = up.pw + base_tile * 32;
+        usb_tile = up.psb + base_tile * 8;
+        tok_gid = gid < cnt ? int(s_slots[gid] >> 3) : -1;
+        tok_c0 = c0 < cnt ? int(s_slots[c0] >> 3) : -1;
+        tok_c1 = c1 < cnt ? int(s_slots[c1] >> 3) : -1;
+    }
+
+    float dg[4] = {0.f, 0.f, 0.f, 0.f};
+    float du[4] = {0.f, 0.f, 0.f, 0.f};
+    int x_lane_off = tok_gid >= 0 ? (tok_gid * 4 + tid4) : 0;
+
+    for (int g = warp; g < k_groups; g += Warps) {
+        uint4 gw = __ldcs(gw_tile + g * 32 + lane);
+        uint2 gsb = __ldcs(gsb_tile + g * 8 + gid);
+        uint4 uw = __ldcs(uw_tile + g * 32 + lane);
+        uint2 usb = __ldcs(usb_tile + g * 8 + gid);
+        float2 gl = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.x));
+        float2 gh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.y));
+        float2 ul = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.x));
+        float2 uh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.y));
+        const uint4 *xg = xp + g * 128 + x_lane_off;
+
+        float qg[4] = {0.f, 0.f, 0.f, 0.f};
+        float qu[4] = {0.f, 0.f, 0.f, 0.f};
+        auto step = [&](u32 gwl, u32 gwh, u32 uwl, u32 uwh, int s0, int s1, int s_off) {
+            uint4 xb = tok_gid >= 0 ? __ldg(xg + s_off) : make_uint4(0, 0, 0, 0);
+            u32 bhi[2] = {xb.x, xb.y}, blo[2] = {xb.z, xb.w};
+            u32 ag[4] = {decode4_f16(gwl, s0), decode4_f16(gwh, s0), decode4_f16(gwl, s1),
+                         decode4_f16(gwh, s1)};
+            u32 au[4] = {decode4_f16(uwl, s0), decode4_f16(uwh, s0), decode4_f16(uwl, s1),
+                         decode4_f16(uwh, s1)};
+            mma_m16n8k16_f16(qg, ag, bhi, qg);
+            mma_m16n8k16_f16(qg, ag, blo, qg);
+            mma_m16n8k16_f16(qu, au, bhi, qu);
+            mma_m16n8k16_f16(qu, au, blo, qu);
+        };
+        step(gw.x, gw.z, uw.x, uw.z, 0, 4, 0);
+        step(gw.x, gw.z, uw.x, uw.z, 8, 12, 32);
+        step(gw.y, gw.w, uw.y, uw.w, 0, 4, 64);
+        step(gw.y, gw.w, uw.y, uw.w, 8, 12, 96);
+
+        float sx0 = 0.f, sx1 = 0.f;
+        if (tok_c0 >= 0) {
+            float4 s0 = __ldg(gsum + g * 8 + tok_c0);
+            sx0 = (s0.x + s0.y) + (s0.z + s0.w);
+        }
+        if (tok_c1 >= 0) {
+            float4 s1 = __ldg(gsum + g * 8 + tok_c1);
+            sx1 = (s1.x + s1.y) + (s1.z + s1.w);
+        }
+        float gl_x = gl.x * F16InvPackScale, gh_x = gh.x * F16InvPackScale;
+        float ul_x = ul.x * F16InvPackScale, uh_x = uh.x * F16InvPackScale;
+        dg[0] = fmaf(gl_x, qg[0], fmaf(gl.y, sx0, dg[0]));
+        dg[1] = fmaf(gl_x, qg[1], fmaf(gl.y, sx1, dg[1]));
+        dg[2] = fmaf(gh_x, qg[2], fmaf(gh.y, sx0, dg[2]));
+        dg[3] = fmaf(gh_x, qg[3], fmaf(gh.y, sx1, dg[3]));
+        du[0] = fmaf(ul_x, qu[0], fmaf(ul.y, sx0, du[0]));
+        du[1] = fmaf(ul_x, qu[1], fmaf(ul.y, sx1, du[1]));
+        du[2] = fmaf(uh_x, qu[2], fmaf(uh.y, sx0, du[2]));
+        du[3] = fmaf(uh_x, qu[3], fmaf(uh.y, sx1, du[3]));
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float smem[Warps][32][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            smem[warp][lane][i] = dg[i];
+            smem[warp][lane][i + 4] = du[i];
+        }
+        __syncthreads();
+        if (warp != 0)
+            return;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dg[i] += smem[w][lane][i];
+                du[i] += smem[w][lane][i + 4];
+            }
+    }
+    int r_lo = tile_m * 16 + gid, r_hi = r_lo + 8;
+    if (is_shared) {
+        if (c0 < cnt) {
+            shared[c0 * 512 + r_lo] = silu(dg[0]) * du[0];
+            shared[c0 * 512 + r_hi] = silu(dg[2]) * du[2];
+        }
+        if (c1 < cnt) {
+            shared[c1 * 512 + r_lo] = silu(dg[1]) * du[1];
+            shared[c1 * 512 + r_hi] = silu(dg[3]) * du[3];
+        }
+    } else if (n == 1) {
+        if (c0 == 0) {
+            inner[single_slot * 512 + r_lo] = silu(dg[0]) * du[0];
+            inner[single_slot * 512 + r_hi] = silu(dg[2]) * du[2];
+        }
+    } else {
+        if (c0 < cnt) {
+            u32 s0 = s_slots[c0];
+            inner[s0 * 512 + r_lo] = silu(dg[0]) * du[0];
+            inner[s0 * 512 + r_hi] = silu(dg[2]) * du[2];
+        }
+        if (c1 < cnt) {
+            u32 s1 = s_slots[c1];
+            inner[s1 * 512 + r_lo] = silu(dg[1]) * du[1];
+            inner[s1 * 512 + r_hi] = silu(dg[3]) * du[3];
+        }
+    }
+    pdl_signal();
+}
+
+// 长预填充（n > 8）专家 Gate+Up：双段 FP16 m16n8k16（22-bit 尾数，与短批次一致的 16x64 权重布局）。
+template <int Warps>
+__global__ void moe_up_prefill_k16(Matrix gate, Matrix up, const float * __restrict__ x, Groups groups,
+                                   float * __restrict__ inner) {
+    if (blockIdx.y >= *groups.length)
+        return;
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int tile_m = blockIdx.x;
+    constexpr int k_groups = Hidden >> 6;
+
+    __shared__ u32 s_slots[DraftWidth];
+    ExpertTile t = groups.tiles[blockIdx.y];
+    int cnt = t.count;
+    if (threadIdx.x < cnt)
+        s_slots[threadIdx.x] = groups.slots[t.offset + threadIdx.x];
+    __syncthreads();
+
+    size_t base_tile = (size_t(t.expert) * 32 + tile_m) * k_groups;
+    const uint4 *gw_tile = gate.pw + base_tile * 32;
+    const uint2 *gsb_tile = gate.psb + base_tile * 8;
+    const uint4 *uw_tile = up.pw + base_tile * 32;
+    const uint2 *usb_tile = up.psb + base_tile * 8;
+    const float *xg = gid < cnt ? (x + (s_slots[gid] >> 3) * Hidden) : nullptr;
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+
+    float dg[4] = {0.f, 0.f, 0.f, 0.f};
+    float du[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int g = warp; g < k_groups; g += Warps) {
+        uint4 gw = __ldcs(gw_tile + g * 32 + lane);
+        uint2 gsb = __ldcs(gsb_tile + g * 8 + gid);
+        uint4 uw = __ldcs(uw_tile + g * 32 + lane);
+        uint2 usb = __ldcs(usb_tile + g * 8 + gid);
+        float2 gl = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.x));
+        float2 gh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.y));
+        float2 ul = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.x));
+        float2 uh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.y));
+        const float *xk = xg ? (xg + (g << 6)) : nullptr;
+
+        float qg[4] = {0.f, 0.f, 0.f, 0.f};
+        float qu[4] = {0.f, 0.f, 0.f, 0.f};
+        float xsum_lane = 0.f;
+        auto step = [&](u32 gwl, u32 gwh, u32 uwl, u32 uwh, int s0, int s1, int k_off) {
+            u32 bhi[2] = {0, 0}, blo[2] = {0, 0};
+            if (xk) {
+                float2 v0 = *reinterpret_cast<const float2 *>(xk + k_off + tid4 * 2);
+                float2 v1 = *reinterpret_cast<const float2 *>(xk + k_off + 8 + tid4 * 2);
+                xsum_lane += (v0.x + v0.y) + (v1.x + v1.y);
+                uint4 xb = split_f16_pair(v0, v1);
+                bhi[0] = xb.x;
+                bhi[1] = xb.y;
+                blo[0] = xb.z;
+                blo[1] = xb.w;
+            }
+            u32 ag[4] = {decode4_f16(gwl, s0), decode4_f16(gwh, s0), decode4_f16(gwl, s1),
+                         decode4_f16(gwh, s1)};
+            u32 au[4] = {decode4_f16(uwl, s0), decode4_f16(uwh, s0), decode4_f16(uwl, s1),
+                         decode4_f16(uwh, s1)};
+            mma_m16n8k16_f16(qg, ag, bhi, qg);
+            mma_m16n8k16_f16(qg, ag, blo, qg);
+            mma_m16n8k16_f16(qu, au, bhi, qu);
+            mma_m16n8k16_f16(qu, au, blo, qu);
+        };
+        step(gw.x, gw.z, uw.x, uw.z, 0, 4, 0);
+        step(gw.x, gw.z, uw.x, uw.z, 8, 12, 16);
+        step(gw.y, gw.w, uw.y, uw.w, 0, 4, 32);
+        step(gw.y, gw.w, uw.y, uw.w, 8, 12, 48);
+
+        xsum_lane += __shfl_xor_sync(0xffffffff, xsum_lane, 1);
+        xsum_lane += __shfl_xor_sync(0xffffffff, xsum_lane, 2);
+        float sx0 = __shfl_sync(0xffffffff, xsum_lane, c0 * 4);
+        float sx1 = __shfl_sync(0xffffffff, xsum_lane, c1 * 4);
+        float gl_x = gl.x * F16InvPackScale, gh_x = gh.x * F16InvPackScale;
+        float ul_x = ul.x * F16InvPackScale, uh_x = uh.x * F16InvPackScale;
+        dg[0] = fmaf(gl_x, qg[0], fmaf(gl.y, sx0, dg[0]));
+        dg[1] = fmaf(gl_x, qg[1], fmaf(gl.y, sx1, dg[1]));
+        dg[2] = fmaf(gh_x, qg[2], fmaf(gh.y, sx0, dg[2]));
+        dg[3] = fmaf(gh_x, qg[3], fmaf(gh.y, sx1, dg[3]));
+        du[0] = fmaf(ul_x, qu[0], fmaf(ul.y, sx0, du[0]));
+        du[1] = fmaf(ul_x, qu[1], fmaf(ul.y, sx1, du[1]));
+        du[2] = fmaf(uh_x, qu[2], fmaf(uh.y, sx0, du[2]));
+        du[3] = fmaf(uh_x, qu[3], fmaf(uh.y, sx1, du[3]));
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float smem[Warps][32][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            smem[warp][lane][i] = dg[i];
+            smem[warp][lane][i + 4] = du[i];
+        }
+        __syncthreads();
+        if (warp != 0)
+            return;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dg[i] += smem[w][lane][i];
+                du[i] += smem[w][lane][i + 4];
+            }
+    }
+    int r_lo = tile_m * 16 + gid, r_hi = r_lo + 8;
+    if (c0 < cnt) {
+        u32 s0 = s_slots[c0];
+        inner[s0 * 512 + r_lo] = silu(dg[0]) * du[0];
+        inner[s0 * 512 + r_hi] = silu(dg[2]) * du[2];
+    }
+    if (c1 < cnt) {
+        u32 s1 = s_slots[c1];
+        inner[s1 * 512 + r_lo] = silu(dg[1]) * du[1];
+        inner[s1 * 512 + r_hi] = silu(dg[3]) * du[3];
+    }
+}
+
+// 专家 Down 投影：Warps=4 饱和 SM，双段 BF16 m16n8k16。
+template <int Warps, bool WithShared>
+__global__ void moe_down_k16(Matrix down, Matrix down_s, const float * __restrict__ inner,
+                             const float * __restrict__ shared, const u32 * __restrict__ ids, Groups groups,
+                             float * __restrict__ out, float * __restrict__ y, int n) {
+    pdl_wait();
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int tile_m = blockIdx.x;
+    constexpr int k_groups = 512 >> 6; // 8
+
+    bool is_shared = WithShared && (blockIdx.y == u32(n * 8));
+    if (!is_shared && n > 1 && blockIdx.y >= *groups.length)
+        return;
+
+    __shared__ u32 s_slots[DraftWidth];
+    int cnt;
+    const uint4 *w_tile;
+    const uint2 *sb_tile;
+    const float *xg;
+    u32 single_slot = 0;
+
+    if (is_shared) {
+        cnt = n;
+        size_t base_tile = size_t(tile_m) * k_groups;
+        w_tile = down_s.pw + base_tile * 32;
+        sb_tile = down_s.psb + base_tile * 8;
+        xg = gid < cnt ? (shared + gid * 512) : nullptr;
+    } else if (n == 1) {
+        cnt = 1;
+        single_slot = blockIdx.y;
+        u32 expert = ids[single_slot];
+        size_t base_tile = (size_t(expert) * 128 + tile_m) * k_groups;
+        w_tile = down.pw + base_tile * 32;
+        sb_tile = down.psb + base_tile * 8;
+        xg = gid == 0 ? (inner + single_slot * 512) : nullptr;
+    } else {
+        ExpertTile t = groups.tiles[blockIdx.y];
+        cnt = t.count;
+        if (threadIdx.x < cnt)
+            s_slots[threadIdx.x] = groups.slots[t.offset + threadIdx.x];
+        __syncthreads();
+        size_t base_tile = (size_t(t.expert) * 128 + tile_m) * k_groups;
+        w_tile = down.pw + base_tile * 32;
+        sb_tile = down.psb + base_tile * 8;
+        xg = gid < cnt ? (inner + s_slots[gid] * 512) : nullptr;
+    }
+
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    float d[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int g = warp; g < k_groups; g += Warps) {
+        uint4 wq = __ldcs(w_tile + g * 32 + lane);
+        uint2 sb = __ldcs(sb_tile + g * 8 + gid);
+        float2 lo_sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&sb.x));
+        float2 hi_sb = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&sb.y));
+        const float *xk = xg ? (xg + (g << 6)) : nullptr;
+
+        float qd[4] = {0.f, 0.f, 0.f, 0.f};
+        float xsum_lane = 0.f;
+        float2 xv0[4], xv1[4];
+        float am = 0.f;
+        if (xk) {
+#pragma unroll
+            for (int st = 0; st < 4; ++st) {
+                xv0[st] = *reinterpret_cast<const float2 *>(xk + st * 16 + tid4 * 2);
+                xv1[st] = *reinterpret_cast<const float2 *>(xk + st * 16 + 8 + tid4 * 2);
+                xsum_lane += (xv0[st].x + xv0[st].y) + (xv1[st].x + xv1[st].y);
+                am = fmaxf(am, fmaxf(fmaxf(fabsf(xv0[st].x), fabsf(xv0[st].y)),
+                                     fmaxf(fabsf(xv1[st].x), fabsf(xv1[st].y))));
+            }
+        }
+        am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 1));
+        am = fmaxf(am, __shfl_xor_sync(0xffffffff, am, 2));
+        float x_scale = am > 256.f ? (am * (1.f / 16384.f)) : F16InvPackScale;
+        float inv = am > 256.f ? (1.f / x_scale) : F16PackScale;
+        auto step = [&](u32 wl, u32 wh, int s0, int s1, int st) {
+            u32 bhi[2] = {0, 0}, blo[2] = {0, 0};
+            if (xk) {
+                float2 s0v = make_float2(xv0[st].x * inv, xv0[st].y * inv);
+                float2 s1v = make_float2(xv1[st].x * inv, xv1[st].y * inv);
+                uint4 xb = split_f16_pair_raw(s0v, s1v);
+                bhi[0] = xb.x;
+                bhi[1] = xb.y;
+                blo[0] = xb.z;
+                blo[1] = xb.w;
+            }
+            u32 a[4] = {decode4_f16(wl, s0), decode4_f16(wh, s0), decode4_f16(wl, s1),
+                        decode4_f16(wh, s1)};
+            mma_m16n8k16_f16(qd, a, bhi, qd);
+            mma_m16n8k16_f16(qd, a, blo, qd);
+        };
+        step(wq.x, wq.z, 0, 4, 0);
+        step(wq.x, wq.z, 8, 12, 1);
+        step(wq.y, wq.w, 0, 4, 2);
+        step(wq.y, wq.w, 8, 12, 3);
+
+        xsum_lane += __shfl_xor_sync(0xffffffff, xsum_lane, 1);
+        xsum_lane += __shfl_xor_sync(0xffffffff, xsum_lane, 2);
+        float sx0 = __shfl_sync(0xffffffff, xsum_lane, c0 * 4);
+        float sx1 = __shfl_sync(0xffffffff, xsum_lane, c1 * 4);
+        float sc0 = __shfl_sync(0xffffffff, x_scale, c0 * 4);
+        float sc1 = __shfl_sync(0xffffffff, x_scale, c1 * 4);
+        d[0] = fmaf(lo_sb.x * sc0, qd[0], fmaf(lo_sb.y, sx0, d[0]));
+        d[1] = fmaf(lo_sb.x * sc1, qd[1], fmaf(lo_sb.y, sx1, d[1]));
+        d[2] = fmaf(hi_sb.x * sc0, qd[2], fmaf(hi_sb.y, sx0, d[2]));
+        d[3] = fmaf(hi_sb.x * sc1, qd[3], fmaf(hi_sb.y, sx1, d[3]));
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float smem[Warps][32][4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            smem[warp][lane][i] = d[i];
+        __syncthreads();
+        if (warp != 0)
+            return;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w)
+#pragma unroll
+            for (int i = 0; i < 4; ++i)
+                d[i] += smem[w][lane][i];
+    }
+    int r_lo = tile_m * 16 + gid, r_hi = r_lo + 8;
+    if (is_shared) {
+        if (c0 < cnt) {
+            y[c0 * Hidden + r_lo] = d[0];
+            y[c0 * Hidden + r_hi] = d[2];
+        }
+        if (c1 < cnt) {
+            y[c1 * Hidden + r_lo] = d[1];
+            y[c1 * Hidden + r_hi] = d[3];
+        }
+    } else if (n == 1) {
+        if (c0 == 0) {
+            out[single_slot * Hidden + r_lo] = d[0];
+            out[single_slot * Hidden + r_hi] = d[2];
+        }
+    } else {
+        if (c0 < cnt) {
+            u32 s0 = s_slots[c0];
+            out[s0 * Hidden + r_lo] = d[0];
+            out[s0 * Hidden + r_hi] = d[2];
+        }
+        if (c1 < cnt) {
+            u32 s1 = s_slots[c1];
+            out[s1 * Hidden + r_lo] = d[1];
+            out[s1 * Hidden + r_hi] = d[3];
+        }
+    }
+    pdl_signal();
+}
+
+// MTP 8-bit 共享专家交错融合 Gate+Up+SwiGLU（Warps=8，激活 xp 只读一次同时算 gate 与 up）。
+template <int Warps>
+__global__ void shared_up_k16_8bit(Matrix gate_s, Matrix up_s, const uint4 * __restrict__ xp,
+                                   const float4 * __restrict__ gsum, float * __restrict__ shared, int n) {
+    pdl_wait();
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int tile_m = blockIdx.x;
+    constexpr int k_groups = Hidden >> 6;
+    const uint4 *gw_tile = gate_s.pw + size_t(tile_m) * k_groups * 64;
+    const uint2 *gsb_tile = gate_s.psb + size_t(tile_m) * k_groups * 8;
+    const uint4 *uw_tile = up_s.pw + size_t(tile_m) * k_groups * 64;
+    const uint2 *usb_tile = up_s.psb + size_t(tile_m) * k_groups * 8;
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    bool active = gid < n;
+    float dg[4] = {0.f, 0.f, 0.f, 0.f};
+    float du[4] = {0.f, 0.f, 0.f, 0.f};
+    for (int g = warp; g < k_groups; g += Warps) {
+        uint4 glo = __ldg(gw_tile + (g * 32 + lane) * 2 + 0);
+        uint4 ghi = __ldg(gw_tile + (g * 32 + lane) * 2 + 1);
+        uint4 ulo = __ldg(uw_tile + (g * 32 + lane) * 2 + 0);
+        uint4 uhi = __ldg(uw_tile + (g * 32 + lane) * 2 + 1);
+        uint2 gsb = __ldg(gsb_tile + g * 8 + gid);
+        uint2 usb = __ldg(usb_tile + g * 8 + gid);
+        float2 gl = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.x));
+        float2 gh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&gsb.y));
+        float2 ul = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.x));
+        float2 uh = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&usb.y));
+        const uint4 *xg = xp + g * 128 + lane;
+        float qg[4] = {0.f, 0.f, 0.f, 0.f};
+        float qu[4] = {0.f, 0.f, 0.f, 0.f};
+        auto step = [&](u32 gwl, u32 gwh, u32 uwl, u32 uwh, int off) {
+            uint4 xb = active ? __ldg(xg + off) : make_uint4(0, 0, 0, 0);
+            u32 bhi[2] = {xb.x, xb.y}, blo[2] = {xb.z, xb.w};
+            u32 ag[4] = {decode8_f16(gwl, 0), decode8_f16(gwh, 0), decode8_f16(gwl, 8), decode8_f16(gwh, 8)};
+            u32 au[4] = {decode8_f16(uwl, 0), decode8_f16(uwh, 0), decode8_f16(uwl, 8), decode8_f16(uwh, 8)};
+            mma_m16n8k16_f16(qg, ag, bhi, qg);
+            mma_m16n8k16_f16(qg, ag, blo, qg);
+            mma_m16n8k16_f16(qu, au, bhi, qu);
+            mma_m16n8k16_f16(qu, au, blo, qu);
+        };
+        step(glo.x, ghi.x, ulo.x, uhi.x, 0);
+        step(glo.y, ghi.y, ulo.y, uhi.y, 32);
+        step(glo.z, ghi.z, ulo.z, uhi.z, 64);
+        step(glo.w, ghi.w, ulo.w, uhi.w, 96);
+        float sx0 = 0.f, sx1 = 0.f;
+        if (c0 < n) {
+            float4 s0 = __ldg(gsum + g * 8 + c0);
+            sx0 = (s0.x + s0.y) + (s0.z + s0.w);
+        }
+        if (c1 < n) {
+            float4 s1 = __ldg(gsum + g * 8 + c1);
+            sx1 = (s1.x + s1.y) + (s1.z + s1.w);
+        }
+        float gl_x = gl.x * F16InvPackScale, gh_x = gh.x * F16InvPackScale;
+        float ul_x = ul.x * F16InvPackScale, uh_x = uh.x * F16InvPackScale;
+        dg[0] = fmaf(gl_x, qg[0], fmaf(gl.y, sx0, dg[0]));
+        dg[1] = fmaf(gl_x, qg[1], fmaf(gl.y, sx1, dg[1]));
+        dg[2] = fmaf(gh_x, qg[2], fmaf(gh.y, sx0, dg[2]));
+        dg[3] = fmaf(gh_x, qg[3], fmaf(gh.y, sx1, dg[3]));
+        du[0] = fmaf(ul_x, qu[0], fmaf(ul.y, sx0, du[0]));
+        du[1] = fmaf(ul_x, qu[1], fmaf(ul.y, sx1, du[1]));
+        du[2] = fmaf(uh_x, qu[2], fmaf(uh.y, sx0, du[2]));
+        du[3] = fmaf(uh_x, qu[3], fmaf(uh.y, sx1, du[3]));
+    }
+    if constexpr (Warps > 1) {
+        __shared__ float smem[Warps][32][8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            smem[warp][lane][i] = dg[i];
+            smem[warp][lane][i + 4] = du[i];
+        }
+        __syncthreads();
+        if (warp != 0)
+            return;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w)
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dg[i] += smem[w][lane][i];
+                du[i] += smem[w][lane][i + 4];
+            }
+    }
+    int r_lo = tile_m * 16 + gid, r_hi = r_lo + 8;
+    if (c0 < n) {
+        shared[c0 * 512 + r_lo] = silu(dg[0]) * du[0];
+        shared[c0 * 512 + r_hi] = silu(dg[2]) * du[2];
+    }
+    if (c1 < n) {
+        shared[c1 * 512 + r_lo] = silu(dg[1]) * du[1];
+        shared[c1 * 512 + r_hi] = silu(dg[3]) * du[3];
+    }
+    pdl_signal();
 }
 
 __global__ void swiglu(float *x, const float *up) {
@@ -232,7 +860,7 @@ struct Moe {
           up_s(w.matrix(s + ".shared_expert.up_proj", 512, Hidden)),
           down_s(w.matrix(s + ".shared_expert.down_proj", Hidden, 512)) {
         require(gate.bits == 4 && up.bits == 4 && down.bits == 4 && gate.group == 64 && up.group == 64 &&
-                    down.group == 64,
+                    down.group == 64 && gate.pw && up.pw && down.pw,
                 "路由专家需要 G64 的 4 位 affine 权重");
         require((gate_s.bits == 4 || gate_s.bits == 8) && up_s.bits == gate_s.bits &&
                     down_s.bits == gate_s.bits && (router.bits == 8 || router.bits == 16) &&
@@ -240,44 +868,76 @@ struct Moe {
                 "CUDA 专家门控或共享权重精度有误");
     }
 
-    template <int Bits>
-    void small(Device &gpu, int n, const float *x, float *out, const u32 *ids, float *inner,
-               float *routed, float *shared) const {
-        routed_up<Bits>
-            <<<dim3(512 / 8, n * 9), 256, 0, gpu.stream>>>(gate, up, gate_s, up_s, x, ids, inner, shared);
-        routed_down<Bits><<<dim3(Hidden / 8, n * 9), 256, 0, gpu.stream>>>(down, down_s, inner, shared,
-                                                                           ids, routed, out);
-    }
-
     void run(Device &gpu, int n, const float *x, float *out, float *logits, u32 *ids, float *probs,
              float *inner, float *routed, float *shared, float *activation, float *gate_weight,
-             Groups groups, float *streams, const float *gains) const {
-        if (n < 64) {
-            expert_router<<<dim3(n, 257), 256, 0, gpu.stream>>>(router, shared_gate, x, logits,
-                                                                gate_weight);
+             Groups groups, float *streams, const float *gains, float *split_part, uint4 *xp,
+             float4 *gsum, bool x_ready = false, bool defer_merge = false) const {
+        if (n <= DraftWidth) {
+            if (!x_ready)
+                prepare_x_k16<<<Hidden / 64, 128, 0, gpu.stream>>>(x, xp, gsum, Hidden, n);
+            if (router.pw && shared_gate.pw && router.bits == 8 && shared_gate.bits == 8) {
+                launch_pdl(dim3(17, 4), 256, gpu.stream, router_shared_splitk<4, 8>, router, shared_gate,
+                           (const uint4 *)xp, (const float4 *)gsum, split_part, n);
+                launch_pdl(1, 256, gpu.stream, top_experts_group_splitk<4>, (const float *)split_part, ids,
+                           probs, gate_weight, groups, n);
+            } else {
+                expert_router<<<dim3(n, 257), 256, 0, gpu.stream>>>(router, shared_gate, x, logits,
+                                                                    gate_weight);
+                top_experts<<<(n + 3) / 4, 128, 0, gpu.stream>>>(logits, ids, probs, n);
+                if (n > 1)
+                    group_small_experts<<<1, 256, 0, gpu.stream>>>(ids, n, groups);
+            }
+            if (gate_s.pw && up_s.pw && down_s.pw && gate_s.bits == 4) {
+                launch_pdl(dim3(512 / 16, n * 8 + 1), 256, gpu.stream, moe_up_k16<8, true>, gate, up,
+                           gate_s, up_s, (const uint4 *)xp, (const float4 *)gsum, (const u32 *)ids, groups,
+                           inner, shared, n);
+                launch_pdl(dim3(Hidden / 16, n * 8 + 1), 128, gpu.stream, moe_down_k16<4, true>, down,
+                           down_s, (const float *)inner, (const float *)shared, (const u32 *)ids, groups,
+                           routed, out, n);
+            } else {
+                launch_pdl(dim3(512 / 16, n * 8), 256, gpu.stream, moe_up_k16<8, false>, gate, up, gate_s,
+                           up_s, (const uint4 *)xp, (const float4 *)gsum, (const u32 *)ids, groups, inner,
+                           shared, n);
+                launch_pdl(dim3(Hidden / 16, n * 8), 128, gpu.stream, moe_down_k16<4, false>, down, down_s,
+                           (const float *)inner, (const float *)shared, (const u32 *)ids, groups, routed,
+                           out, n);
+                if (gate_s.pw && up_s.pw && down_s.pw && gate_s.bits == 8) {
+                    launch_pdl(512 / 16, 256, gpu.stream, shared_up_k16_8bit<8>, gate_s, up_s,
+                               (const uint4 *)xp, (const float4 *)gsum, shared, n);
+                    linear(gpu, down_s, shared, out, n, xp, gsum);
+                } else {
+                    linear(gpu, gate_s, x, shared, n, xp, gsum, true);
+                    linear(gpu, up_s, x, activation, n, xp, gsum, true);
+                    swiglu<<<n * 512 / 256, 256, 0, gpu.stream>>>(shared, activation);
+                    linear(gpu, down_s, shared, out, n, xp, gsum);
+                }
+            }
         } else {
-            linear(gpu, router, x, logits, n);
-        }
-        top_experts<<<n, 256, 0, gpu.stream>>>(logits, ids, probs);
-        if (n >= 64) {
+            if (n < 64) {
+                expert_router<<<dim3(n, 257), 256, 0, gpu.stream>>>(router, shared_gate, x, logits,
+                                                                    gate_weight);
+            } else {
+                linear(gpu, router, x, logits, n);
+            }
+            top_experts<<<(n + 3) / 4, 128, 0, gpu.stream>>>(logits, ids, probs, n);
             check(cudaMemsetAsync(groups.sizes, 0, 256 * sizeof(u32), gpu.stream));
             gather_slots<<<(n * 8 + 255) / 256, 256, 0, gpu.stream>>>(ids, n, groups);
             make_tiles<<<1, 256, 0, gpu.stream>>>(n, groups);
-            grouped<true><<<dim3(512 / 8, n + 256), 256, 0, gpu.stream>>>(gate, up, x, groups, inner);
-            grouped<false>
-                <<<dim3(Hidden / 8, n + 256), 256, 0, gpu.stream>>>(down, {}, inner, groups, routed);
-            linear(gpu, shared_gate, x, gate_weight, n);
+            moe_up_prefill_k16<4><<<dim3(512 / 16, n + 256), 128, 0, gpu.stream>>>(gate, up, x, groups,
+                                                                                   inner);
+            moe_down_k16<4, false><<<dim3(Hidden / 16, n + 256), 128, 0, gpu.stream>>>(
+                down, down_s, inner, shared, ids, groups, routed, out, n);
+            if (n >= 64)
+                linear(gpu, shared_gate, x, gate_weight, n);
             linear(gpu, gate_s, x, shared, n);
             linear(gpu, up_s, x, activation, n);
             swiglu<<<n * 512 / 256, 256, 0, gpu.stream>>>(shared, activation);
             linear(gpu, down_s, shared, out, n);
-        } else if (gate_s.bits == 4) {
-            small<4>(gpu, n, x, out, ids, inner, routed, shared);
-        } else {
-            small<8>(gpu, n, x, out, ids, inner, routed, shared);
         }
-        merge_experts<<<n * Hidden / 256, 256, 0, gpu.stream>>>(out, routed, probs, gate_weight, streams,
-                                                                gains);
+        if (!defer_merge) {
+            merge_experts<<<n * Hidden / 256, 256, 0, gpu.stream>>>(out, routed, probs, gate_weight,
+                                                                    streams, gains);
+        }
     }
 };
 }

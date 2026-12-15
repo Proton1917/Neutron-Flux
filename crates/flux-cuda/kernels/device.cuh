@@ -134,6 +134,7 @@ struct Params {
     int position;
     const u32 *coordinates;
     int grid_end, delta;
+    u32 mask0, mask1;
     __device__ int rotary_position(int token, int col) const {
         return token < grid_end ? coordinates[token * 3 + (col & 31) % 3] : token - delta;
     }
@@ -231,5 +232,41 @@ __device__ __forceinline__ float sigmoid(float v) {
 }
 __device__ __forceinline__ float silu(float v) {
     return v / (1.f + expf(-v));
+}
+__device__ __forceinline__ void pdl_wait() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaGridDependencySynchronize();
+#endif
+}
+__device__ __forceinline__ void pdl_signal() {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    cudaTriggerProgrammaticLaunchCompletion();
+#endif
+}
+
+inline bool pdl_supported() {
+    static bool ok = [] {
+        int id = 0;
+        cudaDeviceProp prop{};
+        return cudaGetDevice(&id) == cudaSuccess && cudaGetDeviceProperties(&prop, id) == cudaSuccess &&
+               prop.major >= 9;
+    }();
+    return ok;
+}
+
+template <typename... Args>
+inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, void (*fn)(Args...), Args... args) {
+    cudaLaunchConfig_t cfg{};
+    cfg.gridDim = grid;
+    cfg.blockDim = block;
+    cfg.stream = stream;
+    cudaLaunchAttribute attr{};
+    if (pdl_supported()) {
+        attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
+        attr.val.programmaticStreamSerializationAllowed = 1;
+        cfg.attrs = &attr;
+        cfg.numAttrs = 1;
+    }
+    check(cudaLaunchKernelEx(&cfg, fn, args...));
 }
 }
