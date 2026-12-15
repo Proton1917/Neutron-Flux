@@ -256,42 +256,51 @@ inline uint matrix_col(uint lane) {
     return ((lane & 8) >> 1) + ((lane & 1) << 1);
 }
 
-// 每个 SIMD 组计算 8 行查询与 32 个压缩键的点积，各头做 ReLU 后求和。
+// 四个 SIMD 组共享四行查询（16 个索引头）的组内存，各自计算 32 个压缩键的点积并做 ReLU 求和。
 kernel void attention_index_qk(
     device const float *query [[buffer(0)]],
     device const ulong *pages [[buffer(1)]],
     device uint *score_bits [[buffer(2)]],
     constant TileParams &params [[buffer(3)]],
     uint2 block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]
 ) {
+    uint row = params.first_row + block.x * 4;
+    threadgroup float q_tg[4 * IndexHeads * IndexDim];
+    device const float4 *q_src = reinterpret_cast<device const float4 *>(query + row * IndexHeads * IndexDim);
+    for (uint i = tid; i < 4 * IndexHeads * (IndexDim / 4); i += 128) {
+        reinterpret_cast<threadgroup float4 *>(q_tg)[i] = q_src[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
     uint group = block.y * 128 + sg * 32;
     if (group >= params.score_stride) return;
-    uint row = params.first_row + block.x * 8;
     uint r = matrix_row(lane);
     uint c = matrix_col(lane);
     device const bfloat *keys = index_key(pages, group, params.quantized);
-    simdgroup_float8x8 acc[4][4];
-    for (uint i = 0; i < 4; ++i)
+    simdgroup_float8x8 acc[2][4];
+    for (uint i = 0; i < 2; ++i)
         for (uint j = 0; j < 4; ++j)
             acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
     #pragma unroll
     for (uint d = 0; d < IndexDim; d += 8) {
-        simdgroup_float8x8 q[4];
-        simdgroup_bfloat8x8 k[4];
-        for (uint t = 0; t < 4; ++t) {
-            simdgroup_load(q[t], query + (row * IndexHeads + t * 8) * IndexDim + d, IndexDim);
-            simdgroup_load(k[t], keys + t * 8 * IndexDim + d, IndexDim, ulong2(0), true);
-        }
-        for (uint i = 0; i < 4; ++i)
-            for (uint j = 0; j < 4; ++j)
-                simdgroup_multiply_accumulate(acc[i][j], q[i], k[j], acc[i][j]);
-    }
-    for (uint i = 0; i < 4; ++i) {
-        uint target = block.x * 8 + 2 * i + r / 4;
+        simdgroup_float8x8 q0, q1;
+        simdgroup_load(q0, q_tg + d, IndexDim);
+        simdgroup_load(q1, q_tg + 8 * IndexDim + d, IndexDim);
+        #pragma unroll
         for (uint j = 0; j < 4; ++j) {
-            float2 values = max(0.0f, float2(acc[i][j].thread_elements()[0],acc[i][j].thread_elements()[1]));
+            simdgroup_bfloat8x8 k;
+            simdgroup_load(k, keys + j * 8 * IndexDim + d, IndexDim, ulong2(0), true);
+            simdgroup_multiply_accumulate(acc[0][j], q0, k, acc[0][j]);
+            simdgroup_multiply_accumulate(acc[1][j], q1, k, acc[1][j]);
+        }
+    }
+    for (uint i = 0; i < 2; ++i) {
+        uint target = block.x * 4 + 2 * i + r / 4;
+        for (uint j = 0; j < 4; ++j) {
+            float2 values = max(0.0f, float2(acc[i][j].thread_elements()[0], acc[i][j].thread_elements()[1]));
             values += simd_shuffle_xor(values, 2);
             values += simd_shuffle_xor(values, 4);
             uint offset = group + j * 8 + c;

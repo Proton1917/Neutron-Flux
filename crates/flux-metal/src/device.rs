@@ -288,6 +288,46 @@ impl Encoder<'_> {
         );
     }
 
+    pub(crate) fn dispatch_indirect(
+        &self,
+        name: &'static str,
+        buffers: &[&Buffer],
+        params: &[u32],
+        indirect: &Buffer,
+        threads: usize,
+    ) {
+        let state = &self.gpu.pipelines[name];
+        debug_assert!(threads <= state.maxTotalThreadsPerThreadgroup());
+        self.raw.setComputePipelineState(state);
+        for (index, buffer) in buffers.iter().enumerate() {
+            unsafe {
+                self.raw
+                    .setBuffer_offset_atIndex(Some(&buffer.raw), buffer.offset, index)
+            };
+        }
+        if !params.is_empty() {
+            unsafe {
+                self.raw.setBytes_length_atIndex(
+                    NonNull::from(&params[0]).cast(),
+                    size_of_val(params),
+                    buffers.len(),
+                );
+            }
+        }
+        unsafe {
+            self.raw
+                .dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    &indirect.raw,
+                    indirect.offset,
+                    MTLSize {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    },
+                );
+        }
+    }
+
     pub(crate) fn submit(self) -> Submission {
         self.raw.endEncoding();
         self.command.commit();

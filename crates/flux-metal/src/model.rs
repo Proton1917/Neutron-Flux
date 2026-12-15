@@ -229,6 +229,13 @@ impl Model {
         Ok(())
     }
 
+    pub fn shed_under_pressure(&mut self, drop_layers: usize) -> Result<bool> {
+        if let Self::Qwen4(model) = self {
+            return autoreleasepool(|_| model.shed_under_pressure(drop_layers));
+        }
+        Ok(false)
+    }
+
     pub fn options(&self) -> &Options {
         match self {
             Self::Qwen4(model) => &model.options,

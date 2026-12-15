@@ -310,7 +310,7 @@ impl AttentionState {
                 let (kernel, grid, threads) = if rows > SPLIT_ROWS {
                     (
                         "attention_index_qk",
-                        [rows.div_ceil(8), groups.div_ceil(128), 1],
+                        [rows.div_ceil(4), groups.div_ceil(128), 1],
                         128,
                     )
                 } else {

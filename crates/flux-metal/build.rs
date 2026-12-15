@@ -35,7 +35,10 @@ fn main() {
     for entry in fs::read_dir("shaders").unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_some_and(|ext| ext == "metal") {
-            let mpp = path.file_stem().is_some_and(|name| name == "affine_mpp");
+            let mpp = path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.ends_with("_mpp"));
             if mpp && !metal4 {
                 continue;
             }

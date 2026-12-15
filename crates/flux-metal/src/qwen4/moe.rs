@@ -92,7 +92,7 @@ pub(crate) struct MoeScratch {
     shared_weights: Buffer,
     hidden: Buffer,
     projected: Buffer,
-    tile_count: Buffer,
+    dispatch: Buffer,
     tiles: Buffer,
 }
 
@@ -106,7 +106,7 @@ impl MoeScratch {
             shared_weights: floats(1)?,
             hidden: floats(SLOTS * EXPERT_WIDTH)?,
             projected: floats(SLOTS * HIDDEN)?,
-            tile_count: gpu.alloc(size_of::<u32>())?,
+            dispatch: gpu.alloc(12 * size_of::<u32>())?,
             tiles: gpu.alloc(tile_capacity(rows) * (TILE_ROWS + 2) * size_of::<u32>())?,
         })
     }
@@ -303,6 +303,32 @@ impl Moe {
     ) -> Result<f64> {
         debug_assert!(scratch.logits.len() >= rows * EXPERTS * size_of::<f32>());
         debug_assert!(output.len() >= rows * HIDDEN * size_of::<f32>());
+        let grouped = !self.mtp && (self.mlx || rows >= 8);
+        let short = grouped && self.mlx && rows <= 8;
+        let single = short && rows == 1;
+        let (kernels, tile_cols, group_threads) = match (self.mlx, grouped) {
+            (false, false) => (["moe_gate_up", "moe_down"], [8, 8], 256),
+            (false, true) => (["moe_group_gate_up", "moe_group_down"], [16, 32], 32),
+            (true, false) => (["moe_affine_gate_up", "moe_affine_down"], [8, 8], 256),
+            (true, true) if single => (
+                ["moe_affine_single_gate_up", "moe_affine_single_down"],
+                [8, 16],
+                128,
+            ),
+            (true, true) if short => (
+                ["moe_affine_short_gate_up", "moe_affine_short_down"],
+                [8, 16],
+                128,
+            ),
+            (true, true) => (
+                ["moe_affine_group_gate_up", "moe_affine_group_down"],
+                [16, 32],
+                32,
+            ),
+        };
+        let gate_blocks = EXPERT_WIDTH / tile_cols[0];
+        let down_blocks = HIDDEN / tile_cols[1];
+        let shared_tiles = rows.div_ceil(TILE_ROWS);
         self.router.encode(enc, input, &scratch.logits, rows);
         enc.dispatch(
             "moe_route",
@@ -313,9 +339,14 @@ impl Moe {
                 &scratch.route_indices,
                 &scratch.route_weights,
                 &scratch.shared_weights,
-                &scratch.tile_count,
+                &scratch.dispatch,
             ],
-            &[self.mlx as u32],
+            &[
+                self.mlx as u32,
+                gate_blocks as u32,
+                down_blocks as u32,
+                shared_tiles as u32,
+            ],
             [rows, 1, 1],
             32,
         );
@@ -333,50 +364,40 @@ impl Moe {
         for shard in self.shards.iter().chain(&self.routed) {
             enc.use_resource(shard, false);
         }
-        let grouped = !self.mtp && (self.mlx || rows >= 8);
-        let short = grouped && self.mlx && rows <= 8;
-        if grouped {
+        if grouped && !single {
             enc.dispatch(
                 "moe_group",
-                &[&scratch.route_indices, &scratch.tile_count, &scratch.tiles],
+                &[&scratch.route_indices, &scratch.dispatch, &scratch.tiles],
                 &[(rows * TOP_K) as u32],
                 [EXPERTS, 1, 1],
                 32,
             );
         }
-        let (kernels, tile_cols) = match (self.mlx, grouped) {
-            (false, false) => (["moe_gate_up", "moe_down"], [8, 8]),
-            (false, true) => (["moe_group_gate_up", "moe_group_down"], [16, 32]),
-            (true, false) => (["moe_affine_gate_up", "moe_affine_down"], [8, 8]),
-            (true, true) if short => (["moe_affine_gate_up", "moe_affine_short_down"], [8, 16]),
-            (true, true) => (
-                ["moe_affine_group_gate_up", "moe_affine_group_down"],
-                [16, 32],
-            ),
-        };
-        for (name, x, y, blocks, by_expert) in [
-            (
-                kernels[0],
-                input,
-                &scratch.hidden,
-                EXPERT_WIDTH / tile_cols[0],
-                grouped && !short,
-            ),
+        for (name, x, y, blocks, indirect_offset) in [
+            (kernels[0], input, &scratch.hidden, gate_blocks, 16),
             (
                 kernels[1],
                 &scratch.hidden,
                 &scratch.projected,
-                HIDDEN / tile_cols[1],
-                grouped,
+                down_blocks,
+                32,
             ),
         ] {
-            if by_expert {
+            if single {
                 enc.dispatch(
                     name,
-                    &[&self.experts, &scratch.tile_count, &scratch.tiles, x, y],
+                    &[&self.experts, &scratch.route_indices, x, y],
+                    &[],
+                    [blocks, SLOTS, 1],
+                    group_threads,
+                );
+            } else if grouped {
+                enc.dispatch_indirect(
+                    name,
+                    &[&self.experts, &scratch.dispatch, &scratch.tiles, x, y],
                     &[rows as u32],
-                    [blocks, rows.div_ceil(TILE_ROWS) + tile_capacity(rows), 1],
-                    32,
+                    &scratch.dispatch.slice(indirect_offset),
+                    group_threads,
                 );
             } else {
                 enc.dispatch(
@@ -384,7 +405,7 @@ impl Moe {
                     &[&self.experts, &scratch.route_indices, x, y],
                     &[self.mtp as u32],
                     [blocks, SLOTS, rows],
-                    256,
+                    group_threads,
                 );
             }
         }

@@ -269,13 +269,25 @@ impl Worker {
         job.request = request;
         let limit = self.options.context_length;
         let length = prompt.tokens.len();
-        if length > limit || job.request.max_tokens > limit - length {
+        if length >= limit {
             return Err(EngineError::ContextLengthExceeded {
                 prompt: length,
                 requested: job.request.max_tokens,
                 limit,
             }
             .into());
+        }
+        if job.request.max_tokens > limit - length {
+            if job.request.clamp_max_tokens {
+                job.request.max_tokens = limit - length;
+            } else {
+                return Err(EngineError::ContextLengthExceeded {
+                    prompt: length,
+                    requested: job.request.max_tokens,
+                    limit,
+                }
+                .into());
+            }
         }
         let active = self
             .cache

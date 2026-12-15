@@ -120,6 +120,13 @@ kernel void hc_down(device float *weight [[buffer(0)]],
         auto b = w.slice<block, block>(k, n);
         op.run(a, b, acc);
     }
+    #pragma clang loop unroll(full)
+    for (ushort i = 0; i < acc.get_capacity(); ++i) {
+        if (acc.is_valid_element(i)) {
+            float v = acc[i] * 0.25f;
+            acc[i] = v / (1.0f + exp(-v));
+        }
+    }
     auto result = output.slice<block, block>(n, m);
     acc.store(result);
 }

@@ -93,7 +93,34 @@ impl Mixer {
         self.mix_normalized(enc, work, rows, tap);
     }
 
+    fn fused_inject(&self, rows: usize) -> Option<(&Matrix, &crate::dense::Affine)> {
+        if rows < 32 {
+            return None;
+        }
+        let weight = self.inject.as_ref()?;
+        let affine = weight.affine4_64()?;
+        Some((weight, affine))
+    }
+
     pub(super) fn normalize(&self, enc: &Encoder<'_>, work: &Work, input: &Buffer, rows: usize) {
+        if let Some((weight, affine)) = self.fused_inject(rows) {
+            enc.dispatch(
+                "hc_rms_inject",
+                &[
+                    input,
+                    &self.norm,
+                    &work.normalized,
+                    &weight.weight,
+                    &affine.scale,
+                    &affine.bias,
+                    &work.gain_partials,
+                ],
+                &[],
+                [rows * STREAMS, 1, 1],
+                256,
+            );
+            return;
+        }
         enc.dispatch(
             "hc_rms",
             &[input, &self.norm, &work.normalized],
@@ -104,6 +131,26 @@ impl Mixer {
     }
 
     pub(super) fn inject_normalize(&self, enc: &Encoder<'_>, work: &Work, rows: usize) {
+        if let Some((weight, affine)) = self.fused_inject(rows) {
+            enc.dispatch(
+                "hc_residual_rms_inject",
+                &[
+                    &work.streams,
+                    &self.norm,
+                    &work.normalized,
+                    &work.block,
+                    &work.gains,
+                    &weight.weight,
+                    &affine.scale,
+                    &affine.bias,
+                    &work.gain_partials,
+                ],
+                &[],
+                [rows * STREAMS, 1, 1],
+                256,
+            );
+            return;
+        }
         enc.dispatch(
             "hc_residual_rms",
             &[
@@ -177,11 +224,19 @@ impl Mixer {
                 );
             } else {
                 self.down.encode(enc, &work.normalized, &work.low, rows);
+                enc.dispatch("hc_silu", &[&work.low], &[], [rows, 1, 1], 64);
             }
-            if let Some(weight) = self.inject.as_ref() {
+            if self.fused_inject(rows).is_some() {
+                enc.dispatch(
+                    "hc_gain_sum",
+                    &[&work.gain_partials, &work.gains],
+                    &[rows as u32],
+                    [rows.div_ceil(64), 1, 1],
+                    64,
+                );
+            } else if let Some(weight) = self.inject.as_ref() {
                 weight.encode(enc, &work.normalized, &work.gains, rows);
             }
-            enc.dispatch("hc_silu", &[&work.low], &[], [rows, 1, 1], 64);
         }
         let tap = tap.map_or(u32::MAX, |index| index as u32);
         if rows.is_multiple_of(64)

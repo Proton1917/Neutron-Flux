@@ -51,26 +51,85 @@ kernel void greedy_tokens(device const Best *tiles [[buffer(0)]],
     if (lane == 0) tokens[row] = isfinite(best.score) ? best.token : UINT_MAX;
 }
 
-// 对应首选 token 的未归一化权重为 1。分块计算分母，给递归草稿估计继续预测的收益。
-kernel void draft_mass(device const float *logits [[buffer(0)]],
-                       device const uint *token [[buffer(1)]],
-                       device float *mass [[buffer(2)]],
-                       constant uint &vocab [[buffer(3)]],
-                       uint group [[threadgroup_position_in_grid]],
-                       uint tid [[thread_index_in_threadgroup]],
-                       uint lane [[thread_index_in_simdgroup]],
-                       uint sg [[simdgroup_index_in_threadgroup]]) {
-    threadgroup float part[8];
-    float peak = logits[min(token[0], vocab - 1)];
-    float sum = 0;
-    uint first = 2048 * group;
-    for (uint i = first + tid; i < min(first + 2048, vocab); i += 256)
-        sum += exp(logits[i] - peak);
-    sum = simd_sum(sum);
-    if (lane == 0) part[sg] = sum;
+struct BestMass {
+    float score;
+    uint token;
+    float sum;
+    uint pad;
+};
+
+// 单遍扫描 logits 同时完成 argmax 和相对块峰值的指数和，免去草稿阶段二次读回词表。
+kernel void greedy_tiles_mass(device const float *logits [[buffer(0)]],
+                              device BestMass *tiles [[buffer(1)]],
+                              constant uint &vocab [[buffer(2)]],
+                              uint group [[threadgroup_position_in_grid]],
+                              uint tid [[thread_index_in_threadgroup]],
+                              uint lane [[thread_index_in_simdgroup]],
+                              uint sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup Best partial[8];
+    threadgroup float sum_part[8];
+    threadgroup float tile_peak;
+    Best best = {-INFINITY, UINT_MAX};
+    float vals[8];
+    uint first = group * 2048;
+    uint end = min(first + 2048, vocab);
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        uint token = first + j * 256 + tid;
+        float v = token < end ? logits[token] : -INFINITY;
+        vals[j] = v;
+        if (token < end) best = higher(best, Best{v, token});
+    }
+    best = reduce_best(best);
+    if (lane == 0) partial[sg] = best;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (sg == 0) {
-        sum = simd_sum(lane < 8 ? part[lane] : 0.0f);
-        if (lane == 0) mass[group] = sum;
+        best = reduce_best(lane < 8 ? partial[lane] : Best{-INFINITY, UINT_MAX});
+        if (lane == 0) {
+            tile_peak = best.score;
+            partial[0] = best;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float peak = tile_peak;
+    float sum = 0.0f;
+    #pragma unroll
+    for (uint j = 0; j < 8; ++j) {
+        uint token = first + j * 256 + tid;
+        if (token < end) sum += exp(vals[j] - peak);
+    }
+    sum = simd_sum(sum);
+    if (lane == 0) sum_part[sg] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0) {
+        float total = simd_sum(lane < 8 ? sum_part[lane] : 0.0f);
+        if (lane == 0) {
+            Best top = partial[0];
+            tiles[group] = BestMass{top.score, top.token, total, 0u};
+        }
+    }
+}
+
+kernel void greedy_tokens_mass(device const BestMass *tiles [[buffer(0)]],
+                               device uint *out [[buffer(1)]],
+                               constant uint &count [[buffer(2)]],
+                               uint lane [[thread_index_in_simdgroup]]) {
+    Best best = {-INFINITY, UINT_MAX};
+    for (uint i = lane; i < count; i += 32) {
+        BestMass t = tiles[i];
+        best = higher(best, Best{t.score, t.token});
+    }
+    best = reduce_best(best);
+    float mass = 0.0f;
+    if (isfinite(best.score)) {
+        for (uint i = lane; i < count; i += 32) {
+            BestMass t = tiles[i];
+            if (isfinite(t.score)) mass += t.sum * exp(t.score - best.score);
+        }
+        mass = simd_sum(mass);
+    }
+    if (lane == 0) {
+        out[0] = isfinite(best.score) ? best.token : UINT_MAX;
+        out[1] = as_type<uint>(mass);
     }
 }

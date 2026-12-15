@@ -224,10 +224,14 @@ pub(crate) async fn generate(
         }
         tokio::task::yield_now().await;
         job.check()?;
-        anyhow::ensure!(
-            flux_metal::Memory::pressure_level()? == 1,
-            "系统内存压力升高，当前生成已停止"
-        );
+        if flux_metal::Memory::pressure_level()? != 1 {
+            active.relieve_pressure(model, job).await?;
+        }
+        let page_tokens = model.borrow().page_tokens();
+        let next_pos = active.session.len();
+        if next_pos.is_multiple_of(page_tokens) && job.request.clamp_max_tokens {
+            active.ensure_page_headroom(model, job).await?;
+        }
         let session = &mut active.session;
         let slots = options.context_length - session.len();
         let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
