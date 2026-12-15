@@ -58,6 +58,120 @@ __global__ void prepare_kv_index(const Params *p, int layer, int shift, float *q
     pdl_signal();
 }
 
+// 树模式 KV 与索引键准备：同时支持主干全注意力（layer 0..9）与批量 MTP 树草拟（layer 10 -> tree_layer 0）。
+__global__ void prepare_kv_index_tree(const Params *p, int layer, float *q, const float *k, const float *v,
+                                      float *qk, const bf16 *qw, const bf16 *kw, const bf16 *iq) {
+    pdl_wait();
+    int head = blockIdx.x;
+    int row = blockIdx.y;
+    int u = p->tree.slot[row];
+    int pos = p->position + p->tree.depth[u];
+    int tl = layer == 10 ? 0 : layer;
+    int col = threadIdx.x;
+    if (head < 18) {
+        bool query = head < 16;
+        int base = query ? row * Width + head * 512 : row * 512 + (head - 16) * 256;
+        const float *x = query ? q + base : k + base;
+        const bf16 *weight = query ? qw : kw;
+        float a = x[col];
+        float b = x[col ^ 32];
+        float r = rsqrtf(reduce(a * a) / 256.f + 1e-6f);
+        float y = rotary(p, a * r * (1.f + float(weight[col])), b * r * (1.f + float(weight[col ^ 32])),
+                         pos, col);
+        if (query) {
+            q[base + col] = y;
+        } else {
+            int i = (head - 16) * 256 + col;
+            int dst = (tl * DraftWidth + u) * 512 + i;
+            p->tree.kv_k[dst] = bf16(y);
+            p->tree.kv_v[dst] = bf16(v[base + col]);
+        }
+        pdl_signal();
+        return;
+    }
+    int ih = head - 18;
+    float *src = qk + row * 640 + ih * 128;
+    if (ih == 4) {
+        if (col < 128)
+            p->tree.kv_raw[(tl * DraftWidth + u) * 128 + col] = src[col];
+        pdl_signal();
+        return;
+    }
+    float a = col < 128 ? src[col] : 0.f;
+    float b = col < 128 ? src[col ^ 32] : 0.f;
+    float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
+    if (col < 128)
+        src[col] = rotary(p, a * r * (1.f + float(iq[col])), b * r * (1.f + float(iq[col ^ 32])), pos, col);
+    pdl_signal();
+}
+
+// 树模式分支局部 4-token 压缩索引键：深度 <= 7 的任一分支最多新完成 2 组（g0 = pos/4, g0+1）。
+__global__ void tree_compress_index(const Params *p, int layer, const bf16 *weight) {
+    pdl_wait();
+    int row = blockIdx.x;
+    int slot = blockIdx.y;
+    int u = p->tree.slot[row];
+    int tok_pos = p->position + p->tree.depth[u];
+    int g0 = p->position / 4;
+    int g = g0 + slot;
+    if (g * 4 + 3 > tok_pos)
+        return;
+    int tl = layer == 10 ? 0 : layer;
+    int col = threadIdx.x;
+    float a = 0.f, b = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        int t = g * 4 + i;
+        const float *raw_row =
+            t < p->position ? p->page(layer, t).raw[t % PageTokens]
+                            : p->tree.kv_raw + (tl * DraftWidth + p->tree.anc[u][t - p->position]) * 128;
+        a += raw_row[col] * 0.25f;
+        b += raw_row[col ^ 32] * 0.25f;
+    }
+    float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
+    p->tree.kv_compact[((tl * DraftWidth + u) * 2 + slot) * 128 + col] =
+        bf16(rotary(p, a * r * (1.f + float(weight[col])), b * r * (1.f + float(weight[col ^ 32])), g * 4,
+                    col));
+    pdl_signal();
+}
+
+__global__ void commit_tree_kv(const Params *p) {
+    int d = blockIdx.x;
+    int layer = blockIdx.y;
+    int u = p->commit_path.nodes[d];
+    int tok_pos = p->position + d;
+    auto &page = p->page(layer, tok_pos);
+    int slot = tok_pos % PageTokens;
+    int t = threadIdx.x;
+    const bf16 *sk = p->tree.kv_k + (layer * DraftWidth + u) * 512;
+    const bf16 *sv = p->tree.kv_v + (layer * DraftWidth + u) * 512;
+    reinterpret_cast<u32 *>(page.k[slot])[t] = reinterpret_cast<const u32 *>(sk)[t];
+    reinterpret_cast<u32 *>(page.v[slot])[t] = reinterpret_cast<const u32 *>(sv)[t];
+    if (t < 128)
+        page.raw[slot][t] = p->tree.kv_raw[(layer * DraftWidth + u) * 128 + t];
+}
+
+// 单核融合 10 层全注意力压缩索引键更新，可直接入图。
+__global__ void commit_tree_compress_all(const Params *p, const bf16 *const *iks) {
+    int pos = p->position + blockIdx.x;
+    if ((pos & 3) != 3)
+        return;
+    int layer = blockIdx.y;
+    const bf16 *weight = iks[layer];
+    int first = (pos - 3) % PageTokens;
+    auto &page = p->page(layer, pos);
+    int col = threadIdx.x;
+    float a = 0.f, b = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        a += page.raw[first + i][col] * 0.25f;
+        b += page.raw[first + i][col ^ 32] * 0.25f;
+    }
+    float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
+    page.compact[first / 4][col] = bf16(rotary(p, a * r * (1.f + float(weight[col])),
+                                               b * r * (1.f + float(weight[col ^ 32])), pos - 3, col));
+}
+
 __global__ void compress_index(const Params *p, int layer, int shift, const bf16 *weight) {
     pdl_wait();
     int pos = p->position + shift + blockIdx.x;
@@ -103,11 +217,41 @@ __global__ void index_scores(const Params *p, int layer, int shift, const float 
     pdl_signal();
 }
 
+__global__ void index_scores_tree(const Params *p, int layer, const float *qk, float *scores, int pitch) {
+    pdl_wait();
+    int row = blockIdx.y;
+    int u = p->tree.slot[row];
+    int groups = (p->position + p->tree.depth[u] + 1) / 4;
+    if (groups <= MaxGroups)
+        return;
+    int g0 = p->position / 4;
+    int tl = layer == 10 ? 0 : layer;
+    int lane = threadIdx.x & 31;
+    for (int g = blockIdx.x * 8 + (threadIdx.x / 32); g < groups; g += gridDim.x * 8) {
+        const bf16 *k = g < g0 ? p->page(layer, g * 4).compact[g % (PageTokens / 4)]
+                               : p->tree.kv_compact + ((tl * DraftWidth + u) * 2 + (g - g0)) * 128;
+        float total = 0;
+#pragma unroll
+        for (int h = 0; h < 4; h++) {
+            float dot = 0;
+#pragma unroll
+            for (int i = lane; i < 128; i += 32)
+                dot += float(k[i]) * qk[row * 640 + h * 128 + i];
+            total += fmaxf(0.f, warp_sum(dot));
+        }
+        if (lane == 0)
+            scores[row * pitch + g] = total;
+    }
+    pdl_signal();
+}
+
 // QSA 分数非负。按最高有效字节逐次缩小第 512 名的范围，保留完整的 FP32 比较精度。
+template <bool Tree = false>
 __global__ void select_groups(const Params *p, int shift, const float *scores, int pitch, u32 *selected) {
     pdl_wait();
     int row = blockIdx.x;
-    int groups = (p->position + shift + row + 1) / 4;
+    int groups =
+        (p->position + (Tree ? int(p->tree.depth[p->tree.slot[row]]) : (shift + row)) + 1) / 4;
     if (groups <= MaxGroups)
         return;
     using Scan = cub::BlockScan<u32, 256>;
@@ -255,13 +399,13 @@ __global__ void attention(const Params *p, int layer, int shift, const float *qu
 }
 
 // 先按每个分片的局部最大值归一化，再以全局最大值合并；短批次直接打包进 xp/gsum 供 o_proj 使用。
-template <bool PackX>
+template <bool PackX, bool Tree = false>
 __global__ void merge_attention(const Params *p, int shift, const float *query, const float *shards,
                                 float *out, uint4 *xp, float4 *gsum) {
     pdl_wait();
     int row = blockIdx.y;
     int head = blockIdx.x;
-    int visible = p->position + shift + row + 1;
+    int visible = p->position + (Tree ? int(p->tree.depth[p->tree.slot[row]]) : (shift + row)) + 1;
     int parts = (min(visible / 4, MaxGroups) * 4 + visible % 4 + Tile - 1) / Tile;
     int t = threadIdx.x;
     const float *data = shards + (row * 16 + head) * Parts * PartSize;
@@ -303,14 +447,16 @@ __global__ void merge_attention(const Params *p, int shift, const float *query, 
     pdl_signal();
 }
 
-// 4-warp GQA-8 Tensor Core BF16 解码注意力（Tile=32，128-bit 协作载入 K/V，4 warp 分担 QK 与 PV）。
+// 4-warp GQA-8 Tensor Core BF16 解码注意力（Tile=32，128-bit 协作载入 K/V，Tree 模式零掩码直接按祖先索引读取）。
+template <bool Tree = false>
 __global__ void attention_gqa_tc(const Params *p, int layer, int shift, const float * __restrict__ query,
                                  const u32 * __restrict__ groups, float * __restrict__ out) {
     pdl_wait();
     int kv_head = blockIdx.x;
     int row = blockIdx.y;
     int part = blockIdx.z;
-    int visible = p->position + shift + row + 1;
+    int u = Tree ? int(p->tree.slot[row]) : row;
+    int visible = p->position + (Tree ? int(p->tree.depth[u]) : (shift + row)) + 1;
     int total_len = min(visible / 4, MaxGroups) * 4 + visible % 4;
     int block_first = part * Tile;
     int block_cnt = min(Tile, total_len - block_first);
@@ -323,6 +469,7 @@ __global__ void attention_gqa_tc(const Params *p, int layer, int shift, const fl
     int tid4 = lane & 3;
     const u32 *selection = groups + row * MaxGroups;
     int key_offset = kv_head * 256;
+    int tl = Tree ? (layer == 10 ? 0 : layer) : 0;
 
     __shared__ int s_pos[Tile];
     if (threadIdx.x < block_cnt)
@@ -333,8 +480,18 @@ __global__ void attention_gqa_tc(const Params *p, int layer, int shift, const fl
     for (int t = warp; t < Tile; t += 4) {
         if (t < block_cnt) {
             int pos = s_pos[t];
-            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(
-                p->page(layer, pos).k[pos % PageTokens] + key_offset)[lane];
+            const bf16 *k_src;
+            if constexpr (Tree) {
+                if (pos < p->position) {
+                    k_src = p->page(layer, pos).k[pos % PageTokens] + key_offset;
+                } else {
+                    int anc_node = p->tree.anc[u][pos - p->position];
+                    k_src = p->tree.kv_k + (tl * DraftWidth + anc_node) * 512 + key_offset;
+                }
+            } else {
+                k_src = p->page(layer, pos).k[pos % PageTokens] + key_offset;
+            }
+            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(k_src)[lane];
         } else {
             reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
         }
@@ -378,8 +535,18 @@ __global__ void attention_gqa_tc(const Params *p, int layer, int shift, const fl
     for (int t = warp; t < Tile; t += 4) {
         if (t < block_cnt) {
             int pos = s_pos[t];
-            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(
-                p->page(layer, pos).v[pos % PageTokens] + key_offset)[lane];
+            const bf16 *v_src;
+            if constexpr (Tree) {
+                if (pos < p->position) {
+                    v_src = p->page(layer, pos).v[pos % PageTokens] + key_offset;
+                } else {
+                    int anc_node = p->tree.anc[u][pos - p->position];
+                    v_src = p->tree.kv_v + (tl * DraftWidth + anc_node) * 512 + key_offset;
+                }
+            } else {
+                v_src = p->page(layer, pos).v[pos % PageTokens] + key_offset;
+            }
+            reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(v_src)[lane];
         } else {
             reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
         }
@@ -484,8 +651,34 @@ struct Attention {
     bool run(Device &gpu, const Params *p, int layer, int shift, int n, int end, const float *x, float *y,
              float *query, float *key, float *value, float *qk, float *context, float *scores,
              u32 *selection, float *partial, float *split_part, uint4 *xp, float4 *gsum,
-             bool x_ready = false, bool allow_split8 = false) const {
+             bool x_ready = false, bool allow_split8 = false, bool tree = false) const {
         projections(gpu, x, n, xp, gsum, x_ready, {q, query}, {k, key}, {v, value}, {index, qk});
+        if (tree) {
+            launch_pdl(dim3(23, n), 256, gpu.stream, prepare_kv_index_tree, p, layer, query,
+                       (const float *)key, (const float *)value, qk, qw, kw, iq);
+            if (!y)
+                return false;
+            if (end / 4 > MaxGroups) {
+                int pitch = end / 4;
+                launch_pdl(dim3(n, 2), 128, gpu.stream, tree_compress_index, p, layer, ik);
+                launch_pdl(dim3(std::min((pitch + 7) / 8, 256), n), 256, gpu.stream, index_scores_tree, p,
+                           layer, (const float *)qk, scores, pitch);
+                launch_pdl(n, 256, gpu.stream, select_groups<true>, p, 0, (const float *)scores, pitch,
+                           selection);
+            }
+            launch_pdl(dim3(2, n, Parts), 128, gpu.stream, attention_gqa_tc<true>, p, layer, 0,
+                       (const float *)query, (const u32 *)selection, partial);
+            if (allow_split8 && output.pw) {
+                launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<true, true>, p, 0,
+                           (const float *)query, (const float *)partial, context, xp, gsum);
+                linear_out_split8(gpu, output, context, split_part, xp, gsum, n, true);
+                return true;
+            }
+            launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<false, true>, p, 0,
+                       (const float *)query, (const float *)partial, context, xp, gsum);
+            linear(gpu, output, context, y, n, xp, gsum);
+            return false;
+        }
         launch_pdl(dim3(23, n), 256, gpu.stream, prepare_kv_index, p, layer, shift, query,
                    (const float *)key, (const float *)value, qk, qw, kw, iq);
         launch_pdl(n, 128, gpu.stream, compress_index, p, layer, shift, ik);
@@ -495,19 +688,19 @@ struct Attention {
             int pitch = end / 4;
             launch_pdl(dim3(std::min((pitch + 7) / 8, 256), n), 256, gpu.stream, index_scores, p, layer,
                        shift, (const float *)qk, scores, pitch);
-            launch_pdl(n, 256, gpu.stream, select_groups, p, shift, (const float *)scores, pitch,
+            launch_pdl(n, 256, gpu.stream, select_groups<false>, p, shift, (const float *)scores, pitch,
                        selection);
         }
         if (n <= DraftWidth) {
-            launch_pdl(dim3(2, n, Parts), 128, gpu.stream, attention_gqa_tc, p, layer, shift,
+            launch_pdl(dim3(2, n, Parts), 128, gpu.stream, attention_gqa_tc<false>, p, layer, shift,
                        (const float *)query, (const u32 *)selection, partial);
             if (allow_split8 && output.pw) {
-                launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<true>, p, shift,
+                launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<true, false>, p, shift,
                            (const float *)query, (const float *)partial, context, xp, gsum);
                 linear_out_split8(gpu, output, context, split_part, xp, gsum, n, true);
                 return true;
             }
-            launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<false>, p, shift,
+            launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<false, false>, p, shift,
                        (const float *)query, (const float *)partial, context, xp, gsum);
         } else {
             attention<false>

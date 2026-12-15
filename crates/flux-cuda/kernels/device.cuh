@@ -87,9 +87,9 @@ struct Event {
 };
 
 struct Device {
-    Stream stream;
+    Stream stream, aux;
     Blas blas;
-    Event begin, end;
+    Event begin, end, ev1, ev2;
 
     Device() {
         check(cublasSetStream(blas.value, stream));
@@ -127,6 +127,27 @@ struct State {
     float previous[DraftWidth][Width];
 };
 
+struct TreeInfo {
+    int active;
+    int8_t parent[DraftWidth];
+    int8_t depth[DraftWidth];
+    int8_t slot[DraftWidth];
+    int8_t anc[DraftWidth][DraftWidth];
+    bf16 *kv_k;
+    bf16 *kv_v;
+    float *kv_raw;
+    bf16 *kv_compact;
+    float *conv;
+    float *streams;
+    float *emb;
+    float *gdn_kv;
+    float *gdn_ab;
+};
+
+struct CommitPath {
+    int8_t nodes[DraftWidth];
+};
+
 struct Params {
     State *state;
     KvPage **pages;
@@ -135,6 +156,10 @@ struct Params {
     const u32 *coordinates;
     int grid_end, delta;
     u32 mask0, mask1;
+    int topk_k;
+    CommitPath commit_path;
+    uint8_t draft_pages[16];
+    TreeInfo tree;
     __device__ int rotary_position(int token, int col) const {
         return token < grid_end ? coordinates[token * 3 + (col & 31) % 3] : token - delta;
     }

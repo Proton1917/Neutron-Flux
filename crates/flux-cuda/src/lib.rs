@@ -75,6 +75,7 @@ pub struct Session {
     handle: *mut c_void,
     tokens: Vec<u32>,
     pending: usize,
+    pending_tree: Vec<u32>,
 }
 
 impl Session {
@@ -225,17 +226,22 @@ impl Model {
             handle,
             tokens: vec![],
             pending: 0,
+            pending_tree: vec![],
         })
     }
 
     pub fn fork(&self, source: &Session) -> Result<Session> {
-        ensure!(source.pending == 0, "请先提交验证块");
+        ensure!(
+            source.pending == 0 && source.pending_tree.is_empty(),
+            "请先提交验证块"
+        );
         let mut handle = ptr::null_mut();
         ffi::check(unsafe { ffi::nf_session(self.handle, source.handle, &mut handle) })?;
         Ok(Session {
             handle,
             tokens: source.tokens.clone(),
             pending: 0,
+            pending_tree: vec![],
         })
     }
 
@@ -274,6 +280,7 @@ impl Model {
         let n = tokens.len();
         ensure!(
             state.pending == 0
+                && state.pending_tree.is_empty()
                 && n > 0
                 && n <= self.options.chunk_size.max(self.draft_width())
                 && pos + n <= self.options.context_length,
@@ -379,11 +386,13 @@ impl Model {
                 && plan.depth <= uniforms.len()
                 && !state.is_empty()
                 && state.pending == 0
+                && state.pending_tree.is_empty()
                 && state.len() + plan.depth <= self.options.context_length
                 && (anchor as usize) < VOCAB,
             "MTP 预测超出范围"
         );
         let mut tokens = vec![0; plan.depth];
+        let mut parents = vec![0u8; plan.depth];
         let k = match (sampling.temperature, sampling.top_k) {
             (0., _) => 0,
             (_, 0) => 32,
@@ -407,11 +416,19 @@ impl Model {
                 uniforms.as_ptr(),
                 candidates.as_mut_ptr(),
                 tokens.as_mut_ptr(),
+                parents.as_mut_ptr(),
                 &mut count,
                 &mut gpu_seconds,
             )
         })?;
         tokens.truncate(count);
+        parents.truncate(count);
+        let branching = k > 0
+            && parents
+                .iter()
+                .enumerate()
+                .any(|(i, &p)| usize::from(p) != i);
+        let parents = if branching { parents } else { Vec::new() };
         let distributions = if k == 0 {
             tokens.iter().map(|&t| vec![(t, 1.)]).collect()
         } else {
@@ -428,9 +445,134 @@ impl Model {
         };
         Ok(Proposal {
             tokens,
+            parents,
             distributions,
             gpu_seconds,
         })
+    }
+
+    pub fn verify_tree(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        parents: &[u8],
+        output: Output,
+    ) -> Result<Forward> {
+        let pos = state.len();
+        let n = tokens.len();
+        ensure!(
+            self.draft_width() > 1
+                && state.pending == 0
+                && state.pending_tree.is_empty()
+                && n > 0
+                && n <= self.draft_width()
+                && parents.len() == n
+                && parents[0] == 0,
+            "草稿树验证参数超出范围或仍有待提交的验证块"
+        );
+        let output = match output {
+            Output::Last => Output::All,
+            Output::None => bail!("验证需要输出"),
+            head => head,
+        };
+        let ple = self
+            .storage
+            .prefetch_tree(&state.tokens[pos.saturating_sub(2)..], tokens, parents)?
+            .wait()?;
+        ensure!(ple.len() == n * BYTES_PER_TOKEN, "PLE 树返回的行数有误");
+        let mut greedy = vec![];
+        let mut flat = vec![];
+        let mut selections = Vec::new();
+        let (mask, k) = match output {
+            Output::Greedy(ids) => {
+                greedy.resize(n, 0);
+                (ids, 0)
+            }
+            Output::TopK { k, mask } => {
+                ensure!((1..=64).contains(&k), "GPU Top-K 超出范围");
+                selections.resize(n * k, RankedToken::default());
+                (mask, k)
+            }
+            _ => {
+                flat.resize(n * VOCAB, 0f32);
+                ([u32::MAX; 2], 0)
+            }
+        };
+        let mut gpu_seconds = 0.;
+        ffi::check(unsafe {
+            ffi::nf_forward_tree(
+                self.handle,
+                state.handle,
+                pos,
+                tokens.as_ptr(),
+                parents.as_ptr(),
+                ple.as_ptr(),
+                n,
+                if flat.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    flat.as_mut_ptr()
+                },
+                if greedy.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    greedy.as_mut_ptr()
+                },
+                mask[0],
+                mask[1],
+                selections.as_mut_ptr(),
+                k,
+                &mut gpu_seconds,
+            )
+        })?;
+        state.pending_tree.clear();
+        state.pending_tree.extend_from_slice(tokens);
+        let logits = if flat.is_empty() {
+            vec![]
+        } else {
+            flat.chunks_exact(VOCAB).map(<[f32]>::to_vec).collect()
+        };
+        Ok(Forward {
+            logits,
+            ranked: selections
+                .chunks_exact(k.max(1))
+                .map(<[RankedToken]>::to_vec)
+                .collect(),
+            greedy,
+            gpu_seconds,
+        })
+    }
+
+    pub fn commit_tree(&mut self, state: &mut Session, accepted_path: &[usize]) -> Result<f64> {
+        ensure!(
+            !state.pending_tree.is_empty()
+                && !accepted_path.is_empty()
+                && accepted_path.len() <= state.pending_tree.len()
+                && accepted_path[0] == 0,
+            "无效的树提交路径或缺少待提交的树验证块"
+        );
+        let mut nodes = Vec::with_capacity(accepted_path.len());
+        for &u in accepted_path {
+            ensure!(u < state.pending_tree.len(), "树提交节点下标越界");
+            nodes.push(u as u8);
+        }
+        let mut seconds = 0.;
+        ffi::check(unsafe {
+            ffi::nf_commit_tree(
+                self.handle,
+                state.handle,
+                state.len(),
+                nodes.as_ptr(),
+                nodes.len(),
+                &mut seconds,
+            )
+        })?;
+        for &u in accepted_path {
+            let token = state.pending_tree[u];
+            state.tokens.push(token);
+        }
+        state.pending_tree.clear();
+        Ok(seconds)
     }
 
     pub fn verify(
@@ -463,7 +605,7 @@ impl Model {
         );
         let mut seconds = 0.;
         if accepted < state.pending {
-            // 整块接受时，最后一行已是当前状态。部分接受时取回对应行的 GDN 快照。
+            // 整块接受时，state->recurrent 已为最终状态（零提交开销）；部分接受时从单份初态备份 L2 重放。
             ffi::check(unsafe {
                 ffi::nf_commit(self.handle, state.handle, accepted, &mut seconds)
             })?;

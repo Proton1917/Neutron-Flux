@@ -6,6 +6,7 @@
 namespace flux {
 constexpr int VocabPage = 32768;
 constexpr int HistoryTokens = 4096;
+constexpr int DraftTail = 512;
 constexpr int VocabPages = (Vocab + VocabPage - 1) / VocabPage;
 
 __global__ void replace_visual(const bf16 *features, float *embedding, float *streams) {
@@ -47,6 +48,10 @@ struct Work {
     float4 *gsum, *gsum_alt;
     Winner *winners;
     Winner *top_a, *top_b;
+    bf16 *tree_kv_k, *tree_kv_v, *tree_kv_compact;
+    float *tree_kv_raw, *tree_conv, *tree_streams, *tree_emb, *tree_gdn_kv, *tree_gdn_ab;
+    bf16 *mtp_kv_k, *mtp_kv_v, *mtp_kv_compact;
+    float *mtp_kv_raw, *mtp_hidden;
     Groups groups;
 
     Work(int n, int limit)
@@ -64,7 +69,17 @@ struct Work {
           xp_alt(alloc<uint4>((256 / 64) * 4 * 32)), gsum(alloc<float4>((Width / 64) * DraftWidth)),
           gsum_alt(alloc<float4>((256 / 64) * DraftWidth)), winners(alloc<Winner>(n * VocabBlocks)),
           top_a(alloc<Winner>(DraftWidth * ((Vocab + TopTile - 1) / TopTile) * MaxTop)),
-          top_b(alloc<Winner>(DraftWidth * ((Vocab + TopTile - 1) / TopTile) * MaxTop)),
+          top_b(alloc<Winner>(DraftWidth * MaxTop)),
+          tree_kv_k(alloc<bf16>(10 * DraftWidth * 512)), tree_kv_v(alloc<bf16>(10 * DraftWidth * 512)),
+          tree_kv_compact(alloc<bf16>(10 * DraftWidth * 2 * 128)),
+          tree_kv_raw(alloc(10 * DraftWidth * 128)),
+          tree_conv(alloc((LinearLayers + 1) * DraftWidth * Width)),
+          tree_streams(alloc(DraftWidth * Width)), tree_emb(alloc(DraftWidth * Hidden)),
+          tree_gdn_kv(alloc(LinearLayers * DraftWidth * 6144)),
+          tree_gdn_ab(alloc(LinearLayers * DraftWidth * 64)),
+          mtp_kv_k(alloc<bf16>(DraftWidth * 512)), mtp_kv_v(alloc<bf16>(DraftWidth * 512)),
+          mtp_kv_compact(alloc<bf16>(DraftWidth * 2 * 128)), mtp_kv_raw(alloc(DraftWidth * 128)),
+          mtp_hidden(alloc(DraftWidth * Width)),
           groups{alloc<u32>(256), alloc<u32>(256 * n), alloc<ExpertTile>(n + 256), alloc<u32>(1)} {}
 
     bool mix(Device &gpu, const Mixer &mixer, const float *input, int n, bool residual = true,
@@ -78,9 +93,10 @@ struct Work {
                                            split_part, xp, gsum, xp_alt, gsum_alt, has_gain, write_mixed);
     }
     bool attn(Device &gpu, const Attention &attn, int i, int shift, int n, int end, bool kv_only = false,
-              bool x_ready = false, bool allow_split8 = false) const {
+              bool x_ready = false, bool allow_split8 = false, bool tree = false) const {
         return attn.run(gpu, params, i, shift, n, end, mixed, kv_only ? nullptr : block, raw, key, value,
-                        qk, inner, scores, selected, partial, split_part, xp, gsum, x_ready, allow_split8);
+                        qk, inner, scores, selected, partial, split_part, xp, gsum, x_ready, allow_split8,
+                        tree);
     }
     void add(Device &gpu, float *x, int n) const {
         inject<<<dim3(Hidden / 256, n * 4), 256, 0, gpu.stream>>>(x, block, gain);
@@ -104,22 +120,13 @@ struct Work {
                    (const float *)logits, winners);
         launch_pdl(rows, 256, gpu.stream, global_best, (const Winner *)winners, winner_ids, VocabBlocks);
     }
-    void topk(Device &gpu, int rows, int cols, int k, Winner *host, u32 a = UINT32_MAX,
-              u32 b = UINT32_MAX) const {
-        require(rows <= DraftWidth && k > 0 && k <= MaxTop, "CUDA Top-K 缓冲区范围有误");
-        Winner *input = nullptr;
-        for (;;) {
-            int blocks = (cols + TopTile - 1) / TopTile;
-            Winner *output = input == top_a ? top_b : top_a;
-            top_candidates<<<dim3(blocks, rows), 256, 0, gpu.stream>>>(logits, input, cols, k, a, b,
-                                                                       output);
-            if (blocks == 1) {
-                gpu.read(host, output, rows * k * sizeof(Winner));
-                return;
-            }
-            cols = blocks * k;
-            input = output;
-        }
+    void topk_params(Device &gpu, int rows, int cols) const {
+        int tiles = (cols + TopTile - 1) / TopTile;
+        require(rows <= DraftWidth && tiles > 0 && tiles <= 512, "CUDA Top-K 缓冲区范围有误");
+        launch_pdl(dim3((tiles + 3) / 4, rows), 128, gpu.stream, topk_tiles_params, (const Params *)params,
+                   (const float *)logits, top_a, cols, tiles);
+        launch_pdl(rows, 512, gpu.stream, topk_merge_params, (const Params *)params, (const Winner *)top_a,
+                   top_b, tiles);
     }
 };
 
@@ -250,21 +257,64 @@ __global__ void final_probability(float *partial, int blocks) {
 
 // 仅为 MTP 提议候选尾部（范围外近期词元）。连续基段由 m16n8k16 合并读入计算。
 __global__ void draft_tail_projection(Matrix head, const float *x, const u32 *candidates, int base,
-                                      float *logits) {
+                                      int out_stride, float *logits) {
     int j = blockIdx.x * 8 + threadIdx.x / 32;
+    int row = blockIdx.y;
     u32 id = candidates[j];
-    float score = id < Vocab ? dot<4>(head, id, x) : -INFINITY;
+    float score = id < Vocab ? dot<4>(head, id, x + row * Hidden) : -INFINITY;
     if (!(threadIdx.x & 31))
-        logits[base + j] = score;
+        logits[size_t(row) * out_stride + base + j] = score;
 }
 
 __global__ void draft_projection(Matrix head, const float *x, const u32 *candidates, int base,
                                  float *logits) {
     int i = blockIdx.x * 8 + threadIdx.x / 32;
+    int row = blockIdx.y;
     u32 id = i < base ? u32(i) : candidates[i - base];
-    float score = id < Vocab ? dot<4>(head, id, x) : -INFINITY;
+    float score = id < Vocab ? dot<4>(head, id, x + row * Hidden) : -INFINITY;
     if (!(threadIdx.x & 31))
-        logits[i] = score;
+        logits[size_t(row) * (base + HistoryTokens) + i] = score;
+}
+
+__global__ void mtp_prior_tree(const Params *p, const float *mtp_hidden, float *out, const bf16 *weight) {
+    int row = blockIdx.x;
+    int u = p->tree.slot[row];
+    int par = p->tree.parent[u];
+    const float *previous =
+        par < 0 ? p->state->previous[p->position % DraftWidth] : (mtp_hidden + par * Width);
+    float sum = 0;
+    float4 regs[Width / 1024];
+#pragma unroll
+    for (int j = 0; j < Width / 1024; ++j) {
+        regs[j] = reinterpret_cast<const float4 *>(previous)[j * 256 + threadIdx.x];
+        sum += dot4(regs[j], regs[j]);
+    }
+    float r = rsqrtf(reduce(sum) / Width + 1e-6f);
+#pragma unroll
+    for (int j = 0; j < Width / 1024; ++j) {
+        int at = j * 256 + threadIdx.x;
+        auto a = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(weight)[at * 2]);
+        auto b = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(weight)[at * 2 + 1]);
+        float4 v = regs[j];
+        reinterpret_cast<float4 *>(out + row * Width)[at] = make_float4(
+            v.x * r * (1 + a.x), v.y * r * (1 + a.y), v.z * r * (1 + b.x), v.w * r * (1 + b.y));
+    }
+}
+
+__global__ void save_mtp_hidden(const Params *p, const float *draft, float *mtp_hidden) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    int row = blockIdx.y;
+    int u = p->tree.slot[row];
+    mtp_hidden[u * Width + col] = draft[row * Width + col];
+}
+
+__global__ void gather_tree_mtp(const Params *p, float *streams, float *embedding) {
+    int col = blockIdx.x * 256 + threadIdx.x;
+    int d = blockIdx.y;
+    int u = p->commit_path.nodes[d];
+    streams[d * Width + col] = p->tree.streams[u * Width + col];
+    if (col < Hidden)
+        embedding[d * Hidden + col] = p->tree.emb[u * Hidden + col];
 }
 
 struct Mtp {
@@ -296,7 +346,15 @@ struct Mtp {
         mtp_prior<<<n, 256, 0, gpu.stream>>>(work.params, work.streams, work.draft, work.norm, norm_hidden,
                                              initial, recursive, step_ptr);
         linear(gpu, fc_emb, work.mixed, work.block, n, work.xp, work.gsum);
-        linear(gpu, fc_hidden, work.norm, work.draft, n * 4, work.xp, work.gsum);
+        if (n <= DraftWidth && fc_hidden.pw) {
+            for (int off = 0; off < n; off += 2) {
+                int chunk = std::min(2, n - off);
+                linear(gpu, fc_hidden, work.norm + off * Width, work.draft + off * Width, chunk * 4,
+                       work.xp, work.gsum);
+            }
+        } else {
+            linear(gpu, fc_hidden, work.norm, work.draft, n * 4, work.xp, work.gsum);
+        }
         mtp_add<<<n * Width / 256, 256, 0, gpu.stream>>>(work.draft, work.block);
     }
 
@@ -348,7 +406,7 @@ struct Mtp {
                 launch_pdl(base / 16, 128, gpu.stream, gemv_k16<4, 4, false>, head,
                            (const uint4 *)work.xp, (const float4 *)work.gsum, work.logits, 1, base);
                 draft_tail_projection<<<HistoryTokens / 8, 256, 0, gpu.stream>>>(
-                    head, work.mixed, work.candidates, base, work.logits);
+                    head, work.mixed, work.candidates, base, base + HistoryTokens, work.logits);
             } else {
                 draft_projection<<<(base + HistoryTokens) / 8, 256, 0, gpu.stream>>>(
                     head, work.mixed, work.candidates, base, work.logits);
@@ -363,6 +421,65 @@ struct Mtp {
         launch_pdl(1, 256, gpu.stream, global_best_mass, (const Winner *)work.winners,
                    (const float *)work.mass, work.winner_ids, work.mass, blocks);
     }
+
+    // 批量树草拟：支持非连续 8K 稀疏词表页（num_pages > 0）并行推进 n 个同层候选节点并直接在图内输出 Top-K。
+    void predict_tree(Device &gpu, const Work &work, Matrix words, Matrix head, int n, int end,
+                      int num_pages) const {
+        embedding<<<dim3(Hidden / 256, n), 256, 0, gpu.stream>>>(words, work.tokens, work.embedding,
+                                                                 nullptr);
+        bool x_ready = false;
+        if (fc_emb.pw && fc_hidden.pw && layer.before.fast_ready(true)) {
+            rms_hidden_pack<<<n, 256, 0, gpu.stream>>>(work.embedding, norm_emb, work.xp, work.gsum);
+            linear(gpu, fc_emb, work.mixed, work.block, n, work.xp, work.gsum, true);
+            mtp_prior_tree<<<n, 256, 0, gpu.stream>>>(work.params, work.mtp_hidden, work.norm, norm_hidden);
+            for (int off = 0; off < n; off += 2) {
+                int rows = std::min(2, n - off);
+                linear(gpu, fc_hidden, work.norm + off * Width, work.draft + off * Width, rows * 4, work.xp,
+                       work.gsum);
+            }
+            x_ready = layer.before.mtp_add_and_mix(gpu, work.draft, work.block, work.norm, work.mixed,
+                                                   work.gain, work.split_part, work.xp, work.gsum,
+                                                   work.xp_alt, work.gsum_alt, n);
+        } else {
+            rms<<<n, 256, 0, gpu.stream>>>(work.embedding, norm_emb, work.mixed, Hidden, 1);
+            mtp_prior_tree<<<n, 256, 0, gpu.stream>>>(work.params, work.mtp_hidden, work.norm, norm_hidden);
+            linear(gpu, fc_emb, work.mixed, work.block, n, work.xp, work.gsum);
+            for (int off = 0; off < n; off += 2) {
+                int rows = std::min(2, n - off);
+                linear(gpu, fc_hidden, work.norm + off * Width, work.draft + off * Width, rows * 4, work.xp,
+                       work.gsum);
+            }
+            mtp_add<<<n * Width / 256, 256, 0, gpu.stream>>>(work.draft, work.block);
+            x_ready = work.mix(gpu, layer.before, work.draft, n);
+        }
+        bool split8 = work.attn(gpu, *layer.full_attn, 10, 0, n, end, false, x_ready,
+                                layer.after.fast_ready(true), true);
+        bool defer_final = mixer.fast_ready(false);
+        work.inject_experts(gpu, work.draft, n, layer.after, layer.moe, split8, defer_final);
+        bool need_mixed = num_pages > 0;
+        bool head_ready = defer_final
+                              ? work.merge_mix(gpu, mixer, work.draft, n, false, need_mixed)
+                              : work.mix(gpu, mixer, work.draft, n, false, need_mixed);
+        int base = num_pages * 8192;
+        int active = base ? base + DraftTail : Vocab;
+        if (base && head.pw && head.bits == 4) {
+            if (!head_ready) {
+                prepare_x_k16<<<Hidden / 64, 128, 0, gpu.stream>>>(work.mixed, work.xp, work.gsum, Hidden,
+                                                                   n);
+            }
+            launch_pdl(base / 16, 128, gpu.stream, gemv_k16_pages<4, 4, true>, (const Params *)work.params,
+                       head, (const uint4 *)work.xp, (const float4 *)work.gsum, work.logits, n, base,
+                       active);
+            draft_tail_projection<<<dim3(DraftTail / 8, n), 256, 0, gpu.stream>>>(
+                head, work.mixed, work.candidates, base, active, work.logits);
+        } else {
+            active = Vocab;
+            linear(gpu, head, work.mixed, work.logits, n, work.xp, work.gsum, head_ready, true);
+        }
+        work.topk_params(gpu, n, active);
+        save_mtp_hidden<<<dim3(Width / 256, n), 256, 0, gpu.stream>>>(work.params, work.draft,
+                                                                      work.mtp_hidden);
+    }
 };
 
 struct Network {
@@ -371,15 +488,22 @@ struct Network {
     Mixer mixer;
     std::vector<Layer> layers;
     std::unique_ptr<Mtp> mtp;
+    Buffer full_ik;
 
     Network(Weights &w, bool use_mtp)
         : words(w.matrix("model.language_model.embed_tokens", Vocab, Hidden, 1, false, false)),
           head(w.matrix("lm_head", Vocab, Hidden, 1, false, true, true)),
           ple(w, "model.language_model.layers.1.ple"),
-          mixer(w, "model.language_model.hyper_connection_mixer", false) {
+          mixer(w, "model.language_model.hyper_connection_mixer", false),
+          full_ik(10 * sizeof(const bf16 *)) {
+        const bf16 *iks[10] = {};
+        int full = 0;
         for (int i = 0; i < Layers; i++) {
             layers.emplace_back(w, "model.language_model.layers." + std::to_string(i), i % 4 == 3);
+            if (layers.back().full_attn)
+                iks[full++] = layers.back().full_attn->ik;
         }
+        check(cudaMemcpy(full_ik.ptr, iks, sizeof(iks), cudaMemcpyHostToDevice));
         if (use_mtp)
             mtp = std::make_unique<Mtp>(w);
         check(cudaStreamSynchronize(nullptr));
@@ -387,7 +511,7 @@ struct Network {
     }
 
     void forward(Device &gpu, const Work &w, int n, int end, int rows, bool trace,
-                 const std::vector<VisualRange> &images) const {
+                 const std::vector<VisualRange> &images, bool tree = false) const {
         embedding<<<dim3(Hidden / 256, n), 256, 0, gpu.stream>>>(words, w.tokens, w.embedding, w.streams);
         for (auto &image : images) {
             int first = std::max(end - n, image.start);
@@ -399,13 +523,17 @@ struct Network {
             replace_visual<<<(last - first) * Hidden / 256, 256, 0, gpu.stream>>>(
                 data, w.embedding + row * Hidden, w.streams + row * Width);
         }
+        if (tree) {
+            check(cudaMemcpyAsync(w.tree_emb, w.embedding, size_t(n) * Hidden * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, gpu.stream));
+        }
         int full = 0, gdn = 0;
         bool deferred_merge = false;
         for (int i = 0; i < Layers; i++) {
             auto &l = layers[i];
             if (i == 1) {
                 ple.apply(gpu, w.params, w.ple, n, w.streams, w.mixed, w.raw, w.norm, w.block, w.extra,
-                          w.xp, w.gsum);
+                          w.xp, w.gsum, tree);
             }
             bool x_ready = deferred_merge ? w.merge_mix(gpu, l.before, w.streams, n)
                                           : w.mix(gpu, l.before, w.streams, n);
@@ -413,29 +541,51 @@ struct Network {
             if (l.linear_attn) {
                 split8 = l.linear_attn->run(gpu, w.params, gdn++, n, w.mixed, w.block, w.raw, w.extra,
                                             w.inner, w.key, w.value, w.split_part, w.xp, w.gsum, x_ready,
-                                            l.after.fast_ready(true));
+                                            l.after.fast_ready(true), tree);
             } else {
                 split8 = w.attn(gpu, *l.full_attn, full++, 0, n, end, false, x_ready,
-                                l.after.fast_ready(true));
+                                l.after.fast_ready(true), tree);
             }
             bool next_defer =
                 (i >= 1 && n <= DraftWidth &&
                  ((i + 1 < Layers && layers[i + 1].before.fast_ready(true)) ||
-                  (i + 1 == Layers && !mtp && rows == n && mixer.fast_ready(false))));
+                  (i + 1 == Layers && !mtp && !tree && rows == n && mixer.fast_ready(false))));
             w.inject_experts(gpu, w.streams, n, l.after, l.moe, split8, next_defer);
             deferred_merge = next_defer;
             if (trace)
                 check(cudaMemcpyAsync(w.trace + i * n * 8, w.indices, n * 8 * sizeof(u32),
                                       cudaMemcpyDeviceToDevice, gpu.stream));
         }
-        if (mtp)
+        if (tree) {
+            check(cudaMemcpyAsync(w.tree_streams, w.streams, size_t(n) * Width * sizeof(float),
+                                  cudaMemcpyDeviceToDevice, gpu.stream));
+        } else if (mtp) {
             mtp->extend(gpu, w, n, end);
+        }
         if (rows) {
             bool head_ready = deferred_merge
                                   ? w.merge_mix(gpu, mixer, w.streams, rows, false, false)
                                   : w.mix(gpu, mixer, w.streams + (n - rows) * Width, rows, false, false);
             linear(gpu, head, w.mixed, w.logits, rows, w.xp, w.gsum, head_ready, true);
         }
+    }
+
+    // 双流并行入图树提交：aux 流执行 KV/压缩/卷积/30 层 L2 Delta 重放，主流并行执行 MTP 缓存续写。
+    void commit_tree(Device &gpu, const Work &w, int len, int end_cap) const {
+        check(cudaEventRecord(gpu.ev1.value, gpu.stream));
+        check(cudaStreamWaitEvent(gpu.aux, gpu.ev1.value, 0));
+        commit_tree_kv<<<dim3(len, 10), 256, 0, gpu.aux>>>(w.params);
+        commit_tree_compress_all<<<dim3(len, 10), 128, 0, gpu.aux>>>(w.params,
+                                                                     full_ik.as<const bf16 *>());
+        commit_tree_conv<<<dim3(Width / 256, (LinearLayers + 1) * len), 256, 0, gpu.aux>>>(w.params, len);
+        commit_delta_replay<<<dim3(1024, LinearLayers), 128, 0, gpu.aux>>>(w.params, len);
+        if (mtp) {
+            gather_tree_mtp<<<dim3(Width / 256, len), 256, 0, gpu.stream>>>(w.params, w.streams,
+                                                                            w.embedding);
+            mtp->extend(gpu, w, len, end_cap);
+        }
+        check(cudaEventRecord(gpu.ev2.value, gpu.aux));
+        check(cudaStreamWaitEvent(gpu.stream, gpu.ev2.value, 0));
     }
 };
 }

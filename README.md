@@ -15,7 +15,7 @@
 
 **Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. Choose Metal on Apple Silicon or [CUDA on Linux](docs/CUDA.md) with an NVIDIA GPU. Both backends read quantized checkpoints directly.
 
-On an RTX PRO 6000 Blackwell, a single stream decoded **1,081.6 tok/s** at 4K in a repeated C++ passage (prefill **5,054 tok/s**; 1K prefill **6,355 tok/s**). A Chinese image critique with temperature 1.0 reached **423.9 tok/s** at 3,428 input tokens. Both numbers are medians of seven runs. [See the full measurements](docs/BENCHMARKS.md#nvidia-g4).
+On an RTX PRO 6000 Blackwell, a single stream decoded **1,102.4 tok/s** at 4K in a repeated C++ passage (prefill **5,101 tok/s**; 1K prefill **6,428 tok/s**). A Chinese image critique with temperature 1.0 reached **457.9 tok/s** at 3,428 input tokens (short Chinese chat **472.3 tok/s**). All numbers are medians of seven runs. [See the full measurements](docs/BENCHMARKS.md#nvidia-g4).
 
 Both the G4 and a 48 GiB M4 Pro processed **262,016 input tokens and generated 128 more** in one request. Neutron Flux can [share a long document between independent requests](#shared-prefixes) and [verify several draft tokens in one pass](docs/SPECULATIVE.md).
 
@@ -128,13 +128,13 @@ One GPU on Colab G4 · MLX 4-bit · BF16 KV · native MTP · 128 generated token
 
 | Input | Workload | Median prefill, tok/s | Median decode, tok/s | Decode range |
 | ---: | --- | ---: | ---: | ---: |
-| 1,024 | Code, greedy | 6,355 | 488.60 | 487.21–489.11 |
-| 4,096 | Code, greedy | 5,054 | 1,081.56 | 1,080.95–1,083.01 |
-| 8,192 | Code, greedy | 4,744 | 571.01 | 569.90–571.79 |
-| 16,384 | Code, greedy | 4,565 | 524.07 | 523.97–524.79 |
-| 3,428 | Image and text, temperature 1.0 | — | 423.93 | 395.39–493.89 |
+| 1,024 | Code, greedy | 6,428 | 490.52 | 490.39–490.71 |
+| 4,096 | Code, greedy | 5,101 | 1,102.38 | 1,101.55–1,103.34 |
+| 8,192 | Code, greedy | 4,785 | 572.02 | 571.82–572.37 |
+| 16,384 | Code, greedy | 4,603 | 526.86 | 526.80–527.00 |
+| 3,428 | Image and text, temperature 1.0 | — | 457.89 | 431.39–553.79 |
 
-The code tests start with an empty KV cache. The 4K passage repeats C++ bindings, where the model committed 5.77 tokens per round (all 512 short-input output IDs match plain decoding). The image request used top-p 0.95 and top-k 20 and committed 1.91 tokens per round. Decode counts the 127 intervals following the first token. [CUDA setup and validation](docs/CUDA.md)
+The code tests start with an empty KV cache. The 4K passage repeats C++ bindings, where the model committed 5.77 tokens per round (all 512 short-input output IDs match plain decoding). The image request used top-p 0.95 and top-k 20 with lossless multi-branch tree verification and committed 2.19 tokens per round. Decode counts the 127 intervals following the first token. [CUDA setup and validation](docs/CUDA.md)
 
 ### Apple Silicon
 

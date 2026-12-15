@@ -84,7 +84,32 @@ unsafe extern "C" {
         uniforms: *const f32,
         candidates: *mut RankedToken,
         ids: *mut u32,
+        parents: *mut u8,
         count: *mut usize,
+        seconds: *mut f64,
+    ) -> Error;
+    pub(super) fn nf_forward_tree(
+        model: Handle,
+        state: Handle,
+        pos: usize,
+        ids: *const u32,
+        parents: *const u8,
+        ple: *const u8,
+        n: usize,
+        logits: *mut f32,
+        greedy: *mut u32,
+        mask0: u32,
+        mask1: u32,
+        selected: *mut RankedToken,
+        k: usize,
+        seconds: *mut f64,
+    ) -> Error;
+    pub(super) fn nf_commit_tree(
+        model: Handle,
+        state: Handle,
+        pos: usize,
+        accepted_nodes: *const u8,
+        len: usize,
         seconds: *mut f64,
     ) -> Error;
     pub(super) fn nf_commit(

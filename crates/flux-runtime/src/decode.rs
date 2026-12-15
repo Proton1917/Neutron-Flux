@@ -2,13 +2,13 @@ use std::cell::RefCell;
 use std::time::Instant;
 
 use crate::backend::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use flux_core::{Event, Usage};
 use flux_models::text::Tokenizer;
 
 use crate::cache::{Active, Scores};
 use crate::output::Output;
-use crate::sampling::{Decision, Sampler};
+use crate::sampling::{BranchDecision, Decision, Sampler};
 use crate::{Job, Metrics};
 
 use crate::depth::{Adaptive, Native};
@@ -93,7 +93,7 @@ impl Generation<'_> {
         anchor: u32,
         plan: DraftPlan,
         metrics: &mut Metrics,
-    ) -> Result<usize> {
+    ) -> Result<(usize, bool)> {
         let start = Instant::now();
         let request = &self.job.request;
         self.sampler.uniforms(&mut self.uniforms);
@@ -101,6 +101,13 @@ impl Generation<'_> {
         metrics.gpu_seconds += proposal.gpu_seconds;
         self.job.check()?;
         let available = request.max_tokens - self.output.usage.completion_tokens;
+
+        if !proposal.parents.is_empty() {
+            return self.speculate_tree(
+                model, session, anchor, proposal, available, plan, start, metrics,
+            );
+        }
+
         let count = available.min(proposal.tokens.len()).min(plan.depth);
         self.block.clear();
         self.block.push(anchor);
@@ -114,7 +121,7 @@ impl Generation<'_> {
             // 预测头已缓存锚点。主模型只需执行本步，不用写入或回放推测状态。
             self.single_step(model, session, anchor, metrics)?;
             metrics.verify_seconds += start.elapsed().as_secs_f64();
-            return Ok(1);
+            return Ok((1, false));
         }
         let mut result = model.verify(session, &self.block, self.job.head)?;
         metrics.gpu_seconds += result.gpu_seconds;
@@ -173,7 +180,141 @@ impl Generation<'_> {
             None => {}
         }
         metrics.commit_seconds += start.elapsed().as_secs_f64();
-        Ok(committed)
+        Ok((committed, false))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn speculate_tree(
+        &mut self,
+        model: &mut Model,
+        session: &mut Session,
+        anchor: u32,
+        proposal: flux_models::execution::Proposal,
+        available: usize,
+        plan: DraftPlan,
+        draft_start: Instant,
+        metrics: &mut Metrics,
+    ) -> Result<(usize, bool)> {
+        ensure!(
+            proposal.parents.len() == proposal.tokens.len()
+                && proposal.distributions.len() == proposal.tokens.len(),
+            "草稿树节点与父指针或分布数量不一致"
+        );
+        self.block.clear();
+        self.block.push(anchor);
+        let mut block_parents = Vec::with_capacity(plan.depth + 1);
+        block_parents.push(0u8);
+        let mut depths = Vec::with_capacity(plan.depth + 1);
+        depths.push(0usize);
+        let mut old_to_new = vec![None; proposal.tokens.len() + 1];
+        old_to_new[0] = Some(0);
+        let mut orig_idx = Vec::with_capacity(plan.depth);
+
+        for i in 0..proposal.tokens.len() {
+            if self.block.len() > plan.depth {
+                break;
+            }
+            let old_parent = usize::from(proposal.parents[i]);
+            ensure!(old_parent <= i, "草稿树父下标 {old_parent} 非拓扑有序");
+            if let Some(new_parent) = old_to_new[old_parent] {
+                let d = depths[new_parent] + 1;
+                if d <= available {
+                    let new_idx = self.block.len();
+                    self.block.push(proposal.tokens[i]);
+                    block_parents.push(new_parent as u8);
+                    depths.push(d);
+                    orig_idx.push(i);
+                    old_to_new[i + 1] = Some(new_idx);
+                }
+            }
+        }
+
+        let count = self.block.len() - 1;
+        metrics.drafted += count;
+        metrics.rounds += 1;
+        metrics.draft_seconds += draft_start.elapsed().as_secs_f64();
+
+        let start = Instant::now();
+        if count == 0 {
+            self.single_step(model, session, anchor, metrics)?;
+            metrics.verify_seconds += start.elapsed().as_secs_f64();
+            return Ok((1, true));
+        }
+
+        let mut result = model.verify_tree(session, &self.block, &block_parents, self.job.head)?;
+        metrics.gpu_seconds += result.gpu_seconds;
+
+        let mut cur = 0usize;
+        let mut accepted_path = Vec::with_capacity(self.block.len());
+        accepted_path.push(0);
+        let mut children = Vec::with_capacity(count);
+
+        let decision = (|| -> Result<Option<u32>> {
+            loop {
+                children.clear();
+                for node in (cur + 1)..self.block.len() {
+                    if usize::from(block_parents[node]) == cur {
+                        let prop_idx = orig_idx[node - 1];
+                        children.push((
+                            node,
+                            self.block[node],
+                            proposal.distributions[prop_idx].as_slice(),
+                        ));
+                    }
+                }
+                if children.is_empty() {
+                    return Ok(None);
+                }
+                self.job.check()?;
+                let action = match self.job.head {
+                    Head::Greedy(_) => {
+                        let winner = result.greedy[cur];
+                        if let Some(&(node, tok, _)) =
+                            children.iter().find(|&&(_, tok, _)| tok == winner)
+                        {
+                            BranchDecision::Accept(node, tok)
+                        } else {
+                            BranchDecision::Replace(winner)
+                        }
+                    }
+                    Head::TopK { .. } => {
+                        self.sampler.ranked(&result.ranked[cur])?;
+                        self.sampler.decide_branch(&children)?
+                    }
+                    _ => {
+                        let logits = &mut result.logits[cur];
+                        let allowed = self.output.constrain(logits);
+                        self.sampler.verify_branch(logits, allowed, &children)?
+                    }
+                };
+                match action {
+                    BranchDecision::Accept(next_node, token) => {
+                        self.accept(token)?;
+                        cur = next_node;
+                        accepted_path.push(cur);
+                        if self.output.finish.is_some() {
+                            return Ok(None);
+                        }
+                    }
+                    BranchDecision::Replace(replacement) => return Ok(Some(replacement)),
+                }
+            }
+        })();
+        metrics.verify_seconds += start.elapsed().as_secs_f64();
+
+        let start = Instant::now();
+        metrics.gpu_seconds += model.commit_tree(session, &accepted_path)?;
+        let committed = accepted_path.len();
+        metrics.accepted += committed - 1;
+        match decision? {
+            Some(token) => self.accept(token)?,
+            None if self.output.finish.is_none() => {
+                self.next_row(&mut result, cur)?;
+            }
+            None => {}
+        }
+        metrics.commit_seconds += start.elapsed().as_secs_f64();
+        Ok((committed, true))
     }
 }
 
@@ -269,12 +410,12 @@ pub(crate) async fn generate(
         let mut model = model.borrow_mut();
         let before = metrics.drafted;
         let start = Instant::now();
-        let committed = if depth > 0 {
+        let (committed, is_tree) = if depth > 0 {
             generation.speculate(&mut model, session, anchor, plan, metrics)?
         } else {
             generation.single_step(&mut model, session, anchor, metrics)?;
             metrics.plain_steps += 1;
-            1
+            (1, false)
         };
         if let Some(plan) = &mut adaptive {
             plan.observe(
@@ -290,6 +431,7 @@ pub(crate) async fn generate(
                 metrics.drafted - before,
                 committed,
                 start.elapsed().as_secs_f64(),
+                is_tree,
             );
         }
     }

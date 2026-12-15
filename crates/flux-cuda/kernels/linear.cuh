@@ -487,18 +487,19 @@ __device__ __forceinline__ void k16_group_accum(const uint4 * __restrict__ w_til
 }
 
 template <int Warps, int Bits, bool StreamW = false>
-__device__ __forceinline__ void mma_k16_exec(const uint4 * __restrict__ pw,
-                                             const uint2 * __restrict__ psb,
-                                             const uint4 * __restrict__ xp,
-                                             const float4 * __restrict__ gsum, float * __restrict__ out,
-                                             int tile_m, int rows, int cols, int n) {
+__device__ __forceinline__ void mma_k16_exec_mapped(const uint4 * __restrict__ pw,
+                                                    const uint2 * __restrict__ psb,
+                                                    const uint4 * __restrict__ xp,
+                                                    const float4 * __restrict__ gsum,
+                                                    float * __restrict__ out, int w_tile_m, int out_tile_m,
+                                                    int rows, int cols, int n, int out_stride = 0) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int gid = lane >> 2;
     int tid4 = lane & 3;
     int k_groups = cols >> 6;
-    const uint4 *w_tile = pw + size_t(tile_m) * k_groups * (Bits == 8 ? 64 : 32);
-    const uint2 *sb_tile = psb + size_t(tile_m) * k_groups * 8;
+    const uint4 *w_tile = pw + size_t(w_tile_m) * k_groups * (Bits == 8 ? 64 : 32);
+    const uint2 *sb_tile = psb + size_t(w_tile_m) * k_groups * 8;
     int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
     float d[4] = {0.f, 0.f, 0.f, 0.f};
     for (int g = warp; g < k_groups; g += Warps) {
@@ -518,19 +519,30 @@ __device__ __forceinline__ void mma_k16_exec(const uint4 * __restrict__ pw,
             for (int i = 0; i < 4; ++i)
                 d[i] += smem[w][lane][i];
     }
-    int r_lo = tile_m * 16 + gid, r_hi = r_lo + 8;
+    int stride = out_stride ? out_stride : rows;
+    int r_lo = out_tile_m * 16 + gid, r_hi = r_lo + 8;
     if (r_lo < rows) {
         if (c0 < n)
-            out[c0 * rows + r_lo] = d[0];
+            out[size_t(c0) * stride + r_lo] = d[0];
         if (c1 < n)
-            out[c1 * rows + r_lo] = d[1];
+            out[size_t(c1) * stride + r_lo] = d[1];
     }
     if (r_hi < rows) {
         if (c0 < n)
-            out[c0 * rows + r_hi] = d[2];
+            out[size_t(c0) * stride + r_hi] = d[2];
         if (c1 < n)
-            out[c1 * rows + r_hi] = d[3];
+            out[size_t(c1) * stride + r_hi] = d[3];
     }
+}
+
+template <int Warps, int Bits, bool StreamW = false>
+__device__ __forceinline__ void mma_k16_exec(const uint4 * __restrict__ pw,
+                                             const uint2 * __restrict__ psb,
+                                             const uint4 * __restrict__ xp,
+                                             const float4 * __restrict__ gsum, float * __restrict__ out,
+                                             int tile_m, int rows, int cols, int n, int out_stride = 0) {
+    mma_k16_exec_mapped<Warps, Bits, StreamW>(pw, psb, xp, gsum, out, tile_m, tile_m, rows, cols, n,
+                                              out_stride);
 }
 
 template <int Warps, int Bits, bool StreamW = false>
@@ -538,6 +550,29 @@ __global__ void gemv_k16(Matrix w, const uint4 * __restrict__ xp, const float4 *
                          float * __restrict__ out, int n, int row_limit) {
     pdl_wait();
     mma_k16_exec<Warps, Bits, StreamW>(w.pw, w.psb, xp, gsum, out, blockIdx.x, row_limit, w.cols, n);
+    pdl_signal();
+}
+
+template <int Warps, int Bits, bool StreamW = false>
+__global__ void gemv_k16_strided(Matrix w, const uint4 * __restrict__ xp, const float4 * __restrict__ gsum,
+                                 float * __restrict__ out, int n, int row_limit, int out_stride) {
+    pdl_wait();
+    mma_k16_exec<Warps, Bits, StreamW>(w.pw, w.psb, xp, gsum, out, blockIdx.x, row_limit, w.cols, n,
+                                       out_stride);
+    pdl_signal();
+}
+
+// 非连续 8K 稀疏词表页投影：按 p->draft_pages[] 映射物理页，省去空白语种区间的 lm_head 读入。
+template <int Warps, int Bits, bool StreamW = false>
+__global__ void gemv_k16_pages(const Params * __restrict__ p, Matrix w, const uint4 * __restrict__ xp,
+                               const float4 * __restrict__ gsum, float * __restrict__ out, int n,
+                               int row_limit, int out_stride) {
+    int out_tile = blockIdx.x;
+    int pg = int(p->draft_pages[out_tile >> 9]);
+    int w_tile = (pg << 9) + (out_tile & 511);
+    pdl_wait();
+    mma_k16_exec_mapped<Warps, Bits, StreamW>(w.pw, w.psb, xp, gsum, out, w_tile, out_tile, row_limit,
+                                              w.cols, n, out_stride);
     pdl_signal();
 }
 
@@ -806,11 +841,13 @@ __global__ void rms_pack_short(const float * __restrict__ in_streams, float * __
     pdl_signal();
 }
 
-// 512 线程融合 mtp_add + before.rms_pack_short<0>（单步 MTP 省去一次核启动与 draft 重读）。
+// 512 线程融合 mtp_add + before.rms_pack_short<0>（支持 1..DraftWidth 行，省去核启动与 draft 重读）。
 __global__ void mtp_add_rms_pack_short(float * __restrict__ draft, const float * __restrict__ base,
                                        const bf16 * __restrict__ weight, float * __restrict__ norm,
                                        uint4 * __restrict__ xp, float4 * __restrict__ gsum) {
-    int b = blockIdx.x;
+    int br = blockIdx.x;
+    int tok = br >> 2;
+    int b = br & 3;
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
     int u_par = lane >> 4;
@@ -820,16 +857,16 @@ __global__ void mtp_add_rms_pack_short(float * __restrict__ draft, const float *
     int k0 = g_local * 64 + s * 16 + tid4 * 2;
     int k1 = k0 + 8;
     pdl_wait();
-    float2 s0 = *reinterpret_cast<const float2 *>(draft + b * Hidden + k0);
-    float2 s1 = *reinterpret_cast<const float2 *>(draft + b * Hidden + k1);
-    float2 b0 = *reinterpret_cast<const float2 *>(base + k0);
-    float2 b1 = *reinterpret_cast<const float2 *>(base + k1);
+    float2 s0 = *reinterpret_cast<const float2 *>(draft + br * Hidden + k0);
+    float2 s1 = *reinterpret_cast<const float2 *>(draft + br * Hidden + k1);
+    float2 b0 = *reinterpret_cast<const float2 *>(base + tok * Hidden + k0);
+    float2 b1 = *reinterpret_cast<const float2 *>(base + tok * Hidden + k1);
     s0.x += b0.x;
     s0.y += b0.y;
     s1.x += b1.x;
     s1.y += b1.y;
-    *reinterpret_cast<float2 *>(draft + b * Hidden + k0) = s0;
-    *reinterpret_cast<float2 *>(draft + b * Hidden + k1) = s1;
+    *reinterpret_cast<float2 *>(draft + br * Hidden + k0) = s0;
+    *reinterpret_cast<float2 *>(draft + br * Hidden + k1) = s1;
 
     float sq = (s0.x * s0.x + s0.y * s0.y) + (s1.x * s1.x + s1.y * s1.y);
     float r = rsqrtf(reduce(sq) / Hidden + 1e-6f);
@@ -838,15 +875,15 @@ __global__ void mtp_add_rms_pack_short(float * __restrict__ draft, const float *
     float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(gamma + k1));
     float2 n0 = make_float2(s0.x * r * (1.f + w0.x), s0.y * r * (1.f + w0.y));
     float2 n1 = make_float2(s1.x * r * (1.f + w1.x), s1.y * r * (1.f + w1.y));
-    *reinterpret_cast<float2 *>(norm + b * Hidden + k0) = n0;
-    *reinterpret_cast<float2 *>(norm + b * Hidden + k1) = n1;
+    *reinterpret_cast<float2 *>(norm + br * Hidden + k0) = n0;
+    *reinterpret_cast<float2 *>(norm + br * Hidden + k1) = n1;
     int g = b * 32 + g_local;
-    xp[(g * 4 + s) * 32 + tid4] = split_f16_pair(n0, n1);
+    xp[(g * 4 + s) * 32 + tok * 4 + tid4] = split_f16_pair(n0, n1);
     float ls = (n0.x + n0.y) + (n1.x + n1.y);
     ls += __shfl_xor_sync(0xffffffff, ls, 1);
     ls += __shfl_xor_sync(0xffffffff, ls, 2);
     if (tid4 == 0)
-        reinterpret_cast<float *>(gsum + g * 8)[s] = ls;
+        reinterpret_cast<float *>(gsum + g * 8 + tok)[s] = ls;
     pdl_signal();
 }
 
@@ -1253,9 +1290,9 @@ struct Mixer {
 
     bool mtp_add_and_mix(Device &gpu, float *draft, const float *base, float *norm, float *mixed,
                          float *gain, float *split_part, uint4 *xp, float4 *gsum, uint4 *xp_alt,
-                         float4 *gsum_alt) const {
-        launch_pdl(4, 512, gpu.stream, mtp_add_rms_pack_short, draft, base, weight, norm, xp, gsum);
-        mix_packed_k16(gpu, 1, norm, mixed, gain, split_part, xp, gsum, xp_alt, gsum_alt, false);
+                         float4 *gsum_alt, int n = 1) const {
+        launch_pdl(n * 4, 512, gpu.stream, mtp_add_rms_pack_short, draft, base, weight, norm, xp, gsum);
+        mix_packed_k16(gpu, n, norm, mixed, gain, split_part, xp, gsum, xp_alt, gsum_alt, false);
         return true;
     }
 
@@ -1297,37 +1334,126 @@ struct Winner {
     u32 token;
 };
 
-constexpr int TopTile = 1024;
+constexpr int TopTile = 512;
 constexpr int MaxTop = 64;
-__global__ void top_candidates(const float *logits, const Winner *previous, int cols, int k, u32 mask0,
-                               u32 mask1, Winner *output) {
-    using Sort = cub::BlockRadixSort<float, 256, 4, u32>;
-    __shared__ typename Sort::TempStorage scratch;
-    float scores[4];
-    u32 ids[4];
-    int first = blockIdx.x * TopTile + threadIdx.x * 4;
+
+// 图内 Warp 级 Top-K 第一段：每 warp 处理 512 列（16 寄存器/线程，float4 向量化读取，零共享内存，严格小 ID 平分优先）。
+__global__ void topk_tiles_params(const Params * __restrict__ p, const float * __restrict__ logits,
+                                  Winner * __restrict__ tile_out, int cols, int tiles) {
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int tile = blockIdx.x * 4 + warp;
+    if (tile >= tiles)
+        return;
+    int row = blockIdx.y;
+    int k = p->topk_k;
+    u32 mask0 = p->mask0;
+    u32 mask1 = p->mask1;
+    const float *src = logits + size_t(row) * cols;
+    int base = tile * TopTile;
+
+    pdl_wait();
+    float vals[16];
+    float best_val = -INFINITY;
+    int best_slot = -1;
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-        int col = first + j;
-        Winner entry{-INFINITY, UINT32_MAX};
-        if (col < cols) {
-            int at = blockIdx.y * cols + col;
-            if (previous)
-                entry = previous[at];
-            else if (u32(col) != mask0 && u32(col) != mask1)
-                entry = {logits[at], u32(col)};
+    for (int i = 0; i < 4; ++i) {
+        int c0 = base + i * 128 + lane * 4;
+        float4 v = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
+        if (c0 + 3 < cols) {
+            v = __ldg(reinterpret_cast<const float4 *>(src + c0));
+        } else {
+            if (c0 < cols)
+                v.x = __ldg(src + c0);
+            if (c0 + 1 < cols)
+                v.y = __ldg(src + c0 + 1);
+            if (c0 + 2 < cols)
+                v.z = __ldg(src + c0 + 2);
         }
-        scores[j] = entry.score;
-        ids[j] = entry.token;
-    }
-    Sort(scratch).SortDescending(scores, ids);
-    int base = (blockIdx.y * gridDim.x + blockIdx.x) * k;
+        float tmp[4] = {v.x, v.y, v.z, v.w};
 #pragma unroll
-    for (int j = 0; j < 4; j++) {
-        int rank = threadIdx.x * 4 + j;
-        if (rank < k)
-            output[base + rank] = {scores[j], ids[j]};
+        for (int s = 0; s < 4; ++s) {
+            int j = i * 4 + s;
+            u32 id = u32(c0 + s);
+            float x = (c0 + s < cols && id != mask0 && id != mask1 && isfinite(tmp[s])) ? tmp[s] : -INFINITY;
+            vals[j] = x;
+            if (x > best_val) {
+                best_val = x;
+                best_slot = j;
+            }
+        }
     }
+    u32 best_id =
+        best_slot >= 0 ? u32(base + (best_slot >> 2) * 128 + lane * 4 + (best_slot & 3)) : UINT32_MAX;
+    Winner *dst = tile_out + (size_t(row) * tiles + tile) * k;
+    for (int r = 0; r < k; ++r) {
+        float gmax = warp_max(best_val);
+        u32 gid = (best_val == gmax && gmax > -INFINITY) ? best_id : UINT32_MAX;
+        gid = __reduce_min_sync(0xffffffff, gid);
+        if (lane == 0)
+            dst[r] = {gmax > -INFINITY ? gmax : -INFINITY, gid};
+        if (best_id == gid && gid != UINT32_MAX) {
+            vals[best_slot] = -INFINITY;
+            best_val = -INFINITY;
+            best_slot = -1;
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                if (vals[j] > best_val) {
+                    best_val = vals[j];
+                    best_slot = j;
+                }
+            }
+            best_id = best_slot >= 0 ? u32(base + (best_slot >> 2) * 128 + lane * 4 + (best_slot & 3))
+                                     : UINT32_MAX;
+        }
+    }
+    pdl_signal();
+}
+
+// 图内 Top-K 第二段：512 线程归并最多 512 个已排序分片（仅在胜出分片推进游标，每行仅读 ~500 项）。
+__global__ void topk_merge_params(const Params * __restrict__ p, const Winner * __restrict__ tile_out,
+                                  Winner * __restrict__ out, int tiles) {
+    int row = blockIdx.x;
+    int t = threadIdx.x;
+    int lane = t & 31;
+    int warp = t >> 5;
+    int k = p->topk_k;
+    pdl_wait();
+    int ptr = 0;
+    const Winner *src = tile_out + (size_t(row) * tiles + t) * k;
+    Winner cur = (t < tiles) ? src[0] : Winner{-INFINITY, UINT32_MAX};
+    __shared__ float s_val[16];
+    __shared__ u32 s_id[16];
+    __shared__ float s_gmax;
+    __shared__ u32 s_gid;
+    for (int r = 0; r < k; ++r) {
+        float wmax = warp_max(cur.score);
+        u32 wid = (cur.score == wmax && wmax > -INFINITY) ? cur.token : UINT32_MAX;
+        wid = __reduce_min_sync(0xffffffff, wid);
+        if (lane == 0) {
+            s_val[warp] = wmax;
+            s_id[warp] = wid;
+        }
+        __syncthreads();
+        if (warp == 0) {
+            float v = lane < 16 ? s_val[lane] : -INFINITY;
+            u32 id = lane < 16 ? s_id[lane] : UINT32_MAX;
+            float gmax = warp_max(v);
+            u32 gid = (v == gmax && gmax > -INFINITY) ? id : UINT32_MAX;
+            gid = __reduce_min_sync(0xffffffff, gid);
+            if (lane == 0) {
+                s_gmax = gmax > -INFINITY ? gmax : -INFINITY;
+                s_gid = gid;
+                out[row * k + r] = {s_gmax, s_gid};
+            }
+        }
+        __syncthreads();
+        if (t < tiles && cur.token == s_gid && s_gid != UINT32_MAX) {
+            ++ptr;
+            cur = (ptr < k) ? src[ptr] : Winner{-INFINITY, UINT32_MAX};
+        }
+    }
+    pdl_signal();
 }
 
 __device__ Winner best(Winner candidate) {

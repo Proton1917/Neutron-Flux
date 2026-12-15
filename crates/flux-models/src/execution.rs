@@ -121,6 +121,8 @@ pub struct Forward {
 
 pub struct Proposal {
     pub tokens: Vec<u32>,
+    /// 空表示线性链；非空时长度与 tokens 相同，parents[i] 为该节点在 [anchor, tokens...] 中的父节点下标（0 <= parents[i] <= i）。
+    pub parents: Vec<u8>,
     pub distributions: Vec<Vec<(u32, f32)>>,
     pub gpu_seconds: f64,
 }

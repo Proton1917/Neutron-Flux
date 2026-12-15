@@ -52,14 +52,16 @@ impl Native {
         }
     }
 
-    pub(crate) fn record(&mut self, offered: usize, committed: usize, elapsed: f64) {
+    pub(crate) fn record(&mut self, offered: usize, committed: usize, elapsed: f64, tree: bool) {
         self.elapsed = 0.8 * self.elapsed + elapsed;
         self.tokens = 0.8 * self.tokens + committed as f64;
         self.weight = 0.8 * self.weight + 1.;
         self.rounds += 1;
         self.costs[offered].record(elapsed, self.rounds);
-        for (i, rate) in self.reached.iter_mut().take(offered).enumerate() {
-            rate.update(i + 1 < committed);
+        if !tree {
+            for (i, rate) in self.reached.iter_mut().take(offered).enumerate() {
+                rate.update(i + 1 < committed);
+            }
         }
     }
 

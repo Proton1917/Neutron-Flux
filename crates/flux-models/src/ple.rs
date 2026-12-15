@@ -95,6 +95,53 @@ impl PleLookup {
         Ok(self.row_indices(history, tokens)?.collect())
     }
 
+    /// 按拓扑有序树节点计算 PLE 行号。parents[0] 须为 0，其余节点满足 parents[u] < u。
+    pub fn tree_rows(
+        &self,
+        history: &[u32],
+        tokens: &[u32],
+        parents: &[u8],
+    ) -> Result<Vec<[u32; ROWS_PER_TOKEN]>> {
+        ensure!(history.len() <= 2, "PLE history holds at most two tokens");
+        ensure!(
+            !tokens.is_empty() && tokens.len() == parents.len(),
+            "PLE tree tokens and parents length mismatch"
+        );
+        ensure!(parents[0] == 0, "PLE tree root parent must be 0");
+        let mut out = Vec::with_capacity(tokens.len());
+        for (u, &token) in tokens.iter().enumerate() {
+            let ctx: [u32; 2];
+            let ctx_slice: &[u32] = if u == 0 {
+                history
+            } else {
+                let p1 = usize::from(parents[u]);
+                ensure!(
+                    p1 < u,
+                    "PLE tree parent {p1} out of topological order at {u}"
+                );
+                if p1 == 0 {
+                    if let Some(&prev) = history.last() {
+                        ctx = [prev, tokens[0]];
+                        &ctx
+                    } else {
+                        ctx = [tokens[0], 0];
+                        &ctx[..1]
+                    }
+                } else {
+                    let p2 = usize::from(parents[p1]);
+                    ctx = [tokens[p2], tokens[p1]];
+                    &ctx
+                }
+            };
+            let row = self
+                .row_indices(ctx_slice, std::slice::from_ref(&token))?
+                .next()
+                .expect("single token yields one PLE row set");
+            out.push(row);
+        }
+        Ok(out)
+    }
+
     fn row_indices<'a>(
         &'a self,
         history: &[u32],
@@ -257,6 +304,22 @@ impl PleStore {
             context_len: history.len(),
             tokens: tokens.to_vec(),
         })
+    }
+
+    /// 按拓扑有序树节点预取 PLE 行。parents[0] 须为 0，其余节点满足 parents[u] < u。
+    pub fn prefetch_tree(
+        &self,
+        history: &[u32],
+        tokens: &[u32],
+        parents: &[u8],
+    ) -> Result<Pending> {
+        let rows: Vec<u32> = self
+            .lookup
+            .tree_rows(history, tokens, parents)?
+            .into_iter()
+            .flatten()
+            .collect();
+        self.read_rows(&rows)
     }
 
     /// 读取指定逻辑行，按调用者给出的次序返回设备输入字节。
@@ -640,5 +703,65 @@ fn copy_row(output: &mut [u8], requests: &[(u32, usize)], data: &[u8]) {
     for &(_, slot) in requests {
         let start = slot * ROW_BYTES;
         output[start..start + ROW_BYTES].copy_from_slice(data);
+    }
+}
+
+#[cfg(test)]
+mod tree_tests {
+    use super::*;
+
+    fn test_lookup() -> PleLookup {
+        let mut offsets = [0i64; ROWS_PER_TOKEN];
+        let mut vocab_sizes = [0i64; ROWS_PER_TOKEN];
+        let mut cursor = 0i64;
+        for head in 0..ROWS_PER_TOKEN {
+            let size = 97 + (head as i64) * 13;
+            offsets[head] = cursor;
+            vocab_sizes[head] = size;
+            cursor += size;
+        }
+        PleLookup::new(
+            1024,
+            2,
+            [1315423911, 2654435761, 2246822519],
+            offsets,
+            vocab_sizes,
+        )
+        .expect("valid test PLE lookup")
+    }
+
+    #[test]
+    fn tree_rows_match_serial_branches() -> Result<()> {
+        let lookup = test_lookup();
+        let tokens = [10u32, 20, 30, 40, 50, 60, 70, 80];
+        let linear_parents = [0u8, 0, 1, 2, 3, 4, 5, 6];
+        for history in [&[][..], &[7][..], &[5, 7][..], &[5, 2][..]] {
+            assert_eq!(
+                lookup.tree_rows(history, &tokens, &linear_parents)?,
+                lookup.rows(history, &tokens)?
+            );
+        }
+
+        // 含 EOS 锚点与多分支的 8 节点树，核对每个节点与其唯一根到节点路径的串行结果完全一致。
+        let branch_tokens = [2u32, 11, 22, 33, 44, 55, 66, 77];
+        let branch_parents = [0u8, 0, 0, 0, 1, 1, 2, 4];
+        for history in [&[][..], &[9][..], &[8, 9][..]] {
+            let got = lookup.tree_rows(history, &branch_tokens, &branch_parents)?;
+            for (u, expected_row) in got.iter().enumerate() {
+                let mut path = Vec::new();
+                let mut cur = u;
+                loop {
+                    path.push(branch_tokens[cur]);
+                    if cur == 0 {
+                        break;
+                    }
+                    cur = usize::from(branch_parents[cur]);
+                }
+                path.reverse();
+                let serial = lookup.rows(history, &path)?;
+                assert_eq!(expected_row, serial.last().unwrap(), "node {u}");
+            }
+        }
+        Ok(())
     }
 }

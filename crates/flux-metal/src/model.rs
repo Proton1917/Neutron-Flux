@@ -274,6 +274,33 @@ impl Model {
         })
     }
 
+    pub fn verify_tree(
+        &mut self,
+        session: &mut Session,
+        tokens: &[u32],
+        parents: &[u8],
+        output: Output,
+    ) -> Result<Forward> {
+        ensure!(
+            !tokens.is_empty() && tokens.len() == parents.len() && parents[0] == 0,
+            "无效的草稿树父指针"
+        );
+        let linear = parents
+            .iter()
+            .enumerate()
+            .skip(1)
+            .all(|(i, &p)| usize::from(p) + 1 == i);
+        ensure!(linear, "Metal 后端暂不支持分支草稿树验证");
+        self.verify(session, tokens, output)
+    }
+
+    pub fn commit_tree(&mut self, session: &mut Session, accepted_path: &[usize]) -> Result<f64> {
+        ensure!(!accepted_path.is_empty(), "接受路径不能为空");
+        let linear = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
+        ensure!(linear, "Metal 后端暂不支持分支草稿树提交");
+        self.commit(session, accepted_path.len())
+    }
+
     pub fn trace(&mut self, input: &Path, destination: &Path) -> Result<serde_json::Value> {
         ensure!(
             !destination.exists(),

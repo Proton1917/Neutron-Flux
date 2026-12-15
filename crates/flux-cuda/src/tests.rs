@@ -252,3 +252,136 @@ fn verify_across_page() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "用真实检查点核对跨 2048 页边界的任意分支树验证与树提交逐比特一致"]
+fn verify_tree_matches_single_steps() -> Result<()> {
+    let mut model = model()?;
+    let root = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let tokenizer = flux_models::text::Tokenizer::open(&root)?;
+    let ids = tokenizer.encode_ordinary(include_str!("../kernels/network.cuh"))?;
+    let split = model.page_tokens() - 2;
+    let mut prefix = model.new_session()?;
+    while prefix.len() < split {
+        let end = split.min(prefix.len() + model.options().chunk_size);
+        model.prefill(&mut prefix, &ids, end, Output::None)?;
+    }
+
+    // 构造跨 2048 页和 QSA 压缩边界的 8 节点多分支树（含深度 0..3，并有兄弟分叉）。
+    let tree_tokens = [
+        ids[split],
+        ids[split + 1],
+        ids[split + 2],
+        ids[split + 3],
+        ids[split + 4],
+        ids[split + 5],
+        ids[split + 6],
+        ids[split + 7],
+    ];
+    let parents: [u8; 8] = [0, 0, 0, 0, 1, 1, 2, 4];
+
+    // 逐路径串行单步解码，收集每个节点在真实前缀下的参考 FP32 logits。
+    let mut expected = Vec::with_capacity(tree_tokens.len());
+    for u in 0..tree_tokens.len() {
+        let mut path = Vec::new();
+        let mut cur = u;
+        loop {
+            path.push(tree_tokens[cur]);
+            if cur == 0 {
+                break;
+            }
+            cur = usize::from(parents[cur]);
+        }
+        path.reverse();
+        let mut serial = model.fork(&prefix)?;
+        let mut last = Vec::new();
+        for tok in path {
+            let out = model.forward(&mut serial, &[tok], Output::Last)?;
+            last = out.logits.into_iter().next().unwrap();
+        }
+        expected.push(last);
+    }
+
+    // 执行一次树验证，核对全部 8 个节点的 248,320 维 FP32 logits 与串行解码逐比特一致。
+    let mut branch = model.fork(&prefix)?;
+    let verified = model.verify_tree(&mut branch, &tree_tokens, &parents, Output::All)?;
+    ensure!(
+        verified.logits.len() == tree_tokens.len(),
+        "树验证输出行数有误"
+    );
+    for (u, (got, reference)) in verified.logits.iter().zip(&expected).enumerate() {
+        let max_err = got
+            .iter()
+            .zip(reference)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        ensure!(
+            got == reference,
+            "树节点 {u}（parent {}）与串行解码存在偏差，最大误差 {max_err}",
+            parents[u]
+        );
+    }
+
+    // 提交非平凡中间分支 [0, 1, 4, 7]（跨过 2048 页边界），并核对后续串行解码逐比特一致。
+    let chosen_path = [0usize, 1, 4, 7];
+    model.commit_tree(&mut branch, &chosen_path)?;
+    let mut serial = model.fork(&prefix)?;
+    for &u in &chosen_path {
+        model.forward(&mut serial, &[tree_tokens[u]], Output::None)?;
+    }
+    for &next_tok in &ids[split + 8..split + 14] {
+        let got = model.forward(&mut branch, &[next_tok], Output::Last)?;
+        let ref_out = model.forward(&mut serial, &[next_tok], Output::Last)?;
+        let max_err = got.logits[0]
+            .iter()
+            .zip(&ref_out.logits[0])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0f32, f32::max);
+        ensure!(
+            got.logits[0] == ref_out.logits[0],
+            "树提交后续 token {next_tok} 与串行解码存在偏差，最大误差 {max_err}"
+        );
+    }
+
+    // 核对 commit_tree 后 MTP 缓存与串行解码一致，可正常执行采样提议。
+    let sampling = flux_core::Sampling {
+        temperature: 1.0,
+        top_p: 0.95,
+        top_k: 20,
+        ..flux_core::Sampling::default()
+    };
+    let anchor = ids[split + 14];
+    let p_tree = model.propose(&mut branch, anchor, &sampling, &[0.3; 7], 7)?;
+    let p_serial = model.propose(&mut serial, anchor, &sampling, &[0.3; 7], 7)?;
+    ensure!(
+        p_tree.tokens == p_serial.tokens && p_tree.parents == p_serial.parents,
+        "树提交后的 MTP 提议结果与串行解码有差异: {:?} vs {:?}",
+        p_tree.tokens,
+        p_serial.tokens
+    );
+
+    // 最后单独核对树验证的 TopK 输出与完整词表排序完全一致，并验证 prefix 未受污染。
+    let mask = [winner(&expected[0]) as u32, winner(&expected[7]) as u32];
+    let mut topk_branch = model.fork(&prefix)?;
+    let ranked = model.verify_tree(
+        &mut topk_branch,
+        &tree_tokens,
+        &parents,
+        Output::TopK { k: 20, mask },
+    )?;
+    for (scores, actual) in expected.iter().zip(&ranked.ranked) {
+        let mut order = (0..scores.len() as u32)
+            .filter(|i| !mask.contains(i))
+            .collect::<Vec<_>>();
+        order.sort_by(|&a, &b| scores[b as usize].total_cmp(&scores[a as usize]));
+        ensure!(actual.len() == 20, "树 Top-20 大小有误");
+        for (entry, &id) in actual.iter().zip(&order) {
+            ensure!(
+                entry.id == id && entry.score == scores[id as usize],
+                "树 Top-20 与完整词表排序有差异"
+            );
+        }
+    }
+    model.commit_tree(&mut topk_branch, &[0])?;
+    Ok(())
+}

@@ -169,6 +169,7 @@ impl Mtp {
         let depth = plan.depth;
         let mut draft = Proposal {
             tokens: Vec::with_capacity(depth),
+            parents: Vec::new(),
             distributions: Vec::with_capacity(depth),
             gpu_seconds: 0.0,
         };

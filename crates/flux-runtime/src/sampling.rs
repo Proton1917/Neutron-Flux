@@ -22,6 +22,13 @@ pub(crate) enum Decision {
     Replace(u32),
 }
 
+pub(crate) enum BranchDecision {
+    Accept(usize, u32),
+    Replace(u32),
+}
+
+pub(crate) type BranchChild<'b> = (usize, u32, &'b [(u32, f32)]);
+
 impl<'a> Sampler<'a> {
     pub(crate) fn new(params: &'a Sampling) -> Self {
         Self {
@@ -56,6 +63,16 @@ impl<'a> Sampler<'a> {
     ) -> Result<Decision> {
         self.target(logits, allowed)?;
         self.decide(token, draft)
+    }
+
+    pub(crate) fn verify_branch(
+        &mut self,
+        logits: &mut [f32],
+        allowed: &[u32],
+        children: &[BranchChild<'_>],
+    ) -> Result<BranchDecision> {
+        self.target(logits, allowed)?;
+        self.decide_branch(children)
     }
 
     pub(crate) fn ranked(
@@ -117,6 +134,52 @@ impl<'a> Sampler<'a> {
             return Ok(Decision::Accept);
         }
         Ok(Decision::Replace(self.draw(mass)))
+    }
+
+    /// 多分支无损树验证：对同一父节点的若干有序候选依次执行拒绝采样，并在拒绝时归一化更新残余目标分布。
+    pub(crate) fn decide_branch(&mut self, children: &[BranchChild<'_>]) -> Result<BranchDecision> {
+        ensure!(!children.is_empty(), "分支验证至少需要一个候选子节点");
+        if self.params.temperature == 0.0 {
+            let argmax = self.candidates[0].id;
+            if let Some(&(node, token, _)) = children.iter().find(|&&(_, id, _)| id == argmax) {
+                return Ok(BranchDecision::Accept(node, token));
+            }
+            return Ok(BranchDecision::Replace(argmax));
+        }
+
+        for &(node, token, draft) in children {
+            let q_total: f64 = draft.iter().map(|&(_, p)| f64::from(p)).sum();
+            ensure!(q_total > 0.0, "草稿分布的概率和应为正值");
+            let probability = |id| {
+                draft
+                    .iter()
+                    .find(|&&(key, _)| key == id)
+                    .map_or(0.0, |&(_, p)| f64::from(p) / q_total)
+            };
+            let q = probability(token);
+            ensure!(q > 0.0, "草稿 token {token} 的采样概率应为正值");
+            let p = self
+                .candidates
+                .iter()
+                .find(|c| c.id == token)
+                .map_or(0.0, |c| c.weight);
+            if self.rng.random::<f64>() * q < p {
+                return Ok(BranchDecision::Accept(node, token));
+            }
+
+            let mut mass = 0.0;
+            for candidate in &mut self.candidates {
+                candidate.weight = (candidate.weight - probability(candidate.id)).max(0.0);
+                mass += candidate.weight;
+            }
+            if mass <= 0.0 {
+                return Ok(BranchDecision::Accept(node, token));
+            }
+            for candidate in &mut self.candidates {
+                candidate.weight /= mass;
+            }
+        }
+        Ok(BranchDecision::Replace(self.draw(1.0)))
     }
 
     pub(crate) fn draw(&mut self, mass: f64) -> u32 {
@@ -465,6 +528,171 @@ mod tests {
                 Decision::Accept
             ));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn tree_branch_sampling_preserves_target_distribution() -> Result<()> {
+        let target_pairs = [
+            flux_models::execution::RankedToken { score: 2.9, id: 10 },
+            flux_models::execution::RankedToken { score: 2.6, id: 20 },
+            flux_models::execution::RankedToken { score: 2.2, id: 30 },
+            flux_models::execution::RankedToken { score: 1.8, id: 40 },
+            flux_models::execution::RankedToken { score: 1.4, id: 50 },
+            flux_models::execution::RankedToken { score: 1.0, id: 60 },
+            flux_models::execution::RankedToken { score: 0.5, id: 70 },
+        ];
+        let params = Sampling {
+            temperature: 1.0,
+            top_k: 7,
+            top_p: 0.95,
+            seed: Some(2026),
+            ..Sampling::default()
+        };
+        let mut exact = Sampler::new(&params);
+        exact.ranked(&target_pairs)?;
+        let expected: Vec<(u32, f64)> = exact.candidates.iter().map(|c| (c.id, c.weight)).collect();
+
+        // 构造带温度锐化且排名明显错位的草稿基础分布（并含目标支持集之外的 99）。
+        let base_draft: Vec<(u32, f32)> = vec![
+            (20, 0.34),
+            (10, 0.22),
+            (40, 0.16),
+            (30, 0.10),
+            (99, 0.08),
+            (50, 0.06),
+            (60, 0.04),
+        ];
+
+        const TRIALS: usize = 65_536;
+        let mut prev_accept = 0.0f64;
+        for width in 1..=4usize {
+            let mut verifier = Sampler::new(&params);
+            let mut draft_rng = StdRng::seed_from_u64(400 + width as u64);
+            let mut counts = vec![0usize; 128];
+            let mut accepted = 0usize;
+
+            for _ in 0..TRIALS {
+                let mut remaining = base_draft.clone();
+                let mut dists: Vec<Vec<(u32, f32)>> = Vec::with_capacity(width);
+                let mut chosen: Vec<(usize, u32)> = Vec::with_capacity(width);
+
+                for slot in 0..width {
+                    let sum: f64 = remaining.iter().map(|&(_, p)| f64::from(p)).sum();
+                    if sum <= 0.0 {
+                        break;
+                    }
+                    let dist: Vec<(u32, f32)> = remaining
+                        .iter()
+                        .map(|&(id, p)| (id, (f64::from(p) / sum) as f32))
+                        .collect();
+                    let mut u = draft_rng.random::<f64>();
+                    let mut pick_idx = 0;
+                    for (idx, &(_, p)) in dist.iter().enumerate() {
+                        pick_idx = idx;
+                        u -= f64::from(p);
+                        if u < 0.0 {
+                            break;
+                        }
+                    }
+                    let tok = dist[pick_idx].0;
+                    dists.push(dist);
+                    chosen.push((slot + 1, tok));
+                    remaining.remove(pick_idx);
+                }
+
+                let children: Vec<BranchChild<'_>> = chosen
+                    .iter()
+                    .zip(dists.iter())
+                    .map(|(&(node, tok), dist)| (node, tok, dist.as_slice()))
+                    .collect();
+                verifier.ranked(&target_pairs)?;
+                let out = match verifier.decide_branch(&children)? {
+                    BranchDecision::Accept(_, tok) => {
+                        accepted += 1;
+                        tok
+                    }
+                    BranchDecision::Replace(tok) => tok,
+                };
+                counts[out as usize] += 1;
+            }
+
+            let accept_rate = accepted as f64 / TRIALS as f64;
+            assert!(
+                accept_rate > prev_accept,
+                "branch width {width} accept rate {accept_rate:.4} did not beat {prev_accept:.4}"
+            );
+            prev_accept = accept_rate;
+            assert_eq!(counts[99], 0, "out-of-support draft token must never emit");
+            for &(id, p) in &expected {
+                let emp = counts[id as usize] as f64 / TRIALS as f64;
+                let err = (emp - p).abs();
+                let tol = 5.5 * (p * (1.0 - p) / TRIALS as f64).sqrt() + 1e-4;
+                assert!(
+                    err <= tol && err < 0.006,
+                    "width {width} token {id}: emp={emp:.5}, expected={p:.5}, err={err:.5}, tol={tol:.5}"
+                );
+            }
+        }
+
+        // 检验混合策略（前项为确定性 top1 点质量，尾项为剩余分布随机抽样）同样严格保持目标分布无偏。
+        {
+            let mut verifier = Sampler::new(&params);
+            let mut draft_rng = StdRng::seed_from_u64(909);
+            let mut counts = vec![0usize; 128];
+            let mut accepted = 0usize;
+            let point_tok = base_draft[0].0;
+            let point_dist = [(point_tok, 1.0f32)];
+            let rem_sum: f64 = base_draft[1..].iter().map(|&(_, p)| f64::from(p)).sum();
+            let rem_dist: Vec<(u32, f32)> = base_draft[1..]
+                .iter()
+                .map(|&(id, p)| (id, (f64::from(p) / rem_sum) as f32))
+                .collect();
+            for _ in 0..TRIALS {
+                let mut u = draft_rng.random::<f64>();
+                let mut pick = rem_dist[0].0;
+                for &(id, p) in &rem_dist {
+                    pick = id;
+                    u -= f64::from(p);
+                    if u < 0.0 {
+                        break;
+                    }
+                }
+                verifier.ranked(&target_pairs)?;
+                let out = match verifier
+                    .decide_branch(&[(1, point_tok, &point_dist), (2, pick, rem_dist.as_slice())])?
+                {
+                    BranchDecision::Accept(_, tok) => {
+                        accepted += 1;
+                        tok
+                    }
+                    BranchDecision::Replace(tok) => tok,
+                };
+                counts[out as usize] += 1;
+            }
+            assert!(accepted > TRIALS * 3 / 4);
+            assert_eq!(counts[99], 0);
+            for &(id, p) in &expected {
+                let emp = counts[id as usize] as f64 / TRIALS as f64;
+                let err = (emp - p).abs();
+                let tol = 5.5 * (p * (1.0 - p) / TRIALS as f64).sqrt() + 1e-4;
+                assert!(
+                    err <= tol && err < 0.006,
+                    "hybrid token {id}: emp={emp:.5}, expected={p:.5}, err={err:.5}"
+                );
+            }
+        }
+
+        // 检验多分支中前项被拒且残余质量归零边界情况不出错。
+        let identical_draft: Vec<(u32, f32)> =
+            expected.iter().map(|&(id, p)| (id, p as f32)).collect();
+        let mut verifier = Sampler::new(&params);
+        verifier.ranked(&target_pairs)?;
+        let res = verifier.decide_branch(&[
+            (1, identical_draft[0].0, &identical_draft),
+            (2, identical_draft[1].0, &identical_draft),
+        ])?;
+        assert!(matches!(res, BranchDecision::Accept(1, id) if id == identical_draft[0].0));
         Ok(())
     }
 }

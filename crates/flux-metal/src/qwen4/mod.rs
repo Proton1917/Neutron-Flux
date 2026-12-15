@@ -847,6 +847,7 @@ impl Qwen4 {
             .collect();
         Ok(Proposal {
             tokens,
+            parents: Vec::new(),
             distributions,
             gpu_seconds: proposal.gpu_seconds,
         })
