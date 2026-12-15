@@ -96,20 +96,22 @@ These are complete client timings for two short answers, nine and five tokens re
 
 Apple M4 Pro · 20 GPU cores · 48 GiB unified memory · macOS 27.2.1
 
-We ran [Neutron Flux 6998e45](https://github.com/Proton1917/Neutron-Flux/tree/6998e4589aea43d8d897d22ca0a473f3839742c2) with [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit v1.4, BF16 KV and 1,024-token prefill chunks. Each request read the Code (Mixed) corpus from scratch and continued it for 128 tokens using greedy MTP. We timed seven runs per length through 16K after two warmups, and three runs per length from 32K onward. Decode speed counts the 127 intervals after the first token.
+**At 200,000 input tokens, the first token arrived in 240.66 seconds. The next 127 took 1.06 seconds.** The table separates the cost of reading the prompt from the speed of generating a response on one stream.
+
+We tested the [MTP path in 3bb54c1](https://github.com/Proton1917/Neutron-Flux/tree/3bb54c1790ad5a4baa220fc5bf134d9ee0ecce8a) with [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit v1.4, BF16 KV and 1,024-token prefill chunks. Each request read Code (Mixed) from scratch and continued it for 128 tokens with greedy decoding. We timed seven runs per length through 16K after two warmups, and three runs per length from 32K onward. Decode speed counts the 127 intervals after the first token.
 
 | Input tokens | Median prefill, tok/s | Median decode, tok/s | Decode range | Metal allocation |
 | ---: | ---: | ---: | ---: | ---: |
-| 1,024 | 913.06 | 109.48 | 106.45–111.83 | 19.04 GiB |
-| 4,096 | 883.70 | 150.30 | 144.93–154.05 | 19.13 GiB |
-| 8,192 | 875.81 | 99.02 | 97.85–102.65 | 19.21 GiB |
-| 16,384 | 869.94 | 103.63 | 103.05–106.28 | 19.39 GiB |
-| 32,768 | 863.15 | 110.00 | 109.14–114.34 | 19.75 GiB |
-| 65,536 | 854.17 | 103.12 | 102.89–107.16 | 20.46 GiB |
-| 131,072 | 834.79 | 120.75 | 115.59–122.10 | 21.87 GiB |
-| 200,000 | 816.89 | 114.05 | 111.87–114.21 | 23.34 GiB |
+| 1,024 | 921.65 | 111.35 | 108.56–114.46 | 19.04 GiB |
+| 4,096 | 891.08 | 156.82 | 155.71–163.70 | 19.13 GiB |
+| 8,192 | 882.77 | 102.72 | 101.40–105.47 | 19.21 GiB |
+| 16,384 | 875.94 | 107.25 | 105.92–111.41 | 19.39 GiB |
+| 32,768 | 863.52 | 115.36 | 114.44–117.36 | 19.75 GiB |
+| 65,536 | 863.56 | 106.86 | 106.58–111.56 | 20.46 GiB |
+| 131,072 | 845.75 | 118.57 | 117.34–123.57 | 21.87 GiB |
+| 200,000 | 831.06 | 120.29 | 116.59–124.42 | 23.34 GiB |
 
-At 4,096 tokens the model continued repetitive C++ bindings and committed 5.52 tokens per verification round. At 8,192 it continued minified JavaScript and committed 1.98. All 33,805 memory-pressure samples were normal, with no increase in swap. Metal allocation includes mapped weights.
+At 4,096 tokens the model continued repetitive C++ bindings and committed 5.52 tokens per verification round. At 8,192 it continued minified JavaScript and committed 1.98. All 33,277 memory-pressure samples were normal, with no increase in swap. Metal allocation includes mapped weights.
 
 In a separate **256K window** run with BF16 KV, the first token took 343.36 seconds for 262,016 input tokens. [Benchmark notes](docs/BENCHMARKS.md) cover the input file, fixed prefix, timing boundaries, short and long runs, and comparisons with oMLX.
 
