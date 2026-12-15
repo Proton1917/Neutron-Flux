@@ -225,8 +225,6 @@ pub struct Qwen4 {
     ple: Ple,
     mixer: Mixer,
     head: Matrix,
-    small_head: Matrix,
-    draft_head: Matrix,
     linear: usize,
     full: usize,
     pub(crate) resident_expert_layers: usize,
@@ -280,15 +278,6 @@ impl Qwen4 {
         let storage = model.ple_store(options.ple_mode, options.ple_cache_bytes)?;
         let embedding = Embedding::open(&model)?;
         let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
-        // 常用字节序列集中在词表前部。缩小草稿搜索范围时仍共享同一份物理权重。
-        let draft_head = Matrix {
-            outputs: 96 * 1024,
-            ..head.clone()
-        };
-        let small_head = Matrix {
-            outputs: 64 * 1024,
-            ..head.clone()
-        };
         let draft = match options.decode {
             DecodeMode::Dflash2 | DecodeMode::Auto => Some(DFlash::load(
                 &gpu,
@@ -351,8 +340,6 @@ impl Qwen4 {
             ple,
             mixer,
             head,
-            small_head,
-            draft_head,
             linear,
             full,
             resident_expert_layers: resident,
@@ -520,7 +507,8 @@ impl Qwen4 {
             model.encode_append(&enc, draft, pos, &work.features, n)?;
             gpu_seconds += enc.mark("draft_kv", 0.)?;
         }
-        if !verify && let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
+        // 验证与常规前向共用 MTP 的缓存更新。主模型确认长度后只需截去被拒绝的尾部。
+        if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
             model.encode_extend(&self.gpu, &enc, work, mtp, pos, n)?;
             gpu_seconds += enc.mark("mtp_kv", 0.)?;
         }
@@ -597,7 +585,7 @@ impl Qwen4 {
         uniforms: &[f32],
         plan: DraftPlan,
     ) -> Result<Proposal> {
-        // 含高位词元的上下文和随机采样都使用完整词表。主模型的验证始终覆盖全部词元。
+        // 只改变草稿输出层的行数。主模型仍使用原始矩阵验证整个词表。
         let high = state
             .tokens
             .iter()
@@ -605,12 +593,18 @@ impl Qwen4 {
             .take(32)
             .copied()
             .fold(anchor, u32::max) as usize;
-        let head = if temperature != 0.0 || high >= self.draft_head.outputs {
-            &self.head
-        } else if self.mtp.is_none() || high >= self.small_head.outputs {
-            &self.draft_head
+        let outputs = if temperature != 0.0 {
+            VOCAB
+        } else if self.mtp.is_some() {
+            (high + 1).next_multiple_of(16384).clamp(49152, VOCAB)
+        } else if high < 98304 {
+            98304
         } else {
-            &self.small_head
+            VOCAB
+        };
+        let head = Matrix {
+            outputs,
+            ..self.head.clone()
         };
         if let Some(model) = &self.mtp {
             let mtp = state.mtp.as_mut().context("当前会话没有 MTP 缓存")?;
@@ -619,7 +613,7 @@ impl Qwen4 {
                 "MTP 缓存与主模型位置有差异"
             );
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
-            return model.propose(&self.gpu, &self.work, mtp, head, anchor, plan);
+            return model.propose(&self.gpu, &self.work, mtp, &head, anchor, plan);
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;
         let draft = state.draft.as_ref().context("会话缺少草稿缓存")?;
@@ -630,19 +624,21 @@ impl Qwen4 {
         let proposal = model.propose(
             &self.gpu,
             draft,
-            head,
+            &head,
             anchor,
             temperature,
             uniforms.try_into()?,
         )?;
+        let tokens = proposal.tokens(self.options.decode == DecodeMode::Auto && temperature == 0.);
         let distributions = proposal
             .candidates
             .into_iter()
             .zip(proposal.probabilities)
+            .take(tokens.len())
             .map(|(ids, probs)| ids.into_iter().zip(probs).collect())
             .collect();
         Ok(Proposal {
-            tokens: proposal.tokens.to_vec(),
+            tokens,
             distributions,
             gpu_seconds: proposal.gpu_seconds,
         })
@@ -663,17 +659,13 @@ impl Qwen4 {
             let enc = self.gpu.encoder()?;
             model.encode_append(&enc, draft, pos, &self.work.features, accepted)?;
             enc.finish()?
-        } else if let (Some(model), Some(mtp)) = (&self.mtp, &mut state.mtp) {
-            if accepted == 1 && mtp.position() == pos + 1 {
-                // 锚点的 KV 已在草拟时形成，验证命令已完成，只需复制四路隐藏状态。
-                mtp.remember_anchor(&self.work.streams);
-                0.
-            } else {
-                let enc = self.gpu.encoder()?;
-                model.encode_extend(&self.gpu, &enc, &self.work, mtp, pos, accepted)?;
-                enc.finish()?
-            }
         } else {
+            if accepted < block.tokens.len()
+                && let Some(mtp) = &mut state.mtp
+            {
+                let last = self.work.streams.slice((accepted - 1) * WIDTH * 4);
+                mtp.truncate(pos + accepted, &last)?;
+            }
             0.
         };
         // 增量属于当前会话。下次扫描在寄存器内更新初态，省去整份递归矩阵的读写。

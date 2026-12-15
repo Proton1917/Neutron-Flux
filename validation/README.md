@@ -1,9 +1,10 @@
 # Qwen4 文本前向参考计算
 
-在安装好 Rust 和 Metal 工具链的 Mac 上，可直接用真实 MLX MoE 权重检查单步计算、分块验证和部分提交。该检查比较每一行的全部 logits。
+在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令需要同级的 `Dflash2/` 目录，逐层比较整块提交和单步提交写入的草稿 KV。
 
 ```sh
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test verify -- --ignored
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib dflash_full_commit_matches_single_step_cache -- --ignored
 ```
 
 `qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 或 MLX 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Neutron Flux 运行时由 Rust 和 Metal 实现。

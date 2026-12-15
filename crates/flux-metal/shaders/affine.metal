@@ -129,11 +129,11 @@ AFFINE_IMPL("affine8_verify_f16", 8, 1, half)
 
 // 单步与验证复用同一量化字，按固定的 K 分区和相同的求和顺序计算。
 // 窄矩阵按输入维分段，宽矩阵的每个 SIMD 组独立完成归约。
-template<uint Rows, uint Columns, uint Parts, bool Silu>
+template<uint Rows, uint Columns, uint Parts, bool Silu, bool Prepared = false>
 inline void short_product(device const uint *words, device const bfloat *scales,
                           device const bfloat *biases, device const float4 *x,
                           device float *out, uint4 shape, uint2 block, uint lane,
-                          uint part, threadgroup float *partial) {
+                          uint part, threadgroup float *partial, device const float *sums = nullptr) {
     uint col = block.y * Columns;
     uint base = block.x * Rows;
     constexpr bool direct = Parts == 1 && Rows <= 2;
@@ -145,16 +145,22 @@ inline void short_product(device const uint *words, device const bfloat *scales,
             uint src = direct ? (base + row) : min(base + row, shape.z - 1);
             uint at = (src * shape.x + k) / 4;
             float4 a = x[at], b = x[at + 1];
-            even[row] = float4(a.xz, b.xz);
-            odd[row] = float4(a.yw, b.yw) * (direct ? 1.f / 16 : 1.f);
-            total[row] = dot(a + b, float4(1));
+            if (Prepared) {
+                even[row] = a;
+                odd[row] = b;
+                total[row] = sums[at / 2];
+            } else {
+                even[row] = float4(a.xz, b.xz);
+                odd[row] = float4(a.yw, b.yw) * (direct ? 1.f / 16 : 1.f);
+                total[row] = dot(a + b, float4(1));
+            }
         }
         #pragma unroll
         for (uint j = 0; j < Columns; ++j) {
             uint index = (col + j) * shape.x + k;
             uint word = words[index / 8];
             float4 low = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
-            uint upper = direct ? word & 0xf0f0f0f0u : (word >> 4) & 0x0f0f0f0fu;
+            uint upper = (direct || Prepared) ? word & 0xf0f0f0f0u : (word >> 4) & 0x0f0f0f0fu;
             float4 high = float4(as_type<uchar4>(upper));
             float scale = float(scales[index / 64]), bias = float(biases[index / 64]);
             for (uint row = 0; row < Rows; ++row) {
@@ -186,6 +192,38 @@ inline void short_product(device const uint *words, device const bfloat *scales,
         }
     }
 }
+
+// 同一批激活被多个投影复用。高四位保留原位置，对应的输入提前除以 16。
+kernel void affine4_prepare(device const float4 *x [[buffer(0)]],
+                            device float4 *pairs [[buffer(1)]],
+                            device float *sums [[buffer(2)]],
+                            uint i [[thread_position_in_grid]]) {
+    float4 a = x[i * 2], b = x[i * 2 + 1];
+    pairs[2 * i] = float4(a.xz, b.xz);
+    pairs[2 * i + 1] = float4(a.yw, b.yw) * (1.f / 16);
+    sums[i] = dot(a + b, float4(1));
+}
+
+template<uint Rows, uint Columns>
+kernel void affine4_prepared(device const uint *words [[buffer(0)]],
+                             device const bfloat *scales [[buffer(1)]],
+                             device const bfloat *biases [[buffer(2)]],
+                             device const float4 *pairs [[buffer(3)]],
+                             device const float *sums [[buffer(4)]],
+                             device float *out [[buffer(5)]],
+                             constant uint4 &shape [[buffer(6)]],
+                             uint2 block [[threadgroup_position_in_grid]],
+                             uint lane [[thread_index_in_simdgroup]]) {
+    short_product<Rows, Columns, 1, false, true>(
+        words, scales, biases, pairs, out, shape, block.yx, lane, 0, nullptr, sums);
+}
+
+#define PREPARED(NAME, M, N) \
+    template [[host_name(NAME)]] kernel void affine4_prepared<M,N>( \
+        device const uint *,device const bfloat *,device const bfloat *,device const float4 *, \
+        device const float *,device float *,constant uint4 &,uint2,uint);
+PREPARED("affine4_prepared_three", 3, 4)
+PREPARED("affine4_prepared_four", 4, 2)
 
 template<uint Rows, uint Columns, uint Parts>
 kernel void affine4_small(device const uint *words [[buffer(0)]],

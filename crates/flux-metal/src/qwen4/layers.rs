@@ -7,6 +7,59 @@ use super::{Batch, WIDTH, Work};
 use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder};
 
+impl Work {
+    pub(super) fn project(
+        &self,
+        enc: &Encoder<'_>,
+        input: &Buffer,
+        rows: usize,
+        projections: &[(&Matrix, &Buffer)],
+    ) {
+        let inputs = projections[0].0.inputs;
+        if (3..=8).contains(&rows) && projections.iter().all(|(m, _)| m.affine4_64().is_some()) {
+            // 分支混合已结束，可以复用门值缓冲区暂存重排后的输入和分组和。
+            let values = rows * inputs;
+            debug_assert!(
+                inputs.is_multiple_of(2048) && self.gates.len() >= (values + values / 8) * 4
+            );
+            let sums = self.gates.slice(values * 4);
+            enc.dispatch(
+                "affine4_prepare",
+                &[input, &self.gates, &sums],
+                &[],
+                [values / (8 * 256), 1, 1],
+                256,
+            );
+            let (kernel, batch, columns) = match rows {
+                3 | 5 | 6 => ("affine4_prepared_three", 3, 4),
+                _ => ("affine4_prepared_four", 4, 2),
+            };
+            for &(matrix, output) in projections {
+                debug_assert_eq!(matrix.inputs, inputs);
+                let coeff = matrix.affine.as_ref().unwrap();
+                enc.dispatch(
+                    kernel,
+                    &[
+                        &matrix.weight,
+                        &coeff.scale,
+                        &coeff.bias,
+                        &self.gates,
+                        &sums,
+                        output,
+                    ],
+                    &[inputs as u32, matrix.outputs as u32, rows as u32, 64],
+                    [matrix.outputs / columns, rows.div_ceil(batch), 1],
+                    32,
+                );
+            }
+        } else {
+            for &(matrix, output) in projections {
+                matrix.encode(enc, input, output, rows);
+            }
+        }
+    }
+}
+
 pub(super) struct Mixer {
     norm: Buffer,
     down: Matrix,
@@ -101,7 +154,30 @@ impl Mixer {
                 256,
             );
         } else {
-            self.down.encode(enc, &work.normalized, &work.low, rows);
+            if rows >= 512
+                && rows.is_multiple_of(32)
+                && let Some(coeff) = self.down.mpp_coefficients(32)
+            {
+                // 门值要在上投影才会用到，先借这块空间放低秩投影的 FP32 权重。
+                let size = self.down.inputs * self.down.outputs;
+                debug_assert!(work.gates.len() >= size * 4);
+                enc.dispatch(
+                    "hc_expand",
+                    &[&self.down.weight, &coeff.scale, &coeff.bias, &work.gates],
+                    &[],
+                    [size / (8 * 256), 1, 1],
+                    256,
+                );
+                enc.dispatch(
+                    "hc_down",
+                    &[&work.gates, &work.normalized, &work.low],
+                    &[rows as u32],
+                    [self.down.outputs / 32, rows / 32, 1],
+                    64,
+                );
+            } else {
+                self.down.encode(enc, &work.normalized, &work.low, rows);
+            }
             if let Some(weight) = self.inject.as_ref() {
                 weight.encode(enc, &work.normalized, &work.gains, rows);
             }
@@ -278,12 +354,13 @@ impl FullAttention {
         cache_only: bool,
     ) {
         let n = batch.rows;
-        if !cache_only {
-            self.q.encode(enc, &work.mixed, &work.qkv, n);
-        }
-        self.k.encode(enc, &work.mixed, &work.k, n);
-        self.v.encode(enc, &work.mixed, &work.v, n);
-        self.index.encode(enc, &work.mixed, &work.index, n);
+        let projections = [
+            (&self.q, &work.qkv),
+            (&self.k, &work.k),
+            (&self.v, &work.v),
+            (&self.index, &work.index),
+        ];
+        work.project(enc, &work.mixed, n, &projections[usize::from(cache_only)..]);
         state.encode(
             enc,
             &work.attention,
@@ -300,7 +377,7 @@ impl FullAttention {
             (!cache_only).then_some(&work.core),
         );
         if !cache_only {
-            self.out.encode(enc, &work.core, &work.block, n);
+            work.project(enc, &work.core, n, &[(&self.out, &work.block)]);
         }
     }
 }

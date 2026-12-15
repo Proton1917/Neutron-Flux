@@ -323,10 +323,12 @@ kernel void attention_index_topk(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    // 非负 F32 按指数和尾数逐段降序选择。某个桶恰好补足预算时可保留整桶。
+    // 非负分数集中在相邻的几个指数上。首轮同时区分指数和五位尾数，
+    // 只有入选边界位于两端的合并桶时，才从完整指数重新划分。
+    constexpr uint base_digit = as_type<uint>(0.25f) >> 18;
+    uint shift = 18;
     uint mask = 0;
-    for (uint pass = 0; pass < 4; ++pass) {
-        uint shift = pass == 3 ? 0 : 23 - 8 * pass;
+    for (uint pass = 0; pass < 5; ++pass) {
         for (uint shard = 0; shard < SimdGroups; ++shard) {
             atomic_store_explicit(&histogram[shard][thread_id], 0, memory_order_relaxed);
         }
@@ -336,7 +338,10 @@ kernel void attention_index_topk(
         for (uint group = thread_id; group < complete; group += TileThreads) {
             uint key = row[group];
             if ((key & mask) == prefix) {
-                atomic_fetch_add_explicit(&histogram[simd][(key >> shift) & 255], 1, memory_order_relaxed);
+                uint digit = pass == 0
+                    ? clamp(key >> shift, base_digit, base_digit + 255) - base_digit
+                    : (key >> shift) & 255;
+                atomic_fetch_add_explicit(&histogram[simd][digit], 1, memory_order_relaxed);
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -350,14 +355,20 @@ kernel void attention_index_topk(
         if (lane == 0) totals[simd] = total;
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint i = 0; i < simd; ++i) above += totals[i];
-        if (above < rank && above + count >= rank) {
-            threshold = prefix | (digit << shift);
+        bool merged = pass == 0 && (digit == 0 || digit == 255);
+        if (above < rank && above + count >= rank && !merged) {
+            threshold = pass == 0 ? (base_digit + digit) << shift : prefix | (digit << shift);
             equal_needed = rank - above;
             include_all = uint(above + count == rank);
         }
-        mask |= 255u << shift;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (include_all) break;
+        if (include_all || shift == 0) break;
+        if (pass == 0 && threshold == 0) {
+            shift = 23;
+        } else {
+            mask |= (pass == 0 ? UINT_MAX : 255u) << shift;
+            shift = shift > 8 ? shift - 8 : 0;
+        }
     }
 
     // 各 SIMD 组按连续区间独立压缩。一次同步确定写入起点和同分配额，保留较早的组号。
@@ -366,9 +377,14 @@ kernel void attention_index_topk(
     uint first = simd * stripe;
     uint end = min(first + stripe, complete);
     uint2 local = 0;
-    for (uint at = first + lane; at < end; at += SimdWidth) {
-        uint key = row[at];
-        local += uint2(include_all ? key >= threshold : key > threshold, !include_all && key == threshold);
+    for (uint base = first; base < end; base += 4 * SimdWidth) {
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            uint at = base + lane + j * SimdWidth;
+            uint key = at < end ? row[at] : 0;
+            local += uint2(include_all ? at < end && key >= threshold : key > threshold,
+                           !include_all && at < end && key == threshold);
+        }
     }
     local = simd_sum(local);
     if (lane == 0) counts[simd] = local;
@@ -377,19 +393,37 @@ kernel void attention_index_topk(
     for (uint i = 0; i < simd; ++i) before += counts[i];
     uint equal_left = equal_needed - min(equal_needed, before.y);
     uint written = before.x + min(equal_needed, before.y);
-    for (uint start = first; start < end; start += SimdWidth) {
-        uint group = start + lane;
-        uint key = group < end ? row[group] : 0;
-        uint keep = uint(group < end && key >= threshold);
-        if (!include_all) {
-            uint tie = uint(group < end && key == threshold);
-            uint rank = simd_prefix_exclusive_sum(tie);
-            keep = uint(key > threshold || (tie && rank < equal_left));
-            equal_left -= min(equal_left, simd_sum(tie));
+    // 每个线程用四位掩码保存相邻组。组号按原顺序写出，边界同分时取较早的位置。
+    for (uint start = first; start < end; start += 4 * SimdWidth) {
+        uint first_group = start + lane * 4;
+        uint keep = 0, ties = 0;
+        #pragma unroll
+        for (uint j = 0; j < 4; ++j) {
+            uint group = first_group + j;
+            if (group >= end) continue;
+            uint key = row[group];
+            keep |= uint(key > threshold || (include_all && key == threshold)) << j;
+            ties |= uint(!include_all && key == threshold) << j;
         }
-        uint offset = simd_prefix_exclusive_sum(keep);
-        if (keep) selected[(params.first_row + row_offset) * GroupBudget + written + offset] = group;
-        written += simd_sum(keep);
+        if (!simd_any((keep | ties) != 0)) continue;
+        if (!include_all) {
+            uint count = popcount(ties);
+            uint rank = simd_prefix_exclusive_sum(count);
+            uint take = min(count, equal_left - min(equal_left, rank));
+            for (uint i = 0; i < take; ++i) {
+                keep |= ties & -ties;
+                ties &= ties - 1;
+            }
+            equal_left -= min(equal_left, simd_sum(count));
+        }
+        uint size = popcount(keep);
+        uint offset = simd_prefix_exclusive_sum(size);
+        device uint *out = selected + (params.first_row + row_offset) * GroupBudget + written + offset;
+        while (keep != 0) {
+            *out++ = first_group + ctz(keep);
+            keep &= keep - 1;
+        }
+        written += simd_sum(size);
     }
 }
 

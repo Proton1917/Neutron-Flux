@@ -30,7 +30,7 @@ kernel void dflash_round_features(device const float *features [[buffer(0)]],
                                   device float *output [[buffer(1)]],
                                   constant uint &count [[buffer(2)]],
                                   uint i [[thread_position_in_grid]]) {
-    if (i < count) output[i] = df_bf16(features[i]);
+    output[i] = i < count ? df_bf16(features[i]) : 0.0f;
 }
 
 kernel void dflash_embed(device const bfloat *embedding [[buffer(0)]],
@@ -315,14 +315,20 @@ kernel void dflash_score_edges(device const DFlashCandidate *candidate [[buffer(
     if (lane == 0) edges[(slot * DF_TOPK + g.y) * DF_TOPK + c] = next.score + score;
 }
 
+struct DFlashPick {
+    uint token;
+    float confidence;
+};
+
 kernel void dflash_walk_selector(device const DFlashCandidate *candidates [[buffer(0)]],
                                   device const float *edges [[buffer(1)]],
-                                  device uint *tokens [[buffer(2)]],
+                                  device DFlashPick *picks [[buffer(2)]],
                                   device float *probabilities [[buffer(3)]],
                                   constant float *sampling [[buffer(4)]],
                                   uint lane [[thread_index_in_simdgroup]]) {
     uint previous = 0;
     float temperature = sampling[0];
+    float confidence = 1.0f;
     for (uint slot = 0; slot < DF_PROPOSALS; ++slot) {
         uint offset = (slot * DF_TOPK + previous) * DF_TOPK;
         float score = lane < DF_TOPK ? edges[offset + lane] : -INFINITY;
@@ -331,6 +337,7 @@ kernel void dflash_walk_selector(device const DFlashCandidate *candidates [[buff
         if (temperature == 0.0f) {
             previous = simd_min(score == maximum ? lane : UINT_MAX);
             probability = lane == previous ? 1.0f : 0.0f;
+            confidence /= simd_sum(exp(score - maximum));
         } else {
             float weight = exp((score - maximum) / max(temperature, 1e-5f));
             probability = weight / simd_sum(weight);
@@ -339,6 +346,6 @@ kernel void dflash_walk_selector(device const DFlashCandidate *candidates [[buff
             previous = min(crossed, DF_TOPK - 1);
         }
         if (lane < DF_TOPK) probabilities[slot * DF_TOPK + lane] = probability;
-        if (lane == 0) tokens[slot] = candidates[slot * DF_TOPK + previous].token;
+        if (lane == 0) picks[slot] = DFlashPick{candidates[slot * DF_TOPK + previous].token, confidence};
     }
 }

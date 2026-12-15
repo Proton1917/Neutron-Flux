@@ -228,48 +228,49 @@ struct AffineExpert {
     AffineProjection down;
 };
 
-// MLX 沿输入维按低位优先打包。每个线程读取 16 或 64 个值，范围落在同一量化组内。
-template<uint K, bool Wide>
-inline float affine_dot(device const AffineProjection &proj, device const float *x,
-                        uint col, uint lane) {
-    constexpr uint values = K / 32;
-    constexpr uint group_size = Wide ? 128 : 64;
-    uint start = col * K + lane * values;
-    float scale = load_coefficient(proj.scales, start / group_size);
-    float bias = load_coefficient(proj.biases, start / group_size);
-    device const float4 *v = (device const float4 *)x + lane * (values / 4);
-    float4 acc = 0;
-    if (Wide) {
-        device const packed_uchar4 *w = proj.words + start / 4;
-        #pragma unroll
-        for (uint i = 0; i < values / 4; ++i) {
-            float4 q = float4(uchar4(w[i]));
-            acc = fma(fma(q, scale, bias), v[i], acc);
-        }
-    } else {
-        device const packed_uchar4 *w = proj.words + start / 8;
-        #pragma unroll
-        for (uint i = 0; i < values / 8; ++i) {
-            uint word = as_type<uint>(uchar4(w[i]));
-            float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
-            float4 hi = float4(as_type<uchar4>((word >> 4) & 0x0f0f0f0fu));
-            float4 a = v[i * 2], b = v[i * 2 + 1];
-            acc = fma(fma(lo, scale, bias), float4(a.xz, b.xz), acc);
-            acc = fma(fma(hi, scale, bias), float4(a.yw, b.yw), acc);
-        }
-    }
-    return simd_sum(dot(acc, float4(1)));
-}
-
+// 同时累加 gate 和 up，让两个投影共用激活。每个线程读取同一量化组中的 16 或 64 个值。
 template<bool Gate, bool Wide>
 inline float affine_mv(device const AffineExpert &expert, device const float *x,
                        uint col, uint lane) {
-    if (Gate) {
-        float gate = affine_dot<hidden, Wide>(expert.gate, x, col, lane);
-        float up = affine_dot<hidden, Wide>(expert.up, x, col, lane);
-        return gated(gate, up);
+    constexpr uint K = Gate ? hidden : width;
+    constexpr uint values = K / 32;
+    constexpr uint group_size = Wide ? 128 : 64;
+    constexpr uint projections = Gate ? 2 : 1;
+    uint start = col * K + lane * values;
+    float scale[projections], bias[projections];
+    float4 acc[projections] = {};
+    for (uint p = 0; p < projections; ++p) {
+        device const auto &proj = Gate ? (p ? expert.up : expert.gate) : expert.down;
+        scale[p] = load_coefficient(proj.scales, start / group_size);
+        bias[p] = load_coefficient(proj.biases, start / group_size);
     }
-    return affine_dot<width, Wide>(expert.down, x, col, lane);
+    device const float4 *v = (device const float4 *)x + lane * (values / 4);
+    constexpr uint pack = Wide ? 4 : 8;
+    #pragma unroll
+    for (uint i = 0; i < values / pack; ++i) {
+        float4 a = v[i * (pack / 4)];
+        float4 b = Wide ? 0.0f : v[i * 2 + 1];
+        #pragma unroll
+        for (uint p = 0; p < projections; ++p) {
+            device const auto &proj = Gate ? (p ? expert.up : expert.gate) : expert.down;
+            uchar4 codes = uchar4(proj.words[start / pack + i]);
+            if (Wide) {
+                acc[p] = fma(fma(float4(codes), scale[p], bias[p]), a, acc[p]);
+            } else {
+                uint word = as_type<uint>(codes);
+                float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
+                float4 hi = float4(as_type<uchar4>(word & 0xf0f0f0f0u));
+                acc[p] = fma(fma(lo, scale[p], bias[p]), float4(a.xz, b.xz), acc[p]);
+                acc[p] = fma(fma(hi, scale[p] / 16, bias[p]), float4(a.yw, b.yw), acc[p]);
+            }
+        }
+    }
+    float result = simd_sum(dot(acc[0], float4(1)));
+    if (Gate) {
+        float up = simd_sum(dot(acc[1], float4(1)));
+        result = gated(result, up);
+    }
+    return result;
 }
 
 template<bool Gate>

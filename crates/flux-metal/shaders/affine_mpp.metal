@@ -23,20 +23,35 @@ inline auto affine_product(device const uint *words, device const bfloat *scales
     auto accum = op.template get_destination_cooperative_tensor<Input, Weight, float>();
     #pragma unroll
     for (ushort i = 0; i < accum.get_capacity(); ++i) accum[i] = 0.0f;
+    constexpr uint stride = 32 * Groups;
+    constexpr uint packs = Size * block / (8 * stride);
     for (uint k = 0; k < inputs; k += block) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        for (uint i = tid; i < Size * block / 8; i += 32 * Groups) {
+        // 先取下一块的量化字和系数，等所有 SIMD 组读完上一块再复用组内存。
+        uint codes[packs];
+        float scales_local[packs], biases_local[packs];
+        #pragma unroll
+        for (uint j = 0; j < packs; ++j) {
+            uint i = tid + stride * j;
             uint col = i / 4;
             if constexpr (Mix) {
                 col = col / (Size / 4) * (outputs / 4) + col % (Size / 4);
             }
             uint index = (n + col) * inputs + k + (i % 4) * 8;
-            uint word = words[index / 8];
-            uint4 shifts(0,4,8,12);
-            float scale = float(scales[index / 64]), bias = float(biases[index / 64]);
-            threadgroup float4 *dst = (threadgroup float4 *)tile + 2 * i;
-            dst[0] = fma(float4((uint4(word) >> shifts) & 15u), scale, bias);
-            dst[1] = fma(float4((uint4(word >> 16) >> shifts) & 15u), scale, bias);
+            codes[j] = words[index / 8];
+            scales_local[j] = float(scales[index / 64]);
+            biases_local[j] = float(biases[index / 64]);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        #pragma unroll
+        for (uint j = 0; j < packs; ++j) {
+            uint word = codes[j];
+            float4 lo = float4(as_type<uchar4>(word & 0x0f0f0f0fu));
+            float4 hi = float4(as_type<uchar4>(word & 0xf0f0f0f0u));
+            float4 even = fma(lo, scales_local[j], biases_local[j]);
+            float4 odd = fma(hi, scales_local[j] / 16, biases_local[j]);
+            threadgroup float4 *dst = (threadgroup float4 *)tile + 2 * (tid + stride * j);
+            dst[0] = float4(even.x, odd.x, even.y, odd.y);
+            dst[1] = float4(even.z, odd.z, even.w, odd.w);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         auto input = source.slice<block, Size>(k,m);
@@ -68,6 +83,46 @@ kernel void affine_mpp(device const uint *words [[buffer(0)]],
         device float *,constant uint *,uint2,uint);
 MPP_TILE("affine4_mpp64", 64, 4)
 MPP_TILE("affine4_mpp32", 32, 2)
+
+// 长批次的低秩投影只有 256 列。将权重展开一次，供各行块读取。
+kernel void hc_expand(device const uint *words [[buffer(0)]],
+                      device const bfloat *scales [[buffer(1)]],
+                      device const bfloat *biases [[buffer(2)]],
+                      device float4 *out [[buffer(3)]],
+                      uint i [[thread_position_in_grid]]) {
+    uint word = words[i];
+    float scale = float(scales[i / 8]), bias = float(biases[i / 8]);
+    uint4 shifts(0, 4, 8, 12);
+    out[2 * i] = fma(float4((uint4(word) >> shifts) & 15u), scale, bias);
+    out[2 * i + 1] = fma(float4((uint4(word >> 16) >> shifts) & 15u), scale, bias);
+}
+
+kernel void hc_down(device float *weight [[buffer(0)]],
+                    device float *x [[buffer(1)]],
+                    device float *out [[buffer(2)]],
+                    constant uint &rows [[buffer(3)]],
+                    uint2 group [[threadgroup_position_in_grid]]) {
+    constexpr int block = 32;
+    constexpr auto desc = matmul2d_descriptor(block, block, block, false, true, false,
+                                              matmul2d_descriptor::mode::multiply_accumulate);
+    matmul2d<desc, execution_simdgroups<2>> op;
+    using Matrix = tensor<device float, dextents<int, 2>, tensor_inline>;
+    Matrix w(weight, dextents<int, 2>(8192, 256));
+    Matrix input(x, dextents<int, 2>(8192, rows));
+    Matrix output(out, dextents<int, 2>(256, rows));
+    uint m = group.y * block, n = group.x * block;
+    using Tile = decltype(input.slice<block, block>(0, m));
+    auto acc = op.template get_destination_cooperative_tensor<Tile, Tile, float>();
+    #pragma unroll
+    for (ushort i = 0; i < acc.get_capacity(); ++i) acc[i] = 0.0f;
+    for (int k = 0; k < 8192; k += block) {
+        auto a = input.slice<block, block>(k, m);
+        auto b = w.slice<block, block>(k, n);
+        op.run(a, b, acc);
+    }
+    auto result = output.slice<block, block>(n, m);
+    acc.store(result);
+}
 
 // 四路对应的 16 列放在同一个投影块中。重用解包区保存门值，只写回混合结果。
 kernel void hc_affine_mix(device const uint *words [[buffer(0)]],

@@ -253,7 +253,11 @@ pub(crate) async fn generate(
             1
         };
         if let Some(plan) = &mut adaptive {
-            plan.observe(depth, start.elapsed().as_secs_f64(), committed);
+            plan.observe(
+                metrics.drafted - before,
+                start.elapsed().as_secs_f64(),
+                committed,
+            );
         } else if let Some(plan) = &mut native
             && depth > 0
         {

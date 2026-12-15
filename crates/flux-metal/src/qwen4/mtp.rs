@@ -33,9 +33,12 @@ impl MtpState {
         self.kv.len() + 1
     }
 
-    pub fn remember_anchor(&self, streams: &Buffer) {
+    pub fn truncate(&mut self, end: usize, streams: &Buffer) -> Result<()> {
+        self.kv.truncate(end - 1)?;
         self.previous.copy_from(streams, WIDTH * 4);
+        Ok(())
     }
+
     pub fn new(gpu: &Gpu, options: &Options) -> Result<Self> {
         Ok(Self {
             kv: AttentionState::new(gpu, options.context_length, options.kv)?,

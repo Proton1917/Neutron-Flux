@@ -44,11 +44,34 @@ struct Candidate {
     token: u32,
 }
 
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[repr(C)]
+struct Pick {
+    token: u32,
+    confidence: f32,
+}
+
 pub(crate) struct DraftProposal {
-    pub(crate) tokens: [u32; PROPOSALS],
+    picks: [Pick; PROPOSALS],
     pub(crate) candidates: [[u32; CANDIDATES]; PROPOSALS],
     pub(crate) probabilities: [[f32; CANDIDATES]; PROPOSALS],
     pub(crate) gpu_seconds: f64,
+}
+
+impl DraftProposal {
+    pub(super) fn tokens(&self, adaptive: bool) -> Vec<u32> {
+        // 草稿已生成，至少验证首个候选。后续位置以整段前缀的置信度决定验证长度。
+        let count = if adaptive {
+            self.picks
+                .iter()
+                .take_while(|p| p.confidence >= 0.55)
+                .count()
+                .max(1)
+        } else {
+            PROPOSALS
+        };
+        self.picks[..count].iter().map(|p| p.token).collect()
+    }
 }
 
 struct Convolution {
@@ -113,7 +136,7 @@ struct DraftScratch {
     topk: [Buffer; 2],
     selector_hidden: Buffer,
     edges: Buffer,
-    tokens: Buffer,
+    picks: Buffer,
     probabilities: Buffer,
 }
 
@@ -146,7 +169,7 @@ impl DraftScratch {
             ],
             selector_hidden: floats(PROPOSALS * SELECTOR_RANK)?,
             edges: floats(PROPOSALS * CANDIDATES * CANDIDATES)?,
-            tokens: gpu.alloc(PROPOSALS * size_of::<u32>())?,
+            picks: gpu.alloc(PROPOSALS * size_of::<Pick>())?,
             probabilities: floats(PROPOSALS * CANDIDATES)?,
         })
     }
@@ -328,20 +351,22 @@ impl DFlash {
         // 一个追加批次可以超过窗口。最旧的行直接略过，保留绝对 RoPE 位置。
         for offset in (rows.saturating_sub(WINDOW)..rows).step_by(APPEND_ROWS) {
             let count = APPEND_ROWS.min(rows - offset);
+            // 单步和整块提交都按八行做矩阵归约。补齐的行只参与投影，缓存只写入实际位置。
+            let projected = count.next_multiple_of(BLOCK_SIZE);
             let position = start + offset;
             let features = features.slice(offset * row_bytes);
             encoder.dispatch(
                 "dflash_round_features",
                 &[&features, &work.features],
                 &[(count * FEATURE_WIDTH) as u32],
-                [(count * FEATURE_WIDTH).div_ceil(256), 1, 1],
+                [projected * FEATURE_WIDTH / 256, 1, 1],
                 256,
             );
             encoder.linear(
                 &self.context_projection,
                 &work.features,
                 &work.hidden,
-                count,
+                projected,
                 HIDDEN,
                 FEATURE_WIDTH,
             );
@@ -354,7 +379,14 @@ impl DFlash {
             );
             self.rope(encoder, &work.rope, position, count);
             for (layer, kv) in self.layers.iter().zip(&session.prefix) {
-                encoder.linear(&layer.k, &work.hidden, &work.kv, count, KV_WIDTH, HIDDEN);
+                encoder.linear(
+                    &layer.k,
+                    &work.hidden,
+                    &work.kv,
+                    projected,
+                    KV_WIDTH,
+                    HIDDEN,
+                );
                 norm_rope(
                     encoder,
                     &work.kv,
@@ -363,7 +395,14 @@ impl DFlash {
                     &kv.key,
                     [KV_HEADS, count, position, WINDOW - 1],
                 );
-                encoder.linear(&layer.v, &work.hidden, &work.kv, count, KV_WIDTH, HIDDEN);
+                encoder.linear(
+                    &layer.v,
+                    &work.hidden,
+                    &work.kv,
+                    projected,
+                    KV_WIDTH,
+                    HIDDEN,
+                );
                 store_value(encoder, &work.kv, &kv.value, count, position, WINDOW - 1);
             }
         }
@@ -428,18 +467,18 @@ impl DFlash {
         }
         encoder.dispatch(
             "dflash_walk_selector",
-            &[candidates, &work.edges, &work.tokens, &work.probabilities],
+            &[candidates, &work.edges, &work.picks, &work.probabilities],
             &params,
             [1, 1, 1],
             32,
         );
         let gpu_seconds = encoder.finish()?;
-        let tokens = work.tokens.read::<[u32; PROPOSALS]>(1)[0];
+        let picks = work.picks.read::<[Pick; PROPOSALS]>(1)[0];
         let candidates = candidates.read::<[[Candidate; CANDIDATES]; PROPOSALS]>(1)[0]
             .map(|row| row.map(|candidate| candidate.token));
         let probabilities = work.probabilities.read::<[[f32; CANDIDATES]; PROPOSALS]>(1)[0];
         Ok(DraftProposal {
-            tokens,
+            picks,
             candidates,
             probabilities,
             gpu_seconds,
@@ -780,4 +819,61 @@ fn topk<'a>(encoder: &Encoder<'_>, work: &'a DraftScratch, vocabulary: usize) ->
         input = 1 - input;
     }
     &work.topk[input]
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{env, path::PathBuf};
+
+    use super::{DFlashSession, KV_WIDTH};
+    use crate::{DecodeMode, Model, Options, Output, Session};
+    use anyhow::{Context, Result, ensure};
+    use flux_models::text::Tokenizer;
+
+    fn draft(session: &Session) -> Result<&DFlashSession> {
+        let Session::Qwen4(state) = session else {
+            anyhow::bail!("测试需要支持 DFlash2 的主模型")
+        };
+        state.draft.as_ref().context("缺少 DFlash2 缓存")
+    }
+
+    #[test]
+    #[ignore = "通过 NEUTRON_FLUX_MODEL 指定真实 MLX MoE 权重，同级目录放置 Dflash2"]
+    fn dflash_full_commit_matches_single_step_cache() -> Result<()> {
+        let root =
+            PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+        let tokens = Tokenizer::open(&root)?.encode_ordinary(include_str!("../model.rs"))?;
+        let mut model = Model::load(
+            &root,
+            Options {
+                decode: DecodeMode::Dflash2,
+                context_length: 4096,
+                ..Options::default()
+            },
+        )?;
+        let width = model.draft_width();
+        let mut batch = model.new_session()?;
+        let mut serial = model.new_session()?;
+        model.verify(&mut batch, &tokens[..width], None)?;
+        model.commit(&mut batch, width)?;
+        for token in &tokens[..width] {
+            model.forward(&mut serial, &[*token], Output::None)?;
+        }
+        let left = draft(&batch)?;
+        let right = draft(&serial)?;
+        ensure!(
+            left.length == width && right.length == width,
+            "草稿缓存长度有差异"
+        );
+        for (i, (a, b)) in left.prefix.iter().zip(&right.prefix).enumerate() {
+            for (name, x, y) in [("K", &a.key, &b.key), ("V", &a.value, &b.value)] {
+                let elements = width * KV_WIDTH;
+                ensure!(
+                    x.read::<u16>(elements) == y.read::<u16>(elements),
+                    "DFlash2 第 {i} 层的 {name} 缓存在整块提交与逐步提交时有差异"
+                );
+            }
+        }
+        Ok(())
+    }
 }

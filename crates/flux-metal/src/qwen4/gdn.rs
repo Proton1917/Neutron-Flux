@@ -66,8 +66,12 @@ impl Gdn {
         let n = batch.rows;
         let state = session.recurrent.range(layer * STATE_BYTES, STATE_BYTES);
         let history = session.conv.range(layer * HISTORY_BYTES, HISTORY_BYTES);
-        self.qkv.encode(enc, &work.mixed, &work.qkv, n);
-        self.z.encode(enc, &work.mixed, &work.z, n);
+        work.project(
+            enc,
+            &work.mixed,
+            n,
+            &[(&self.qkv, &work.qkv), (&self.z, &work.z)],
+        );
         self.a.encode(enc, &work.mixed, &work.k, n);
         self.b.encode(enc, &work.mixed, &work.v, n);
         let mut seconds = enc.mark("gdn_input", 0.)?;
@@ -147,7 +151,7 @@ impl Gdn {
             );
         }
         seconds += enc.mark("gdn_recurrence", 0.)?;
-        self.out.encode(enc, &work.core, &work.block, n);
+        work.project(enc, &work.core, n, &[(&self.out, &work.block)]);
         Ok(seconds)
     }
 }
