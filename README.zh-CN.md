@@ -27,7 +27,7 @@ G4 和配备 48 GiB 统一内存的 M4 Pro 均已在一次请求内处理 **262,
 * **Linux 与 NVIDIA GPU** 使用 CUDA Toolkit、cuBLAS 和支持 C++17 的宿主编译器。实测环境为 CUDA 13 和 RTX PRO 6000 Blackwell Server Edition。工具链安装在其他目录时设置 `CUDA_HOME`，默认目录为 `/usr/local/cuda`。跨设备构建可用 `NFLUX_CUDA_ARCH` 指定目标架构，例如 `sm_120`。
 
 ```sh
-git clone --branch cuda/blackwell https://github.com/Proton1917/Neutron-Flux.git
+git clone https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"

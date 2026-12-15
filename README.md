@@ -27,7 +27,7 @@ Use Rust 1.90 or newer. Cargo selects the backend for the host.
 * **Linux with NVIDIA** requires the CUDA toolkit, cuBLAS and a supported C++17 host compiler. We tested CUDA 13 on an RTX PRO 6000 Blackwell Server Edition. Set `CUDA_HOME` if the toolkit lives outside `/usr/local/cuda`. When building without a visible GPU, set `NFLUX_CUDA_ARCH` to the target architecture, such as `sm_120`.
 
 ```sh
-git clone --branch cuda/blackwell https://github.com/Proton1917/Neutron-Flux.git
+git clone https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
