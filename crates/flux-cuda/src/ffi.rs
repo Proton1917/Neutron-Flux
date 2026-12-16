@@ -14,6 +14,7 @@ pub(super) struct StdConfigFfi {
     pub q_heads: i32,
     pub kv_heads: i32,
     pub head_dim: i32,
+    pub rotary_dim: i32,
     pub num_experts: i32,
     pub top_k: i32,
     pub moe_intermediate: i32,
@@ -21,6 +22,15 @@ pub(super) struct StdConfigFfi {
     pub has_qk_norm: i32,
     pub has_qkv_bias: i32,
     pub tie_embeddings: i32,
+    pub zero_centered_rms: i32,
+    pub attn_output_gate: i32,
+    pub num_full_layers: i32,
+    pub num_linear_layers: i32,
+    pub lin_k_heads: i32,
+    pub lin_v_heads: i32,
+    pub lin_head_dim: i32,
+    pub lin_conv_kernel: i32,
+    pub has_mtp: i32,
     pub quant_kind: i32,
     pub quant_group: i32,
     pub quant_sym: i32,
@@ -35,6 +45,7 @@ pub(super) struct StdConfigFfi {
     pub rope_high_freq: f32,
     pub rope_orig_max: i32,
     pub layer_is_moe: [u8; 128],
+    pub layer_is_linear: [u8; 128],
 }
 
 pub(super) fn check(error: Error) -> Result<()> {
@@ -233,6 +244,31 @@ unsafe extern "C" {
         mask1: u32,
         selected: *mut RankedToken,
         k: usize,
+        verify: bool,
+        seconds: *mut f64,
+    ) -> Error;
+    pub(super) fn nf_std_propose(
+        model: Handle,
+        state: Handle,
+        pos: usize,
+        history: *const u32,
+        anchor: u32,
+        depth: usize,
+        high: bool,
+        temperature: f32,
+        top_p: f32,
+        k: usize,
+        uniforms: *const f32,
+        candidates: *mut RankedToken,
+        ids: *mut u32,
+        parents: *mut u8,
+        count: *mut usize,
+        seconds: *mut f64,
+    ) -> Error;
+    pub(super) fn nf_std_commit(
+        model: Handle,
+        state: Handle,
+        accepted: usize,
         seconds: *mut f64,
     ) -> Error;
     pub(super) fn nf_std_forward_batch(

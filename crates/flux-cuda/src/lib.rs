@@ -774,9 +774,10 @@ impl Model {
             Architecture::Llama
             | Architecture::Qwen2
             | Architecture::Qwen3
-            | Architecture::Qwen3Moe => Ok(Self::Standard(Box::new(
-                standard::StandardModel::load(root, options)?,
-            ))),
+            | Architecture::Qwen3Moe
+            | Architecture::Qwen35 => Ok(Self::Standard(Box::new(standard::StandardModel::load(
+                root, options,
+            )?))),
         }
     }
 
@@ -818,7 +819,7 @@ impl Model {
     pub fn draft_width(&self) -> usize {
         match self {
             Self::Qwen4(m) => m.draft_width(),
-            Self::Standard(_) => 1,
+            Self::Standard(m) => m.draft_width(),
         }
     }
 
@@ -1083,6 +1084,9 @@ impl Model {
             (Self::Qwen4(m), Session::Qwen4(s)) => {
                 m.propose(s, anchor, sampling, uniforms, plan.into())
             }
+            (Self::Standard(m), Session::Standard(s)) => {
+                m.propose(s, anchor, sampling, uniforms, plan.into())
+            }
             _ => bail!("当前架构没有内置 MTP 草稿预测头"),
         }
     }
@@ -1115,6 +1119,7 @@ impl Model {
     ) -> Result<Forward> {
         match (self, state) {
             (Self::Qwen4(m), Session::Qwen4(s)) => m.verify(s, tokens, output),
+            (Self::Standard(m), Session::Standard(s)) => m.verify(s, tokens, output),
             _ => bail!("当前架构不支持推测验证"),
         }
     }
@@ -1122,6 +1127,7 @@ impl Model {
     pub fn commit(&mut self, state: &mut Session, accepted: usize) -> Result<f64> {
         match (self, state) {
             (Self::Qwen4(m), Session::Qwen4(s)) => m.commit(s, accepted),
+            (Self::Standard(m), Session::Standard(s)) => m.commit(s, accepted),
             _ => bail!("当前架构不支持推测提交"),
         }
     }

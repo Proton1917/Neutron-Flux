@@ -259,12 +259,18 @@ async fn bench_runtime(
         }
 
         let mut total_out = 0usize;
+        let mut total_rounds = 0usize;
+        let mut total_drafted = 0usize;
+        let mut total_accepted = 0usize;
         let mut ttfts = Vec::with_capacity(b);
         let mut decode_rates = Vec::with_capacity(b);
         let mut max_alloc = 0usize;
         for h in handles {
             let m = h.await??;
             total_out += m.output_tokens;
+            total_rounds += m.rounds;
+            total_drafted += m.drafted;
+            total_accepted += m.accepted;
             ttfts.push(m.first_token_seconds);
             if m.decode_seconds > 0.0 {
                 decode_rates.push(m.output_tokens as f64 / m.decode_seconds);
@@ -280,6 +286,11 @@ async fn bench_runtime(
         } else {
             decode_rates.iter().sum::<f64>() / decode_rates.len() as f64
         };
+        let avg_commit = if total_rounds > 0 {
+            (total_accepted + total_rounds) as f64 / total_rounds as f64
+        } else {
+            1.0
+        };
         println!(
             "{}",
             json!({
@@ -290,6 +301,10 @@ async fn bench_runtime(
                 "max_tokens": max_tokens,
                 "temperature": temperature,
                 "total_output_tokens": total_out,
+                "rounds": total_rounds,
+                "drafted": total_drafted,
+                "accepted": total_accepted,
+                "avg_commit": avg_commit,
                 "wall_seconds": wall,
                 "end_to_end_tok_s": total_out as f64 / wall,
                 "avg_stream_decode_tok_s": avg_stream,

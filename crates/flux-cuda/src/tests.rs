@@ -586,7 +586,7 @@ fn standard_model_batch_and_reference() -> Result<()> {
     let mut model = Model::load(
         &path,
         Options {
-            decode: DecodeMode::Plain,
+            decode: DecodeMode::Auto,
             context_length: 4096,
             kv,
             ..Options::default()
@@ -695,6 +695,80 @@ fn standard_model_batch_and_reference() -> Result<()> {
                 _ => {}
             }
         }
+    }
+
+    // 若模型带内置 MTP（如 Qwen3.8-27B），同时验证贪心 MTP 草拟+验证+部分/全量提交与普通单步解码逐 token 100% 一致。
+    if model.draft_width() > 1 {
+        let mut s_plain = model.new_session()?;
+        let mut s_mtp = model.new_session()?;
+        let prompt = &ids[..64];
+        let p0 = model.forward(&mut s_plain, prompt, Output::Greedy([u32::MAX; 2]))?;
+        let m0 = model.forward(&mut s_mtp, prompt, Output::Greedy([u32::MAX; 2]))?;
+        ensure!(
+            p0.greedy == m0.greedy,
+            "MTP 预填充首 token 与普通解码不一致"
+        );
+        let mut expected = vec![p0.greedy[0]];
+        for _ in 0..48 {
+            let last = *expected.last().unwrap();
+            let step = model.forward(&mut s_plain, &[last], Output::Greedy([u32::MAX; 2]))?;
+            expected.push(step.greedy[0]);
+        }
+        let mut got = vec![m0.greedy[0]];
+        let mut rounds = 0usize;
+        let mut accepted_drafts = 0usize;
+        let mut drafted_total = 0usize;
+        let sampling = flux_core::Sampling {
+            temperature: 0.0,
+            ..flux_core::Sampling::default()
+        };
+        while got.len() < expected.len() {
+            let anchor = *got.last().unwrap();
+            let remain = expected.len() - got.len();
+            let plan = DraftPlan {
+                depth: remain.min(5),
+                high_acceptance: true,
+            };
+            let prop = model.propose(&mut s_mtp, anchor, &sampling, &[0.5; 7], plan)?;
+            let cnt = prop.tokens.len().min(remain);
+            drafted_total += cnt;
+            rounds += 1;
+            if cnt == 0 {
+                let step = model.forward(&mut s_mtp, &[anchor], Output::Greedy([u32::MAX; 2]))?;
+                got.push(step.greedy[0]);
+                continue;
+            }
+            let mut blk = Vec::with_capacity(cnt + 1);
+            blk.push(anchor);
+            blk.extend_from_slice(&prop.tokens[..cnt]);
+            let ver = model.verify(&mut s_mtp, &blk, Output::Greedy([u32::MAX; 2]))?;
+            let mut committed = 1usize;
+            let mut replacement = None;
+            for (idx, &dtok) in prop.tokens[..cnt].iter().enumerate() {
+                if ver.greedy[idx] == dtok {
+                    got.push(dtok);
+                    committed += 1;
+                    accepted_drafts += 1;
+                } else {
+                    replacement = Some(ver.greedy[idx]);
+                    break;
+                }
+            }
+            model.commit(&mut s_mtp, committed)?;
+            if got.len() < expected.len() {
+                got.push(replacement.unwrap_or(ver.greedy[cnt]));
+            }
+        }
+        println!(
+            "Standard MTP parity: {}/{} tokens exact, rounds={rounds}, drafted={drafted_total}, accepted_drafts={accepted_drafts}, avg_tok/round={:.2}",
+            got.len(),
+            expected.len(),
+            (got.len() - 1) as f64 / rounds as f64
+        );
+        ensure!(
+            got == expected,
+            "Standard MTP 贪心输出与普通解码不一致:\n got={got:?}\n exp={expected:?}"
+        );
     }
     Ok(())
 }

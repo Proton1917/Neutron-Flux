@@ -3,7 +3,9 @@ use std::path::Path;
 use std::ptr;
 
 use anyhow::{Context, Result, bail, ensure};
-use flux_models::execution::{Forward, KvFormat, Options, Output, RankedToken};
+use flux_models::execution::{
+    DecodeMode, DraftPlan, Forward, KvFormat, Options, Output, Proposal, RankedToken,
+};
 use flux_models::gguf::{GgufFile, resolve_gguf_path};
 use flux_models::standard::{Checkpoint, QuantFormat};
 use safetensors::Dtype;
@@ -13,6 +15,7 @@ use crate::{DeviceInfo, Gpu, ffi};
 pub struct StandardSession {
     pub(super) handle: *mut c_void,
     pub(super) tokens: Vec<u32>,
+    pub(super) pending: usize,
 }
 
 impl StandardSession {
@@ -36,6 +39,7 @@ pub struct StandardModel {
     handle: *mut c_void,
     options: Options,
     vocab: usize,
+    has_mtp: bool,
     device: Gpu,
 }
 
@@ -61,7 +65,7 @@ impl StandardModel {
             (None, Some(s)) => &s.config,
             _ => unreachable!(),
         };
-        options.chunk_size = options.chunk_size.min(1024);
+        options.chunk_size = options.chunk_size.min(2048);
         let (quant_kind, quant_group, quant_sym, quant_auto_round, fp8_block_n, fp8_block_k) =
             match cfg.quant {
                 QuantFormat::Dense => (0, 0, 0, 0, 0, 0),
@@ -85,11 +89,17 @@ impl StandardModel {
                 }
                 QuantFormat::NvFp4 => (5, 16, 0, 0, 0, 0),
                 QuantFormat::Gguf => (6, 32, 0, 0, 0, 0),
+                QuantFormat::MxFp4 => (7, 32, 0, 0, 0, 0),
             };
         let mut layer_is_moe = [0u8; 128];
         for (i, &is_moe) in cfg.layer_is_moe.iter().enumerate() {
             layer_is_moe[i] = u8::from(is_moe);
         }
+        let mut layer_is_linear = [0u8; 128];
+        for (i, &is_lin) in cfg.layer_is_linear.iter().enumerate() {
+            layer_is_linear[i] = u8::from(is_lin);
+        }
+        let has_mtp = cfg.has_mtp && options.decode == DecodeMode::Mtp;
         let rs = cfg.rope_scaling.clone().unwrap_or_default();
         let ffi_cfg = ffi::StdConfigFfi {
             hidden: cfg.hidden_size as i32,
@@ -99,6 +109,7 @@ impl StandardModel {
             q_heads: cfg.num_attention_heads as i32,
             kv_heads: cfg.num_key_value_heads as i32,
             head_dim: cfg.head_dim as i32,
+            rotary_dim: cfg.rotary_dim() as i32,
             num_experts: cfg.num_experts as i32,
             top_k: cfg.num_experts_per_tok as i32,
             moe_intermediate: cfg.moe_intermediate_size as i32,
@@ -106,6 +117,15 @@ impl StandardModel {
             has_qk_norm: i32::from(cfg.has_qk_norm),
             has_qkv_bias: i32::from(cfg.has_qkv_bias),
             tie_embeddings: i32::from(cfg.tie_word_embeddings),
+            zero_centered_rms: i32::from(cfg.zero_centered_rms),
+            attn_output_gate: i32::from(cfg.attn_output_gate),
+            num_full_layers: cfg.num_full_attn_layers() as i32,
+            num_linear_layers: cfg.num_linear_layers() as i32,
+            lin_k_heads: cfg.linear_num_key_heads as i32,
+            lin_v_heads: cfg.linear_num_value_heads as i32,
+            lin_head_dim: cfg.linear_key_head_dim as i32,
+            lin_conv_kernel: cfg.linear_conv_kernel_dim as i32,
+            has_mtp: i32::from(has_mtp),
             quant_kind,
             quant_group,
             quant_sym,
@@ -120,6 +140,7 @@ impl StandardModel {
             rope_high_freq: rs.high_freq_factor,
             rope_orig_max: rs.original_max_position_embeddings as i32,
             layer_is_moe,
+            layer_is_linear,
         };
         let device = Gpu::new()?;
         let mut handle = ptr::null_mut();
@@ -135,12 +156,13 @@ impl StandardModel {
             handle,
             options,
             vocab: cfg.vocab_size,
+            has_mtp,
             device,
         };
         if let Some(g) = &gguf {
             Self::upload_gguf(handle, g)?;
         } else if let Some(s) = &safetensors {
-            Self::upload(handle, s)?;
+            Self::upload(handle, s, has_mtp)?;
         }
         ffi::check(unsafe { ffi::nf_std_build(handle) })?;
         Ok(model)
@@ -169,7 +191,7 @@ impl StandardModel {
         Ok(())
     }
 
-    fn upload(handle: *mut c_void, weights: &Checkpoint) -> Result<()> {
+    fn upload(handle: *mut c_void, weights: &Checkpoint, load_mtp: bool) -> Result<()> {
         let mut items: Vec<_> = weights.tensors.iter().collect();
         items.sort_unstable_by_key(|(_, t)| (t.shard, t.offset));
         for (name, t) in items {
@@ -177,6 +199,7 @@ impl StandardModel {
                 || name.starts_with("visual.")
                 || name.starts_with("model.visual.")
                 || name.starts_with("vision_tower.")
+                || (!load_mtp && name.starts_with("mtp."))
                 || name.ends_with(".input_scale")
                 || name.ends_with(".k_scale")
                 || name.ends_with(".v_scale")
@@ -226,6 +249,10 @@ impl StandardModel {
         }
     }
 
+    pub fn draft_width(&self) -> usize {
+        if self.has_mtp { 8 } else { 1 }
+    }
+
     pub fn max_batch(&self) -> usize {
         self.options.chunk_size.clamp(1, 256)
     }
@@ -244,15 +271,18 @@ impl StandardModel {
         Ok(StandardSession {
             handle,
             tokens: Vec::new(),
+            pending: 0,
         })
     }
 
     pub fn fork(&self, source: &StandardSession) -> Result<StandardSession> {
+        ensure!(source.pending == 0, "请先提交验证块");
         let mut handle = ptr::null_mut();
         ffi::check(unsafe { ffi::nf_std_session(self.handle, source.handle, &mut handle) })?;
         Ok(StandardSession {
             handle,
             tokens: source.tokens.clone(),
+            pending: 0,
         })
     }
 
@@ -262,10 +292,133 @@ impl StandardModel {
         tokens: &[u32],
         output: Output,
     ) -> Result<Forward> {
+        self.run(state, tokens, output, false)
+    }
+
+    pub fn verify(
+        &mut self,
+        state: &mut StandardSession,
+        tokens: &[u32],
+        output: Output,
+    ) -> Result<Forward> {
+        ensure!(
+            self.draft_width() > 1 && tokens.len() <= self.draft_width(),
+            "Standard MTP 验证宽度超出范围"
+        );
+        self.run(
+            state,
+            tokens,
+            match output {
+                Output::Last => Output::All,
+                Output::None => bail!("验证需要输出"),
+                head => head,
+            },
+            true,
+        )
+    }
+
+    pub fn commit(&mut self, state: &mut StandardSession, accepted: usize) -> Result<f64> {
+        ensure!(
+            (1..=state.pending).contains(&accepted),
+            "接受长度超出验证块"
+        );
+        let mut seconds = 0.0;
+        ffi::check(unsafe {
+            ffi::nf_std_commit(self.handle, state.handle, accepted, &mut seconds)
+        })?;
+        if accepted < state.pending {
+            state
+                .tokens
+                .truncate(state.len() - state.pending + accepted);
+        }
+        state.pending = 0;
+        Ok(seconds)
+    }
+
+    pub fn propose(
+        &mut self,
+        state: &mut StandardSession,
+        anchor: u32,
+        sampling: &flux_core::Sampling,
+        uniforms: &[f32],
+        plan: DraftPlan,
+    ) -> Result<Proposal> {
+        ensure!(
+            self.has_mtp
+                && plan.depth > 0
+                && plan.depth < self.draft_width()
+                && plan.depth <= uniforms.len()
+                && !state.tokens.is_empty()
+                && state.pending == 0
+                && state.len() + plan.depth <= self.options.context_length
+                && (anchor as usize) < self.vocab,
+            "Standard MTP 预测超出范围"
+        );
+        let mut tokens = vec![0; plan.depth];
+        let mut parents = vec![0u8; plan.depth];
+        let k = match (sampling.temperature, sampling.top_k) {
+            (0., _) => 0,
+            (_, 0) => 32,
+            (_, limit) => limit.min(64),
+        };
+        let mut candidates = vec![RankedToken::default(); k * plan.depth];
+        let mut count = 0;
+        let mut gpu_seconds = 0.;
+        ffi::check(unsafe {
+            ffi::nf_std_propose(
+                self.handle,
+                state.handle,
+                state.len(),
+                state.tokens.as_ptr(),
+                anchor,
+                plan.depth,
+                plan.high_acceptance,
+                sampling.temperature,
+                sampling.top_p,
+                k,
+                uniforms.as_ptr(),
+                candidates.as_mut_ptr(),
+                tokens.as_mut_ptr(),
+                parents.as_mut_ptr(),
+                &mut count,
+                &mut gpu_seconds,
+            )
+        })?;
+        tokens.truncate(count);
+        let distributions = if k == 0 {
+            tokens.iter().map(|&t| vec![(t, 1.)]).collect()
+        } else {
+            candidates
+                .chunks_exact(k)
+                .take(count)
+                .map(|row| {
+                    row.iter()
+                        .filter(|p| p.score > 0.)
+                        .map(|p| (p.id, p.score))
+                        .collect()
+                })
+                .collect()
+        };
+        Ok(Proposal {
+            tokens,
+            parents: Vec::new(),
+            distributions,
+            gpu_seconds,
+        })
+    }
+
+    fn run(
+        &mut self,
+        state: &mut StandardSession,
+        tokens: &[u32],
+        output: Output,
+        verify: bool,
+    ) -> Result<Forward> {
         let pos = state.len();
         let n = tokens.len();
         ensure!(
-            n > 0
+            state.pending == 0
+                && n > 0
                 && n <= self.options.chunk_size.max(256)
                 && pos + n <= self.options.context_length,
             "Standard CUDA 批次超出上下文或工作区容量"
@@ -273,9 +426,8 @@ impl StandardModel {
         let rows = match output {
             Output::None => 0,
             Output::Last => 1,
-            Output::TopK { .. } => 1,
-            Output::Greedy(_) => 1,
-            Output::All => n,
+            Output::TopK { .. } | Output::Greedy(_) if !verify => 1,
+            _ => n,
         };
         let mut greedy = Vec::new();
         let mut flat = Vec::new();
@@ -319,10 +471,14 @@ impl StandardModel {
                 mask[1],
                 selections.as_mut_ptr(),
                 k,
+                verify,
                 &mut gpu_seconds,
             )
         })?;
         state.tokens.extend_from_slice(tokens);
+        if verify {
+            state.pending = n;
+        }
         let logits = if rows == 1 && !flat.is_empty() {
             vec![flat]
         } else {

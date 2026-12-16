@@ -33,52 +33,6 @@ __global__ void draft_loop_step(Params *p, u32 *tokens, const u32 *winner_ids, c
     p->position += 1;
 }
 
-struct DraftLoopGraph {
-    cudaGraphExec_t exec = nullptr;
-    ~DraftLoopGraph() {
-        if (exec)
-            cudaGraphExecDestroy(exec);
-    }
-
-    template <typename RunBody> void submit(Device &gpu, RunBody run_body) {
-        if (!exec) {
-            cudaGraph_t outer = nullptr;
-            check(cudaGraphCreate(&outer, 0));
-            cudaGraphConditionalHandle handle{};
-            try {
-                check(cudaGraphConditionalHandleCreate(&handle, outer, 1, cudaGraphCondAssignDefault));
-                cudaGraphNodeParams np{};
-                np.type = cudaGraphNodeTypeConditional;
-                np.conditional.handle = handle;
-                np.conditional.type = cudaGraphCondTypeWhile;
-                np.conditional.size = 1;
-                cudaGraphNode_t cnode = nullptr;
-                check(cudaGraphAddNode(&cnode, outer, nullptr, nullptr, 0, &np));
-                cudaGraph_t body = np.conditional.phGraph_out[0];
-                check(cudaStreamBeginCaptureToGraph(gpu.stream, body, nullptr, nullptr, 0,
-                                                    cudaStreamCaptureModeThreadLocal));
-                try {
-                    run_body(handle);
-                    check(cudaGetLastError());
-                } catch (...) {
-                    cudaGraph_t unused = nullptr;
-                    cudaStreamEndCapture(gpu.stream, &unused);
-                    throw;
-                }
-                cudaGraph_t unused = nullptr;
-                check(cudaStreamEndCapture(gpu.stream, &unused));
-                check(cudaGraphInstantiate(&exec, outer, 0));
-                cudaGraphDestroy(outer);
-            } catch (...) {
-                if (outer)
-                    cudaGraphDestroy(outer);
-                throw;
-            }
-        }
-        check(cudaGraphLaunch(exec, gpu.stream));
-    }
-};
-
 struct PinnedStaging {
     Params params;
     u32 tokens[DraftWidth];
@@ -1259,15 +1213,27 @@ const char *nf_std_build(StdEngine *e) {
     return protect([&] { e->build(); });
 }
 const char *nf_std_session(StdEngine *e, const StdSession *source, StdSession **out) {
-    return protect([&] { *out = new StdSession(e->context, e->cfg.kv_page_bytes(), source); });
+    return protect([&] { *out = new StdSession(e->context, e->cfg, e->gpu.gdn_bf16_state, source); });
 }
 const char *nf_std_forward(StdEngine *e, StdSession *s, size_t pos, const u32 *tokens, size_t n,
                            size_t rows, float *logits, u32 *greedy, u32 mask0, u32 mask1, Winner *selected,
-                           size_t k, double *seconds) {
+                           size_t k, bool verify, double *seconds) {
     return protect([&] {
         *seconds = e->forward(*s, int(pos), tokens, int(n), int(rows), logits, greedy, mask0, mask1,
-                              selected, int(k));
+                              selected, int(k), verify);
     });
+}
+const char *nf_std_propose(StdEngine *e, StdSession *s, size_t pos, const u32 *history, u32 anchor,
+                           size_t depth, bool high, float temperature, float top_p, size_t k,
+                           const float *uniforms, Winner *candidates, u32 *ids, uint8_t *parents,
+                           size_t *count, double *seconds) {
+    return protect([&] {
+        *seconds = e->propose(*s, int(pos), history, anchor, int(depth), high, temperature, top_p, int(k),
+                              uniforms, candidates, ids, parents, count);
+    });
+}
+const char *nf_std_commit(StdEngine *e, StdSession *s, size_t accepted, double *seconds) {
+    return protect([&] { *seconds = e->commit(*s, int(accepted)); });
 }
 const char *nf_std_forward_batch(StdEngine *e, StdSession *const *sessions, const size_t *positions,
                                  const u32 *tokens, const u32 *mask0, const u32 *mask1, const int *topk_k,
@@ -1291,6 +1257,6 @@ size_t nf_std_page_bytes(StdEngine *e) {
     return e->cfg.kv_page_bytes();
 }
 size_t nf_std_private_bytes(StdSession *s) {
-    return s->table.bytes;
+    return s->private_bytes();
 }
 }

@@ -3,6 +3,7 @@
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
+#include <cublasLt.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -82,6 +83,12 @@ struct Blas {
     ~Blas() { cublasDestroy(value); }
 };
 
+struct BlasLt {
+    cublasLtHandle_t value;
+    BlasLt() { check(cublasLtCreate(&value)); }
+    ~BlasLt() { cublasLtDestroy(value); }
+};
+
 struct Event {
     cudaEvent_t value;
     Event() { check(cudaEventCreate(&value)); }
@@ -90,24 +97,49 @@ struct Event {
 
 struct Device {
     static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16，常驻 Blackwell 128 MiB L2
-    static constexpr size_t ScratchX16Elems = 16 * 1024 * 1024; // 32 MiB FP16，覆盖 2048x8192 预填充激活
+    static constexpr size_t ScratchX16Elems = 36 * 1024 * 1024; // 72 MiB FP16，覆盖 2048x17408 (Qwen3.8-27B) 预填充激活
+    static constexpr size_t ScratchW4Bytes = 64 * 1024 * 1024;  // 64 MiB L2 常驻 FP4/FP8 权重条带（单遍覆盖 17408x5120 FP4 与 12288x5120 FP8）
+    static constexpr size_t ScratchSW4Bytes = 8 * 1024 * 1024;  // 8 MiB 128x4 块缩放条带
+    static constexpr size_t ScratchX4Bytes = 36 * 1024 * 1024;  // 36 MiB FP4/FP8 激活（单遍覆盖 2048x17408 FP8）
+    static constexpr size_t ScratchSX4Bytes = 4 * 1024 * 1024;  // 4 MiB 128x4 激活缩放
     Stream stream, aux;
     Blas blas, blas_tc;
+    BlasLt blas_lt;
     Event begin, end, ev1, ev2;
     Buffer blas_ws, scratch_w16, scratch_x16;
+    Buffer scratch_w4, scratch_sw4, scratch_x4, scratch_sx4, lt_scales;
     int cublas_min_count;
+    int fp8_cublas_min_count;
+    int fp4_lt_min_count;
     bool fast_moe_f16;
+    bool gdn_bf16_state;
 
     Device()
-        : blas_ws(32 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
-          scratch_x16(ScratchX16Elems * sizeof(uint16_t)), cublas_min_count(65), fast_moe_f16(false) {
+        : blas_ws(64 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
+          scratch_x16(ScratchX16Elems * sizeof(uint16_t)), scratch_w4(ScratchW4Bytes),
+          scratch_sw4(ScratchSW4Bytes), scratch_x4(ScratchX4Bytes), scratch_sx4(ScratchSX4Bytes),
+          lt_scales(64), cublas_min_count(65), fp8_cublas_min_count(16), fp4_lt_min_count(16),
+          fast_moe_f16(false), gdn_bf16_state(true) {
+        float init_lt[8] = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
+        check(cudaMemcpy(lt_scales.ptr, init_lt, sizeof(init_lt), cudaMemcpyHostToDevice));
         if (const char *env = std::getenv("NFLUX_CUBLAS_MIN_N")) {
             int v = std::atoi(env);
             if (v > DraftWidth)
                 cublas_min_count = v;
         }
+        if (const char *env = std::getenv("NFLUX_FP8_CUBLAS_MIN_N")) {
+            int v = std::atoi(env);
+            if (v >= 2)
+                fp8_cublas_min_count = v;
+        }
+        if (const char *env = std::getenv("NFLUX_FP4_LT_MIN_N")) {
+            fp4_lt_min_count = std::atoi(env);
+        }
         if (const char *env = std::getenv("NFLUX_FAST_MOE_F16")) {
             fast_moe_f16 = std::atoi(env) != 0;
+        }
+        if (const char *env = std::getenv("NFLUX_GDN_BF16")) {
+            gdn_bf16_state = std::atoi(env) != 0;
         }
         check(cublasSetStream(blas.value, stream));
         check(cublasSetMathMode(blas.value, CUBLAS_PEDANTIC_MATH));
@@ -156,6 +188,52 @@ struct Graph {
             auto status = cudaGraphInstantiate(&exec, graph, 0);
             cudaGraphDestroy(graph);
             check(status);
+        }
+        check(cudaGraphLaunch(exec, gpu.stream));
+    }
+};
+
+struct DraftLoopGraph {
+    cudaGraphExec_t exec = nullptr;
+    ~DraftLoopGraph() {
+        if (exec)
+            cudaGraphExecDestroy(exec);
+    }
+
+    template <typename RunBody> void submit(Device &gpu, RunBody run_body) {
+        if (!exec) {
+            cudaGraph_t outer = nullptr;
+            check(cudaGraphCreate(&outer, 0));
+            cudaGraphConditionalHandle handle{};
+            try {
+                check(cudaGraphConditionalHandleCreate(&handle, outer, 1, cudaGraphCondAssignDefault));
+                cudaGraphNodeParams np{};
+                np.type = cudaGraphNodeTypeConditional;
+                np.conditional.handle = handle;
+                np.conditional.type = cudaGraphCondTypeWhile;
+                np.conditional.size = 1;
+                cudaGraphNode_t cnode = nullptr;
+                check(cudaGraphAddNode(&cnode, outer, nullptr, nullptr, 0, &np));
+                cudaGraph_t body = np.conditional.phGraph_out[0];
+                check(cudaStreamBeginCaptureToGraph(gpu.stream, body, nullptr, nullptr, 0,
+                                                    cudaStreamCaptureModeThreadLocal));
+                try {
+                    run_body(handle);
+                    check(cudaGetLastError());
+                } catch (...) {
+                    cudaGraph_t unused = nullptr;
+                    cudaStreamEndCapture(gpu.stream, &unused);
+                    throw;
+                }
+                cudaGraph_t unused = nullptr;
+                check(cudaStreamEndCapture(gpu.stream, &unused));
+                check(cudaGraphInstantiate(&exec, outer, 0));
+                cudaGraphDestroy(outer);
+            } catch (...) {
+                if (outer)
+                    cudaGraphDestroy(outer);
+                throw;
+            }
         }
         check(cudaGraphLaunch(exec, gpu.stream));
     }

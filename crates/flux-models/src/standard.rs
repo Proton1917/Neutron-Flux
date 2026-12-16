@@ -35,6 +35,7 @@ pub enum QuantFormat {
         block_k: usize,
     },
     NvFp4,
+    MxFp4,
     Gguf,
 }
 
@@ -68,6 +69,16 @@ pub struct Config {
     pub moe_intermediate_size: usize,
     pub norm_topk_prob: bool,
     pub layer_is_moe: Vec<bool>,
+    pub partial_rotary_factor: f32,
+    pub zero_centered_rms: bool,
+    pub attn_output_gate: bool,
+    pub layer_is_linear: Vec<bool>,
+    pub linear_num_key_heads: usize,
+    pub linear_num_value_heads: usize,
+    pub linear_key_head_dim: usize,
+    pub linear_value_head_dim: usize,
+    pub linear_conv_kernel_dim: usize,
+    pub has_mtp: bool,
     pub quant: QuantFormat,
 }
 
@@ -80,8 +91,24 @@ impl Config {
         self.num_attention_heads * self.head_dim
     }
 
+    pub fn rotary_dim(&self) -> usize {
+        ((self.head_dim as f32) * self.partial_rotary_factor).round() as usize
+    }
+
     pub fn is_moe(&self) -> bool {
         self.num_experts > 0 && self.layer_is_moe.iter().any(|&v| v)
+    }
+
+    pub fn is_hybrid_linear(&self) -> bool {
+        self.layer_is_linear.iter().any(|&v| v)
+    }
+
+    pub fn num_full_attn_layers(&self) -> usize {
+        self.layer_is_linear.iter().filter(|&&v| !v).count()
+    }
+
+    pub fn num_linear_layers(&self) -> usize {
+        self.layer_is_linear.iter().filter(|&&v| v).count()
     }
 
     pub fn from_json(raw: &Value) -> Result<Self> {
@@ -94,6 +121,7 @@ impl Config {
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
             "qwen3_moe" => Architecture::Qwen3Moe,
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => Architecture::Qwen35,
             other => anyhow::bail!("Standard 配置暂不支持 {other}"),
         };
         let get_usize = |k: &str| -> Result<usize> {
@@ -170,10 +198,43 @@ impl Config {
             .collect();
 
         let quant = parse_quantization(raw, text);
-        let has_qk_norm = matches!(architecture, Architecture::Qwen3 | Architecture::Qwen3Moe);
+        let has_qk_norm = matches!(
+            architecture,
+            Architecture::Qwen3 | Architecture::Qwen3Moe | Architecture::Qwen35
+        );
         let has_qkv_bias = text["attention_bias"]
             .as_bool()
             .unwrap_or(matches!(architecture, Architecture::Qwen2));
+        let partial_rotary_factor = text["partial_rotary_factor"]
+            .as_f64()
+            .or_else(|| text["rope_parameters"]["partial_rotary_factor"].as_f64())
+            .unwrap_or(1.0) as f32;
+        let zero_centered_rms = architecture == Architecture::Qwen35;
+        let attn_output_gate = text["attn_output_gate"]
+            .as_bool()
+            .unwrap_or(architecture == Architecture::Qwen35);
+        let layer_is_linear: Vec<bool> = if let Some(arr) = text
+            .get("layer_types")
+            .and_then(Value::as_array)
+            .filter(|a| a.len() == num_hidden_layers)
+        {
+            arr.iter()
+                .map(|v| v.as_str() == Some("linear_attention"))
+                .collect()
+        } else if architecture == Architecture::Qwen35 {
+            let interval = text["full_attention_interval"].as_u64().unwrap_or(4).max(1) as usize;
+            (0..num_hidden_layers)
+                .map(|i| !(i + 1).is_multiple_of(interval))
+                .collect()
+        } else {
+            vec![false; num_hidden_layers]
+        };
+        let linear_num_key_heads = text["linear_num_key_heads"].as_u64().unwrap_or(0) as usize;
+        let linear_num_value_heads = text["linear_num_value_heads"].as_u64().unwrap_or(0) as usize;
+        let linear_key_head_dim = text["linear_key_head_dim"].as_u64().unwrap_or(0) as usize;
+        let linear_value_head_dim = text["linear_value_head_dim"].as_u64().unwrap_or(0) as usize;
+        let linear_conv_kernel_dim = text["linear_conv_kernel_dim"].as_u64().unwrap_or(4) as usize;
+        let has_mtp = text["mtp_num_hidden_layers"].as_u64().unwrap_or(0) > 0;
 
         let cfg = Self {
             architecture,
@@ -196,6 +257,16 @@ impl Config {
             moe_intermediate_size,
             norm_topk_prob,
             layer_is_moe,
+            partial_rotary_factor,
+            zero_centered_rms,
+            attn_output_gate,
+            layer_is_linear,
+            linear_num_key_heads,
+            linear_num_value_heads,
+            linear_key_head_dim,
+            linear_value_head_dim,
+            linear_conv_kernel_dim,
+            has_mtp,
             quant,
         };
         cfg.validate()?;
@@ -203,6 +274,7 @@ impl Config {
     }
 
     fn validate(&self) -> Result<()> {
+        let rdim = self.rotary_dim();
         ensure!(
             self.num_attention_heads > 0
                 && self.num_key_value_heads > 0
@@ -210,6 +282,9 @@ impl Config {
                     .num_attention_heads
                     .is_multiple_of(self.num_key_value_heads)
                 && matches!(self.head_dim, 64 | 128 | 256)
+                && rdim > 0
+                && rdim <= self.head_dim
+                && rdim.is_multiple_of(2)
                 && self.num_hidden_layers > 0
                 && self.num_hidden_layers <= 128
                 && self.hidden_size.is_multiple_of(64)
@@ -217,6 +292,19 @@ impl Config {
                 && self.rope_theta > 0.0,
             "Standard Transformer 维度或超参数超出执行范围"
         );
+        if self.is_hybrid_linear() {
+            ensure!(
+                self.linear_num_key_heads > 0
+                    && self.linear_num_value_heads > 0
+                    && self
+                        .linear_num_value_heads
+                        .is_multiple_of(self.linear_num_key_heads)
+                    && self.linear_key_head_dim == 128
+                    && self.linear_value_head_dim == 128
+                    && self.linear_conv_kernel_dim == 4,
+                "Hybrid GatedDeltaNet 参数超出执行范围"
+            );
+        }
         if self.is_moe() {
             ensure!(
                 self.num_experts <= 256
@@ -266,8 +354,22 @@ fn parse_quantization(raw: &Value, text: &Value) -> QuantFormat {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
+    let group0_fmt = q
+        .get("config_groups")
+        .and_then(|g| g.get("group_0"))
+        .and_then(|g| g.get("format"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
 
-    if method == "nvfp4" || method == "modelopt" && algo.contains("nvfp4") || algo == "nvfp4" {
+    if group0_fmt.contains("mxfp4") || method == "mxfp4" || algo.contains("mxfp4") {
+        return QuantFormat::MxFp4;
+    }
+    if method == "nvfp4"
+        || (method == "modelopt" && algo.contains("nvfp4"))
+        || algo == "nvfp4"
+        || group0_fmt.contains("nvfp4")
+    {
         return QuantFormat::NvFp4;
     }
     if method == "fp8" || mode == "fp8" {
@@ -371,6 +473,7 @@ impl Checkpoint {
         let mut stats = WeightStats::default();
         let mut has_fp8_tensor = false;
         let mut has_nvfp4_tensor = false;
+        let mut has_mxfp4_tensor = false;
         for name in &files {
             ensure!(
                 Path::new(name).file_name() == Some(name.as_ref()),
@@ -380,17 +483,24 @@ impl Checkpoint {
             let data = Arc::new(unsafe { Mmap::map(&file)? });
             let (header, metadata) = SafeTensors::read_metadata(&data)?;
             let offset = header + 8;
-            for (key, desc) in metadata.tensors() {
+            for (raw_key, desc) in metadata.tensors() {
                 if let Some(map) = &index
-                    && let Some(mapped) = map.get(&key)
+                    && let Some(mapped) = map.get(&raw_key)
                 {
-                    ensure!(mapped == name, "{key} 与权重索引不一致");
+                    ensure!(mapped == name, "{raw_key} 与权重索引不一致");
                 }
+                let key = raw_key
+                    .strip_prefix("model.language_model.")
+                    .map(|rest| format!("model.{rest}"))
+                    .unwrap_or(raw_key);
                 if desc.dtype == Dtype::F8_E4M3 {
                     has_fp8_tensor = true;
                 }
                 if key.ends_with(".weight_scale_2") {
                     has_nvfp4_tensor = true;
+                }
+                if key.ends_with(".weight_packed") {
+                    has_mxfp4_tensor = true;
                 }
                 let (start, end) = desc.data_offsets;
                 let tensor = Tensor {
@@ -415,17 +525,29 @@ impl Checkpoint {
         stats.tensors = tensors.len();
         ensure!(stats.tensors > 0, "权重分片为空");
 
-        // 以实际权重张量表校准 QK-Norm、QKV Bias、绑定词表和 FP8 标志。
-        config.has_qk_norm = tensors.contains_key("model.layers.0.self_attn.q_norm.weight");
-        config.has_qkv_bias = tensors.contains_key("model.layers.0.self_attn.q_proj.bias");
+        // 以实际权重张量表校准 QK-Norm、QKV Bias、绑定词表、MTP 和量化标志。
+        let first_full = config
+            .layer_is_linear
+            .iter()
+            .position(|&lin| !lin)
+            .unwrap_or(0);
+        config.has_qk_norm = tensors.contains_key(&format!(
+            "model.layers.{first_full}.self_attn.q_norm.weight"
+        ));
+        config.has_qkv_bias =
+            tensors.contains_key(&format!("model.layers.{first_full}.self_attn.q_proj.bias"));
+        config.has_mtp = config.has_mtp && tensors.contains_key("mtp.fc.weight");
         if !tensors.contains_key("lm_head.weight")
             && !tensors.contains_key("lm_head.qweight")
+            && !tensors.contains_key("lm_head.weight_packed")
             && (tensors.contains_key("model.embed_tokens.weight")
                 || tensors.contains_key("model.embed_tokens.qweight"))
         {
             config.tie_word_embeddings = true;
         }
-        if config.quant == QuantFormat::Dense && has_nvfp4_tensor {
+        if config.quant == QuantFormat::Dense && has_mxfp4_tensor {
+            config.quant = QuantFormat::MxFp4;
+        } else if config.quant == QuantFormat::Dense && has_nvfp4_tensor {
             config.quant = QuantFormat::NvFp4;
         } else if config.quant == QuantFormat::Dense && has_fp8_tensor {
             config.quant = QuantFormat::Fp8 {
@@ -520,6 +642,49 @@ mod tests {
                 block_k: 128
             }
         );
+
+        let qwen38 = Config::from_json(&json!({
+            "architectures": ["Qwen3_5ForConditionalGeneration"],
+            "model_type": "qwen3_5",
+            "quantization_config": {
+                "config_groups": {
+                    "group_0": {
+                        "format": "mxfp4-pack-quantized"
+                    }
+                }
+            },
+            "text_config": {
+                "model_type": "qwen3_5_text",
+                "hidden_size": 5120,
+                "intermediate_size": 17408,
+                "num_hidden_layers": 64,
+                "full_attention_interval": 4,
+                "num_attention_heads": 24,
+                "num_key_value_heads": 4,
+                "head_dim": 256,
+                "attn_output_gate": true,
+                "partial_rotary_factor": 0.25,
+                "linear_num_key_heads": 16,
+                "linear_num_value_heads": 48,
+                "linear_key_head_dim": 128,
+                "linear_value_head_dim": 128,
+                "linear_conv_kernel_dim": 4,
+                "mtp_num_hidden_layers": 1,
+                "rms_norm_eps": 1e-6,
+                "rope_parameters": { "rope_theta": 10000000.0, "partial_rotary_factor": 0.25 },
+                "vocab_size": 248320,
+                "max_position_embeddings": 262144
+            }
+        }))?;
+        assert_eq!(qwen38.architecture, Architecture::Qwen35);
+        assert!(qwen38.is_hybrid_linear());
+        assert_eq!(qwen38.num_linear_layers(), 48);
+        assert_eq!(qwen38.num_full_attn_layers(), 16);
+        assert_eq!(qwen38.rotary_dim(), 64);
+        assert!(qwen38.zero_centered_rms);
+        assert!(qwen38.attn_output_gate);
+        assert!(qwen38.has_mtp);
+        assert_eq!(qwen38.quant, QuantFormat::MxFp4);
         Ok(())
     }
 }

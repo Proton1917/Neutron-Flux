@@ -452,6 +452,16 @@ impl GgufFile {
             moe_intermediate_size,
             norm_topk_prob: architecture == Architecture::Qwen3Moe,
             layer_is_moe,
+            partial_rotary_factor: 1.0,
+            zero_centered_rms: false,
+            attn_output_gate: false,
+            layer_is_linear: vec![false; num_hidden_layers],
+            linear_num_key_heads: 0,
+            linear_num_value_heads: 0,
+            linear_key_head_dim: 0,
+            linear_value_head_dim: 0,
+            linear_conv_kernel_dim: 4,
+            has_mtp: false,
             quant: QuantFormat::Gguf,
         })
     }

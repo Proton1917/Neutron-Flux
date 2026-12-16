@@ -10,13 +10,14 @@ pub enum Architecture {
     Qwen2,
     Qwen3,
     Qwen3Moe,
+    Qwen35,
 }
 
 impl Architecture {
     pub fn is_standard(self) -> bool {
         matches!(
             self,
-            Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Qwen3Moe
+            Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Qwen3Moe | Self::Qwen35
         )
     }
 }
@@ -46,7 +47,10 @@ impl ModelInfo {
     }
 
     pub fn supports_mtp(&self) -> bool {
-        self.architecture == Architecture::Qwen4Moe && self.text.mtp_num_hidden_layers > 0
+        matches!(
+            self.architecture,
+            Architecture::Qwen4Moe | Architecture::Qwen35
+        ) && self.text.mtp_num_hidden_layers > 0
     }
 
     pub fn inventory(&self, root: &Path) -> Result<(usize, crate::WeightStats)> {
@@ -58,7 +62,8 @@ impl ModelInfo {
             Architecture::Llama
             | Architecture::Qwen2
             | Architecture::Qwen3
-            | Architecture::Qwen3Moe => {
+            | Architecture::Qwen3Moe
+            | Architecture::Qwen35 => {
                 if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
                     let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
                     Ok((1, gguf.stats))
@@ -80,6 +85,7 @@ impl ModelInfo {
                 Architecture::Qwen2 => "qwen2",
                 Architecture::Qwen3 => "qwen3",
                 Architecture::Qwen3Moe => "qwen3_moe",
+                Architecture::Qwen35 => "qwen3_5_text",
             }
             .to_owned();
             let id = gguf_path
@@ -121,6 +127,7 @@ impl ModelInfo {
             "qwen2" => Architecture::Qwen2,
             "qwen3" => Architecture::Qwen3,
             "qwen3_moe" => Architecture::Qwen3Moe,
+            "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => Architecture::Qwen35,
             other => bail!("当前版本缺少 {other} 文本架构的执行实现"),
         };
         let dir = root.canonicalize()?;

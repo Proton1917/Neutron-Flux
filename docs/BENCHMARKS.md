@@ -136,6 +136,38 @@ NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
   --mode prefill --lengths 1024,4096,16384,32768 --chunk 1024 --kv bf16 --corpus "$CORPUS"
 ```
 
+#### Qwen3.8-27B（Hybrid GatedDeltaNet + Full Attention + Native MTP，`sm_120a` Blackwell Hyperdrive）
+
+2026-12-16，同台 Colab G4（单块 NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GiB GDDR7、驱动 580.82.07、CUDA 13.0.88，`NFLUX_CUDA_ARCH=sm_120a`）。完整原生支持 `Qwen3_5ForConditionalGeneration`（64 层混合架构：48 层 GatedDeltaNet + 16 层门控全注意力 `head_dim=256`、`partial_rotary_factor=0.25`、零中心 RMSNorm + 内置 1 层 MTP，稀疏 KV 仅占 17 层），并通过以下 Blackwell `sm_120a` 底层内核突破实现全场景加速，同时保持单卡显存紧凑（20.4–21.0 GiB 基础显存与 72 MiB/会话 BF16 GDN 状态，兼顾 32 GiB RTX 5090 单卡部署，并预留多卡 `ParallelConfig` 接口）：
+
+1. **零解包原生行主序 FP4/FP8 直通 Blackwell `cublasLt`**：加载期保留原始行主序 `E2M1` / `E4M3` 权重仅预重排 128×4 块缩放，在 `B >= 16` 与长预填充中零解包直驱原生 `cublasLtMatmul` FP4（1,290 TFLOPS，动态自适应张量缩放无下溢）与 Per-Tensor FP8（670 TFLOPS），单层实测相对 PyTorch W4A4/W8A8 的 `rel_l2 = 1e-6`；`lm_head` 保持无损 W4A16。
+2. **带宽饱和 `n=1` 与 128B 缓存行 XOR-Swizzle 行主序 MMA（`n=2..8`）**：`n=1` 采用 1 周期硬件 `__nv_cvt_fp4x2_to_halfraw2` + `__hfma2` + 无 Bank 冲突 SMEM 共享激活（含融合 `q+k+v`、`lin_qkv+lin_z`、`gate+up+SwiGLU` 与 8K 稀疏热词页 MTP 草拟），27B MXFP4 单路跑满 GDDR7 持续带宽的 93%（`82.9 tok/s`、`12.07 ms/tok`）；`n=2..8` 采用 128B 完整缓存行合并读 + XOR-Swizzle 8-warp `mma.m16n8k16`。
+3. **BF16 GDN 递归态默认存储**：计算全程保持 FP32 寄存器精度，仅 HBM 读写采用 BF16，单会话 GDN 状态由 144 MiB 减半至 **72 MiB**；1K 与 4K 长度连续 128 步单步贪心解码与 FP32 GDN 实现 **128/128 逐 token 完全一致**，同时将 `B=128` 吞吐推至 **3,422 tok/s**、`B=256` 推至 **4,366 tok/s**。
+4. **Turbo `FA2-256`（180.8 TFLOPS）+ 分块并行 `C=64` GDN 预填充**：4-warp 无 Split-D 零空闲 `std_attn_prefill_fa2_d256` 将 Q 常驻 32 KB XOR-Swizzle SMEM，配合 16 KB `cp.async` 异步 KV、硬件 `ldmatrix.x4` (Q/K) + `ldmatrix.x4.trans` (V) 及 GQA-2 共享 KV（较前代提速 **3.36×**）；GDN 预填充采用 `C=64` WY-Transform + 单核寄存器驻留跨块递推 `std_gdn_chunk64_recurrence_fused`（零额外显存、单核替代 80 次小启动）。
+
+三套官方量化检查点横向实测对比（Code (Mixed) 语料，空缓存预填充，`B=1..256` 测量口径 `prompt=256, steps=64, T=0.0`，BF16 KV + 默认 BF16 GDN 状态）：
+
+| 模型与格式 | PyTorch FP32 核对 & MTP 一致性 | Plain `B=1` / 1K / 4K | Native MTP 1K / 4K / `T=1.0` | `B = 8` / `16` / `32` | `B = 64` / `128` / `256` | 预填充 4K / 16K / 65K / 131K | 显存（`B=1 → B=256`） |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `RedHatAI/Qwen3.8-27B-MXFP4`（4.25-bit） | 13/13 (`0.0024`)；128/128 (`0.0034`)；FP8 KV 127/128 (`0.0259`)；MTP 49/49 (`6.00 t/r`) | **82.9** / **78.2** / **73.0** | 113.5 / **306.3** (`7.47 t/r`) / **209.1** (`5.04 t/r`) | 453.5 / 667.4 / **1,289.3** | 2,248.9 / **3,422.1** / **4,366.3** | **10,354** / **9,039** / **6,210** / **4,392** (`chunk=2048`) | **20.43** → **50.60 GiB**（131K 仅 29.45 GiB） |
+| `nvidia/Qwen3.8-27B-NVFP4`（MLP 4.5-bit + Attn FP8） | 13/13 (`0.0009`)；128-tok 125/128 (`0.0658`)；MTP 49/49 (`6.00 t/r`) | 74.4 / 70.2 / 65.6 | **138.5** / 146.7 / **200.4** (`4.38 t/r`) | **463.4** / **708.1** / 1,115.6 | 1,922.6 / 2,969.9 / **3,888.2** | **9,410** / **8,231** / **5,386** / — | 20.96 → 51.13 GiB |
+| `Qwen/Qwen3.8-27B-FP8`（128×128 块 FP8） | 13/13 (`0.0349`)；MTP 49/49 (`6.00 t/r`) | 48.3 / 45.0 / 42.5 | 96.5 / 87.4 / 98.2 (`4.88 t/r`) | 174.7 / — / 647.7 | 1,129.6 / 1,612.1 / 2,176.8 | 4,005 / 3,778 / 3,047 / — | 30.72 → 60.89 GiB |
+
+另实测 `MXFP4` 开启 `--kv fp8` 时的超长上下文预填充（`chunk = 2048`）：16K 达 **7,288 tok/s**（21.49 GiB）、65K 达 **3,505 tok/s**（23.11 GiB）、131K 达 **1,924 tok/s**（仅 **25.27 GiB**）。相对初版未优化 `Qwen3.8-27B-MXFP4` 基线（Plain 65.5 tok/s、`B=128` 1,495 tok/s、4K/16K/65K 预填充 3,881 / 3,313 / 1,924 tok/s），Wave 1–2 端到端优化将单流解码提升 **+27%**、`B=128` 并发提升 **+2.29×**、4K/16K/65K 预填充分别提升 **+2.67× / +2.73× / +3.23×**。
+
+```sh
+# 复现 Qwen3.8-27B 数值对照、MTP 单流、高并发与 131K 预填充基准（需 NFLUX_CUDA_ARCH=sm_120a 编译）
+NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_STD_REFERENCE="$REF" \
+  cargo test --release --locked -p flux-cuda -- --ignored --nocapture standard_model_batch_and_reference
+./target/release/nflux bench --backend cuda --model "$MODEL" --suite corpus --input-file "$CORPUS" \
+  --decode mtp --kv bf16 --context-length 32768 --chunk-size 1024 \
+  --benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b --lengths 1024,4096 --output-tokens 128
+NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
+  --mode engine --batches 1,8,16,32,64,128,256 --prompt 256 --steps 64 --kv bf16 --corpus "$CORPUS"
+NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
+  --mode prefill --lengths 4096,16384,65536,131072 --chunk 2048 --kv bf16 --corpus "$CORPUS"
+```
+
 ## Apple Silicon
 
 以下实测使用 Apple M4 Pro，20 核 GPU，48 GiB 统一内存，macOS 27.2.1 和 Rust 1.96.0。

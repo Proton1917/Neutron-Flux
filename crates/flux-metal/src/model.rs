@@ -75,8 +75,11 @@ impl Model {
                 Architecture::Qwen4Moe => {
                     Self::Qwen4(Box::new(qwen4::Qwen4::load(root, gpu, options)?))
                 }
-                Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Qwen3Moe => {
-                    bail!("Metal 后端暂未启用 Qwen2/Qwen3，请使用 CUDA 后端运行")
+                Architecture::Qwen2
+                | Architecture::Qwen3
+                | Architecture::Qwen3Moe
+                | Architecture::Qwen35 => {
+                    bail!("Metal 后端暂未启用 Qwen2/Qwen3/Qwen3.5，请使用 CUDA 后端运行")
                 }
             };
             ensure!(

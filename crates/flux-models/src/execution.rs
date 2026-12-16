@@ -72,11 +72,25 @@ impl Options {
         );
         self.chunk_size = self.chunk_size.min(self.context_length);
         if info.architecture.is_standard() {
-            ensure!(
-                matches!(self.decode, DecodeMode::Auto | DecodeMode::Plain) && self.draft.is_none(),
-                "此标准 Transformer 后端只支持普通解码"
-            );
-            self.decode = DecodeMode::Plain;
+            if info.supports_mtp() && cfg!(target_os = "linux") {
+                ensure!(
+                    matches!(
+                        self.decode,
+                        DecodeMode::Auto | DecodeMode::Plain | DecodeMode::Mtp
+                    ) && self.draft.is_none(),
+                    "此架构支持 plain 或内置 MTP 解码"
+                );
+                if self.decode == DecodeMode::Auto {
+                    self.decode = DecodeMode::Mtp;
+                }
+            } else {
+                ensure!(
+                    matches!(self.decode, DecodeMode::Auto | DecodeMode::Plain)
+                        && self.draft.is_none(),
+                    "此标准 Transformer 后端只支持普通解码"
+                );
+                self.decode = DecodeMode::Plain;
+            }
             self.ple_cache_bytes = 0;
             return Ok(self);
         }

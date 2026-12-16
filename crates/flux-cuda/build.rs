@@ -8,7 +8,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NFLUX_CUDA_ARCH");
     println!("cargo:rerun-if-changed=kernels");
     let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
-    let arch = env::var("NFLUX_CUDA_ARCH").unwrap_or_else(|_| "native".into());
+    let raw_arch = env::var("NFLUX_CUDA_ARCH").unwrap_or_else(|_| "native".into());
+    // Blackwell sm_120 启用 sm_120a 以解锁硬件 cvt.rn.f16x2.e2m1x2 及 FP4/FP8 Tensor Core 指令。
+    let arch = if raw_arch == "sm_120" {
+        "sm_120a".to_owned()
+    } else {
+        raw_arch
+    };
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new(cuda.join("bin/nvcc"))
         .args([
@@ -33,6 +39,7 @@ fn main() {
     );
     println!("cargo:rustc-link-lib=static=nflux_cuda");
     println!("cargo:rustc-link-lib=dylib=cublas");
+    println!("cargo:rustc-link-lib=dylib=cublasLt");
     println!("cargo:rustc-link-lib=dylib=cudart");
     println!("cargo:rustc-link-lib=dylib=stdc++");
 }

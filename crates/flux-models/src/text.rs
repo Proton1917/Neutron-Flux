@@ -23,6 +23,27 @@ pub struct Template {
     vocabulary: usize,
 }
 
+/// 移除 HuggingFace transformers 5.x 训练掩码标签 `{% generation %}` / `{% endgeneration %}`，兼容 minijinja 推理渲染。
+fn strip_generation_tags(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(start) = rest.find("{%") {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + 2..];
+        let Some(end) = after.find("%}") else {
+            out.push_str(&rest[start..]);
+            return out;
+        };
+        let body = after[..end].trim().trim_matches('-').trim();
+        if body != "generation" && body != "endgeneration" {
+            out.push_str(&rest[start..start + 2 + end + 2]);
+        }
+        rest = &after[end + 2..];
+    }
+    out.push_str(rest);
+    out
+}
+
 impl Template {
     fn open(root: &Path, info: &ModelInfo) -> Result<Self> {
         if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
@@ -34,6 +55,7 @@ impl Template {
             None => fs::read_to_string(root.join("chat_template.jinja"))
                 .context("需要 tokenizer_config.json 中的 chat_template 或 chat_template.jinja")?,
         };
+        let template = strip_generation_tags(&template);
         let mut chat = Environment::new();
         chat.set_trim_blocks(true);
         chat.set_lstrip_blocks(true);
@@ -110,7 +132,7 @@ impl Template {
             enc
         };
         let default_template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
-        let template = gguf.chat_template().unwrap_or(default_template).to_owned();
+        let template = strip_generation_tags(gguf.chat_template().unwrap_or(default_template));
         let mut chat = Environment::new();
         chat.set_trim_blocks(true);
         chat.set_lstrip_blocks(true);
@@ -211,7 +233,8 @@ impl Tokenizer {
             Architecture::Llama
             | Architecture::Qwen2
             | Architecture::Qwen3
-            | Architecture::Qwen3Moe => Self::Template(Box::new(Template::open(root, &info)?)),
+            | Architecture::Qwen3Moe
+            | Architecture::Qwen35 => Self::Template(Box::new(Template::open(root, &info)?)),
         })
     }
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {

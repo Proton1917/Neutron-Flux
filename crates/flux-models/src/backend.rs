@@ -9,6 +9,31 @@ pub enum BackendKind {
     Ascend,
 }
 
+/// 多卡并行拓扑配置：当前单卡部署（M4 Pro / RTX PRO 6000 / RTX 5090 / 昇腾 950PR）默认 `world_size = 1`，
+/// 为未来数据中心多卡集群预留 Tensor Parallel / Expert Parallel / Pipeline Parallel 扩展位。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ParallelConfig {
+    pub tp_size: usize,
+    pub ep_size: usize,
+    pub pp_size: usize,
+    pub rank: usize,
+}
+
+impl ParallelConfig {
+    pub const fn single_device() -> Self {
+        Self {
+            tp_size: 1,
+            ep_size: 1,
+            pp_size: 1,
+            rank: 0,
+        }
+    }
+
+    pub const fn world_size(&self) -> usize {
+        self.tp_size * self.ep_size * self.pp_size
+    }
+}
+
 /// 各硬件后端统一能力描述，供调度层（连续批处理、RadixAttention、KV 量化、投机解码）按能力自适应启用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendCapabilities {
@@ -19,7 +44,10 @@ pub struct BackendCapabilities {
     pub supports_batched_mtp: bool,
     pub supports_gguf: bool,
     pub supports_nvfp4: bool,
+    pub supports_mxfp4: bool,
     pub supports_fp8_w8a8: bool,
+    pub supports_hybrid_gdn: bool,
+    pub parallel: ParallelConfig,
 }
 
 impl BackendCapabilities {
@@ -32,7 +60,10 @@ impl BackendCapabilities {
             supports_batched_mtp: false,
             supports_gguf: false,
             supports_nvfp4: false,
+            supports_mxfp4: false,
             supports_fp8_w8a8: false,
+            supports_hybrid_gdn: true,
+            parallel: ParallelConfig::single_device(),
         }
     }
 
@@ -45,7 +76,10 @@ impl BackendCapabilities {
             supports_batched_mtp: batched_mtp,
             supports_gguf: true,
             supports_nvfp4: true,
+            supports_mxfp4: true,
             supports_fp8_w8a8: true,
+            supports_hybrid_gdn: true,
+            parallel: ParallelConfig::single_device(),
         }
     }
 
@@ -59,7 +93,10 @@ impl BackendCapabilities {
             supports_batched_mtp: true,
             supports_gguf: true,
             supports_nvfp4: true,
+            supports_mxfp4: true,
             supports_fp8_w8a8: true,
+            supports_hybrid_gdn: true,
+            parallel: ParallelConfig::single_device(),
         }
     }
 
