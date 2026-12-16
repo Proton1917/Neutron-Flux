@@ -333,7 +333,7 @@ impl Llama {
     pub(crate) fn page_bytes(&self) -> usize {
         let width = match self.options.kv {
             KvFormat::Bf16 => self.config.head_dim() * 2,
-            KvFormat::Int8 => self.config.head_dim() + 4,
+            KvFormat::Int8 | KvFormat::Fp8 => self.config.head_dim() + 4,
         };
         PAGE * self.config.num_hidden_layers * 2 * self.config.num_key_value_heads * width
     }

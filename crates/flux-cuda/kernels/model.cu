@@ -1,39 +1,10 @@
 #include "network.cuh"
+#include "standard.cuh"
 #include "vision.cuh"
 #include <array>
 #include <bitset>
 
 namespace flux {
-// CUDA Graph 只捕获固定尺寸的计算。会话地址、位置和页表在每次提交前更新。
-struct Graph {
-    cudaGraphExec_t exec = nullptr;
-    ~Graph() {
-        if (exec)
-            cudaGraphExecDestroy(exec);
-    }
-
-    template <typename Run> void submit(Device &gpu, Run run) {
-        if (!exec) {
-            cudaGraph_t graph = nullptr;
-            check(cudaStreamBeginCapture(gpu.stream, cudaStreamCaptureModeThreadLocal));
-            try {
-                run();
-                check(cudaGetLastError());
-            } catch (...) {
-                cudaStreamEndCapture(gpu.stream, &graph);
-                if (graph)
-                    cudaGraphDestroy(graph);
-                throw;
-            }
-            check(cudaStreamEndCapture(gpu.stream, &graph));
-            auto status = cudaGraphInstantiate(&exec, graph, 0);
-            cudaGraphDestroy(graph);
-            check(status);
-        }
-        check(cudaGraphLaunch(exec, gpu.stream));
-    }
-};
-
 // 设备端贪心 MTP 步进判定：消除每步草稿间的主机同步与 PCIe 往返。
 __global__ void draft_loop_step(Params *p, u32 *tokens, const u32 *winner_ids, const float *prob_ptr,
                                 const u32 *candidates, DraftState *st,
@@ -118,16 +89,28 @@ struct PinnedStaging {
     DraftState draft_state;
 };
 
+struct PinnedBatch {
+    BatchSlot slots[MaxBatch];
+    u32 tokens[MaxBatch];
+    uint8_t ple[MaxBatch * 1280];
+    u32 greedy[MaxBatch];
+    Winner winners[MaxBatch * MaxTop];
+};
+
 struct Engine {
     int context, batch, full;
     Device gpu;
     Weights weights;
     Work work;
     PinnedStaging *pin = nullptr;
+    PinnedBatch *pin_batch = nullptr;
     std::unique_ptr<Network> net;
     std::unique_ptr<Vision> vision;
+    std::unique_ptr<Buffer> batch_backup_recurrent;
+    static constexpr int MaxSpecBatch = 16;
     Graph target[2][DraftWidth + 1][3], target_tree[2][DraftWidth + 1][3];
     Graph commit_graph[DraftWidth + 1];
+    std::unordered_map<u32, std::unique_ptr<Graph>> batch_graphs;
     // 稀疏 8K 页桶：0=全词表, 1=4页(32K), 2=6页(48K), 3=8页(64K)
     static constexpr int SparseBuckets = 4;
     static constexpr int BucketPages[SparseBuckets] = {0, 4, 6, 8};
@@ -140,8 +123,11 @@ struct Engine {
         : context(int(limit)), batch(std::max(int(chunk), DraftWidth)), full(mtp ? 11 : 10),
           work(batch, context), seen_stamp(Vocab, 0) {
         check(cudaHostAlloc(&pin, sizeof(PinnedStaging), cudaHostAllocDefault));
+        check(cudaHostAlloc(&pin_batch, sizeof(PinnedBatch), cudaHostAllocDefault));
     }
     ~Engine() {
+        if (pin_batch)
+            cudaFreeHost(pin_batch);
         if (pin)
             cudaFreeHost(pin);
     }
@@ -214,7 +200,8 @@ struct Engine {
                              topk_k,
                              CommitPath{},
                              {},
-                             tree};
+                             tree,
+                             nullptr};
         gpu.upload(work.params, &pin->params, sizeof(Params));
     }
 
@@ -295,7 +282,8 @@ struct Engine {
                              k,
                              CommitPath{},
                              {},
-                             tree};
+                             tree,
+                             nullptr};
         std::copy_n(tokens, n, pin->tokens);
         std::copy_n(ple, n * 1280, pin->ple);
         gpu.start();
@@ -359,7 +347,8 @@ struct Engine {
                              0,
                              path,
                              {},
-                             tree};
+                             tree,
+                             nullptr};
         gpu.start();
         gpu.upload(work.params, &pin->params, sizeof(Params));
         commit_delta_replay<<<dim3(1024, LinearLayers), 128, 0, gpu.stream>>>(work.params, accepted);
@@ -397,7 +386,8 @@ struct Engine {
                              0,
                              path,
                              {},
-                             tree};
+                             tree,
+                             nullptr};
         gpu.start();
         gpu.upload(work.params, &pin->params, sizeof(Params));
         if (pos > 0) {
@@ -409,6 +399,307 @@ struct Engine {
         if (pos + len >= state.grid_end)
             state.images.clear();
         return elapsed;
+    }
+
+    double forward_batch(Session *const *sessions, const size_t *positions, const u32 *tokens,
+                         const uint8_t *ple, const u32 *mask0, const u32 *mask1, const int *topk_k,
+                         u32 *out_greedy, Winner *out_ranked, float *out_dense_logits,
+                         const int *dense_row_map, int b) {
+        require(b > 0 && b <= MaxBatch && b <= batch, "CUDA 并发批次超出工作区容量");
+        int max_end = 0;
+        bool any_greedy = false, any_topk = false, any_dense = false;
+        for (int r = 0; r < b; ++r) {
+            Session &s = *sessions[r];
+            int pos = int(positions[r]);
+            require(context == s.context && full == s.full, "CUDA 会话与模型状态有差异");
+            require(s.images.empty(), "并发解码批次不支持未完成图像预填充的会话");
+            s.prepare(gpu, size_t(pos), 1);
+            max_end = std::max(max_end, pos + 1);
+            int k = topk_k[r];
+            require(k >= -1 && k <= MaxTop, "CUDA 批量输出模式超出范围");
+            if (k == -1)
+                any_greedy = true;
+            else if (k > 0)
+                any_topk = true;
+            else if (dense_row_map && dense_row_map[r] >= 0)
+                any_dense = true;
+            pin_batch->slots[r] = BatchSlot{
+                s.state.as<State>(),
+                s.table.as<KvPage *>(),
+                s.coordinates ? s.coordinates->as<u32>() : nullptr,
+                pos,
+                s.grid_end,
+                s.delta,
+                mask0[r],
+                mask1[r],
+                k,
+                0,
+            };
+        }
+        std::copy_n(tokens, b, pin_batch->tokens);
+        std::copy_n(ple, size_t(b) * 1280, pin_batch->ple);
+        pin->params = Params{nullptr,
+                             nullptr,
+                             nullptr,
+                             0,
+                             nullptr,
+                             0,
+                             0,
+                             UINT32_MAX,
+                             UINT32_MAX,
+                             0,
+                             CommitPath{},
+                             {},
+                             TreeInfo{},
+                             work.batch_slots};
+        bool sparse = max_end > PageTokens;
+        int strip = work.batch_strip;
+        int tiles = (Vocab + TopTile - 1) / TopTile;
+
+        gpu.start();
+        gpu.upload(work.params, &pin->params, sizeof(Params));
+        gpu.upload(work.batch_slots, pin_batch->slots, size_t(b) * sizeof(BatchSlot));
+        gpu.upload(work.tokens, pin_batch->tokens, size_t(b) * sizeof(u32));
+        gpu.upload(work.ple, pin_batch->ple, size_t(b) * 1280);
+
+        auto run_compute = [&](int end_cap) {
+            bool head_ready = net->forward_batch_trunk(gpu, work, b, end_cap);
+            for (int off = 0; off < b; off += strip) {
+                int cnt = std::min(strip, b - off);
+                bool hr = (off == 0 && cnt == b && head_ready);
+                linear(gpu, net->head, work.mixed + size_t(off) * Hidden, work.logits, cnt, work.xp,
+                       work.gsum, hr, true);
+                if (any_topk) {
+                    topk_tiles_batch<<<dim3((tiles + 3) / 4, cnt), 128, 0, gpu.stream>>>(
+                        work.batch_slots, off, work.logits, work.batch_top_a, Vocab, tiles);
+                    topk_merge_batch<<<cnt, 512, 0, gpu.stream>>>(work.batch_slots, off, work.batch_top_a,
+                                                                  work.batch_top_b, tiles);
+                }
+                if (any_greedy) {
+                    local_best_batch<<<dim3(VocabBlocks, cnt), 256, 0, gpu.stream>>>(
+                        work.batch_slots, off, work.logits, work.batch_winners);
+                    global_best_batch<<<cnt, 256, 0, gpu.stream>>>(work.batch_slots, off,
+                                                                   work.batch_winners,
+                                                                   work.batch_winner_ids);
+                }
+                if (any_dense && out_dense_logits && dense_row_map) {
+                    for (int j = 0; j < cnt; ++j) {
+                        int dst_idx = dense_row_map[off + j];
+                        if (dst_idx >= 0) {
+                            gpu.read(out_dense_logits + size_t(dst_idx) * Vocab,
+                                     work.logits + size_t(j) * Vocab, size_t(Vocab) * sizeof(float));
+                        }
+                    }
+                }
+            }
+        };
+
+        if (!any_dense) {
+            u32 key = (u32(b) << 3) | (u32(sparse) << 2) | (u32(any_topk) << 1) | u32(any_greedy);
+            auto it = batch_graphs.find(key);
+            if (it == batch_graphs.end() && batch_graphs.size() < 64) {
+                it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
+            }
+            if (it != batch_graphs.end()) {
+                it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+            } else {
+                run_compute(max_end);
+            }
+        } else {
+            run_compute(max_end);
+        }
+
+        if (any_greedy)
+            gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(b) * sizeof(u32));
+        if (any_topk)
+            gpu.read(pin_batch->winners, work.batch_top_b, size_t(b) * MaxTop * sizeof(Winner));
+        double elapsed = gpu.finish();
+        if (any_greedy && out_greedy) {
+            for (int r = 0; r < b; ++r) {
+                if (topk_k[r] == -1) {
+                    require(pin_batch->greedy[r] < Vocab, "CUDA 批量输出缺少有限的 logits");
+                    out_greedy[r] = pin_batch->greedy[r];
+                }
+            }
+        }
+        if (any_topk && out_ranked) {
+            std::copy_n(pin_batch->winners, size_t(b) * MaxTop, out_ranked);
+        }
+        return elapsed;
+    }
+
+    // 中小并发（B = 2..16）批内 1 步并行 MTP 草拟（Greedy 输出草稿 ID，带 CUDA Graph 缓存）。
+    double propose_batch_one(Session *const *sessions, const size_t *positions, const u32 *anchors,
+                             const u32 *mask0, const u32 *mask1, u32 *out_drafts, int b) {
+        require(net->mtp && b > 0 && b <= MaxSpecBatch && b <= batch, "批内 MTP 参数超出范围");
+        int max_end = 0;
+        for (int r = 0; r < b; ++r) {
+            Session &s = *sessions[r];
+            int pos = int(positions[r]);
+            require(context == s.context && full == s.full && pos > 0 && s.images.empty(),
+                    "批内 MTP 会话状态有误");
+            s.prepare(gpu, size_t(pos), 1);
+            max_end = std::max(max_end, pos);
+            pin_batch->slots[r] = BatchSlot{
+                s.state.as<State>(),
+                s.table.as<KvPage *>(),
+                s.coordinates ? s.coordinates->as<u32>() : nullptr,
+                pos,
+                s.grid_end,
+                s.delta,
+                mask0[r],
+                mask1[r],
+                -1,
+                0,
+            };
+        }
+        std::copy_n(anchors, b, pin_batch->tokens);
+        pin->params = Params{nullptr,
+                             nullptr,
+                             nullptr,
+                             0,
+                             nullptr,
+                             0,
+                             0,
+                             UINT32_MAX,
+                             UINT32_MAX,
+                             0,
+                             CommitPath{},
+                             {},
+                             TreeInfo{},
+                             work.batch_slots};
+        bool sparse = max_end > PageTokens;
+        gpu.start();
+        gpu.upload(work.params, &pin->params, sizeof(Params));
+        gpu.upload(work.batch_slots, pin_batch->slots, size_t(b) * sizeof(BatchSlot));
+        gpu.upload(work.tokens, pin_batch->tokens, size_t(b) * sizeof(u32));
+
+        auto run_compute = [&](int end_cap) {
+            bool head_ready = net->mtp->predict_batch_trunk(gpu, work, net->words, b, end_cap);
+            linear(gpu, net->head, work.mixed, work.logits, b, work.xp, work.gsum, head_ready, true);
+            local_best_batch<<<dim3(VocabBlocks, b), 256, 0, gpu.stream>>>(work.batch_slots, 0, work.logits,
+                                                                           work.batch_winners);
+            global_best_batch<<<b, 256, 0, gpu.stream>>>(work.batch_slots, 0, work.batch_winners,
+                                                         work.batch_winner_ids);
+        };
+        u32 key = (1u << 24) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
+        auto it = batch_graphs.find(key);
+        if (it == batch_graphs.end() && batch_graphs.size() < 96)
+            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
+        if (it != batch_graphs.end())
+            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        else
+            run_compute(max_end);
+        gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(b) * sizeof(u32));
+        double elapsed = gpu.finish();
+        for (int r = 0; r < b; ++r) {
+            require(pin_batch->greedy[r] < Vocab, "批内 MTP 缺少有限草稿");
+            out_drafts[r] = pin_batch->greedy[r];
+        }
+        return elapsed;
+    }
+
+    // 中小并发（B = 2..16）批内 1 步并行验证（2*b 行 [anchor, draft]，一次保存接受 anchor 后的 GDN 状态）。
+    double verify_batch_pair(Session *const *sessions, const size_t *positions, const u32 *pair_tokens,
+                             const uint8_t *ple, const u32 *mask0, const u32 *mask1, u32 *out_greedy,
+                             int b) {
+        int n = b * 2;
+        require(net->mtp && b > 0 && b <= MaxSpecBatch && n <= batch, "批内投机验证参数超出范围");
+        if (!batch_backup_recurrent) {
+            batch_backup_recurrent = std::make_unique<Buffer>(size_t(MaxSpecBatch) * sizeof(State::recurrent));
+        }
+        int max_end = 0;
+        for (int r = 0; r < b; ++r) {
+            Session &s = *sessions[r];
+            int pos = int(positions[r]);
+            require(context == s.context && full == s.full && s.images.empty(), "批内投机验证会话状态有误");
+            s.prepare(gpu, size_t(pos), 2);
+            max_end = std::max(max_end, pos + 2);
+            for (int st = 0; st < 2; ++st) {
+                pin_batch->slots[r * 2 + st] = BatchSlot{
+                    s.state.as<State>(),
+                    s.table.as<KvPage *>(),
+                    s.coordinates ? s.coordinates->as<u32>() : nullptr,
+                    pos + st,
+                    s.grid_end,
+                    s.delta,
+                    mask0[r],
+                    mask1[r],
+                    -1,
+                    0,
+                };
+            }
+        }
+        std::copy_n(pair_tokens, n, pin_batch->tokens);
+        std::copy_n(ple, size_t(n) * 1280, pin_batch->ple);
+        pin->params = Params{nullptr,
+                             nullptr,
+                             nullptr,
+                             0,
+                             nullptr,
+                             0,
+                             0,
+                             UINT32_MAX,
+                             UINT32_MAX,
+                             0,
+                             CommitPath{},
+                             {},
+                             TreeInfo{},
+                             work.batch_slots};
+        bool sparse = max_end > PageTokens;
+        float *bak = batch_backup_recurrent->as<float>();
+        gpu.start();
+        gpu.upload(work.params, &pin->params, sizeof(Params));
+        gpu.upload(work.batch_slots, pin_batch->slots, size_t(n) * sizeof(BatchSlot));
+        gpu.upload(work.tokens, pin_batch->tokens, size_t(n) * sizeof(u32));
+        gpu.upload(work.ple, pin_batch->ple, size_t(n) * 1280);
+
+        auto run_compute = [&](int end_cap) {
+            bool head_ready = net->forward_batch_pair_trunk(gpu, work, b, end_cap, bak);
+            linear(gpu, net->head, work.mixed, work.logits, n, work.xp, work.gsum, head_ready, true);
+            local_best_batch<<<dim3(VocabBlocks, n), 256, 0, gpu.stream>>>(work.batch_slots, 0, work.logits,
+                                                                           work.batch_winners);
+            global_best_batch<<<n, 256, 0, gpu.stream>>>(work.batch_slots, 0, work.batch_winners,
+                                                         work.batch_winner_ids);
+        };
+        u32 key = (1u << 25) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
+        auto it = batch_graphs.find(key);
+        if (it == batch_graphs.end() && batch_graphs.size() < 96)
+            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
+        if (it != batch_graphs.end())
+            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        else
+            run_compute(max_end);
+        gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(n) * sizeof(u32));
+        double elapsed = gpu.finish();
+        for (int i = 0; i < n; ++i) {
+            require(pin_batch->greedy[i] < Vocab, "批内投机验证缺少有限 logits");
+            out_greedy[i] = pin_batch->greedy[i];
+        }
+        return elapsed;
+    }
+
+    // 批内 1 步投机提交：全接受会话零拷贝，仅对拒绝草稿的会话单次 D2D 恢复 anchor 后的 GDN 递归态。
+    double commit_batch_pair(Session *const *sessions, const int *accepted, int b) {
+        require(b > 0 && b <= MaxSpecBatch && batch_backup_recurrent != nullptr, "批内投机提交状态有误");
+        bool any_rollback = false;
+        for (int r = 0; r < b; ++r) {
+            require(accepted[r] == 1 || accepted[r] == 2, "批内 1 步投机接受数须为 1 或 2");
+            if (accepted[r] == 1)
+                any_rollback = true;
+        }
+        if (!any_rollback)
+            return 0.0;
+        const float *bak = batch_backup_recurrent->as<const float>();
+        gpu.start();
+        for (int r = 0; r < b; ++r) {
+            if (accepted[r] == 1) {
+                check(cudaMemcpyAsync(sessions[r]->state.as<State>()->recurrent,
+                                      bak + size_t(r) * LinearLayers * StateSize, sizeof(State::recurrent),
+                                      cudaMemcpyDeviceToDevice, gpu.stream));
+            }
+        }
+        return gpu.finish();
     }
 
     double propose(Session &state, int pos, const u32 *history, u32 anchor, int depth, bool high,
@@ -660,7 +951,8 @@ struct Engine {
                                  k,
                                  CommitPath{},
                                  {},
-                                 tree};
+                                 tree,
+                                 nullptr};
             for (int i = 0; i < num_pages; ++i)
                 pin->params.draft_pages[i] = pg_list[i];
             std::copy_n(wtoks, wn, pin->tokens);
@@ -907,6 +1199,35 @@ const char *nf_commit_tree(Engine *e, Session *s, size_t pos, const uint8_t *acc
 const char *nf_commit(Engine *e, Session *s, size_t accepted, double *seconds) {
     return protect([&] { *seconds = e->commit_linear(*s, int(accepted)); });
 }
+const char *nf_forward_batch(Engine *e, Session *const *sessions, const size_t *positions,
+                             const u32 *tokens, const uint8_t *ple, const u32 *mask0, const u32 *mask1,
+                             const int *topk_k, u32 *out_greedy, Winner *out_ranked,
+                             float *out_dense_logits, const int *dense_row_map, size_t b,
+                             double *seconds) {
+    return protect([&] {
+        *seconds = e->forward_batch(sessions, positions, tokens, ple, mask0, mask1, topk_k, out_greedy,
+                                    out_ranked, out_dense_logits, dense_row_map, int(b));
+    });
+}
+const char *nf_propose_batch_one(Engine *e, Session *const *sessions, const size_t *positions,
+                                 const u32 *anchors, const u32 *mask0, const u32 *mask1, u32 *out_drafts,
+                                 size_t b, double *seconds) {
+    return protect([&] {
+        *seconds = e->propose_batch_one(sessions, positions, anchors, mask0, mask1, out_drafts, int(b));
+    });
+}
+const char *nf_verify_batch_pair(Engine *e, Session *const *sessions, const size_t *positions,
+                                 const u32 *pair_tokens, const uint8_t *ple, const u32 *mask0,
+                                 const u32 *mask1, u32 *out_greedy, size_t b, double *seconds) {
+    return protect([&] {
+        *seconds =
+            e->verify_batch_pair(sessions, positions, pair_tokens, ple, mask0, mask1, out_greedy, int(b));
+    });
+}
+const char *nf_commit_batch_pair(Engine *e, Session *const *sessions, const int *accepted, size_t b,
+                                 double *seconds) {
+    return protect([&] { *seconds = e->commit_batch_pair(sessions, accepted, int(b)); });
+}
 void nf_free_model(Engine *e) {
     delete e;
 }
@@ -924,5 +1245,52 @@ size_t nf_page_bytes(Engine *e) {
 }
 size_t nf_private_bytes(Session *s) {
     return s->state.bytes + s->table.bytes;
+}
+
+// Standard Transformer (Llama / Qwen2 / Qwen3 / Qwen3-MoE) 通用 Blackwell 引擎 FFI。
+const char *nf_std_create(StdEngine **out, const StdConfig *cfg, size_t context, size_t chunk) {
+    return protect([&] { *out = new StdEngine(*cfg, context, chunk); });
+}
+const char *nf_std_weight(StdEngine *e, const char *key, const uint8_t *data, size_t bytes, size_t element,
+                          const size_t *dims, size_t rank) {
+    return protect([&] { e->weights.add(key, data, bytes, element, dims, rank); });
+}
+const char *nf_std_build(StdEngine *e) {
+    return protect([&] { e->build(); });
+}
+const char *nf_std_session(StdEngine *e, const StdSession *source, StdSession **out) {
+    return protect([&] { *out = new StdSession(e->context, e->cfg.kv_page_bytes(), source); });
+}
+const char *nf_std_forward(StdEngine *e, StdSession *s, size_t pos, const u32 *tokens, size_t n,
+                           size_t rows, float *logits, u32 *greedy, u32 mask0, u32 mask1, Winner *selected,
+                           size_t k, double *seconds) {
+    return protect([&] {
+        *seconds = e->forward(*s, int(pos), tokens, int(n), int(rows), logits, greedy, mask0, mask1,
+                              selected, int(k));
+    });
+}
+const char *nf_std_forward_batch(StdEngine *e, StdSession *const *sessions, const size_t *positions,
+                                 const u32 *tokens, const u32 *mask0, const u32 *mask1, const int *topk_k,
+                                 u32 *out_greedy, Winner *out_ranked, float *out_dense_logits,
+                                 const int *dense_row_map, size_t b, double *seconds) {
+    return protect([&] {
+        *seconds = e->forward_batch(sessions, positions, tokens, mask0, mask1, topk_k, out_greedy,
+                                    out_ranked, out_dense_logits, dense_row_map, int(b));
+    });
+}
+void nf_std_free_model(StdEngine *e) {
+    delete e;
+}
+void nf_std_free_session(StdSession *s) {
+    delete s;
+}
+size_t nf_std_page_tokens() {
+    return StdPageTokens;
+}
+size_t nf_std_page_bytes(StdEngine *e) {
+    return e->cfg.kv_page_bytes();
+}
+size_t nf_std_private_bytes(StdSession *s) {
+    return s->table.bytes;
 }
 }

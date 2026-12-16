@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -30,6 +31,7 @@ constexpr int StateSize = 32 * 128 * 128;
 constexpr int History = 16;
 constexpr int DraftWidth = 8;
 constexpr int MaxGroups = 512;
+constexpr int MaxBatch = 256;
 
 inline void require(bool condition, const string &description) {
     if (!condition)
@@ -87,13 +89,30 @@ struct Event {
 };
 
 struct Device {
+    static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16，常驻 Blackwell 128 MiB L2
+    static constexpr size_t ScratchX16Elems = 16 * 1024 * 1024; // 32 MiB FP16，覆盖 2048x8192 预填充激活
     Stream stream, aux;
-    Blas blas;
+    Blas blas, blas_tc;
     Event begin, end, ev1, ev2;
+    Buffer blas_ws, scratch_w16, scratch_x16;
+    int cublas_min_count;
+    bool fast_moe_f16;
 
-    Device() {
+    Device()
+        : blas_ws(32 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
+          scratch_x16(ScratchX16Elems * sizeof(uint16_t)), cublas_min_count(65), fast_moe_f16(false) {
+        if (const char *env = std::getenv("NFLUX_CUBLAS_MIN_N")) {
+            int v = std::atoi(env);
+            if (v > DraftWidth)
+                cublas_min_count = v;
+        }
+        if (const char *env = std::getenv("NFLUX_FAST_MOE_F16")) {
+            fast_moe_f16 = std::atoi(env) != 0;
+        }
         check(cublasSetStream(blas.value, stream));
         check(cublasSetMathMode(blas.value, CUBLAS_PEDANTIC_MATH));
+        check(cublasSetStream(blas_tc.value, stream));
+        check(cublasSetWorkspace(blas_tc.value, blas_ws.ptr, blas_ws.bytes));
     }
     void start() { check(cudaEventRecord(begin.value, stream)); }
     double finish() {
@@ -109,6 +128,36 @@ struct Device {
     }
     void read(void *host, const void *gpu, size_t n) {
         check(cudaMemcpyAsync(host, gpu, n, cudaMemcpyDeviceToHost, stream));
+    }
+};
+
+// CUDA Graph 只捕获固定尺寸的计算。会话地址、位置和页表在每次提交前更新。
+struct Graph {
+    cudaGraphExec_t exec = nullptr;
+    ~Graph() {
+        if (exec)
+            cudaGraphExecDestroy(exec);
+    }
+
+    template <typename Run> void submit(Device &gpu, Run run) {
+        if (!exec) {
+            cudaGraph_t graph = nullptr;
+            check(cudaStreamBeginCapture(gpu.stream, cudaStreamCaptureModeThreadLocal));
+            try {
+                run();
+                check(cudaGetLastError());
+            } catch (...) {
+                cudaStreamEndCapture(gpu.stream, &graph);
+                if (graph)
+                    cudaGraphDestroy(graph);
+                throw;
+            }
+            check(cudaStreamEndCapture(gpu.stream, &graph));
+            auto status = cudaGraphInstantiate(&exec, graph, 0);
+            cudaGraphDestroy(graph);
+            check(status);
+        }
+        check(cudaGraphLaunch(exec, gpu.stream));
     }
 };
 
@@ -148,6 +197,23 @@ struct CommitPath {
     int8_t nodes[DraftWidth];
 };
 
+struct BatchSlot {
+    State *state;
+    KvPage **pages;
+    const u32 *coordinates;
+    int position;
+    int grid_end;
+    int delta;
+    u32 mask0;
+    u32 mask1;
+    int topk_k; // 0 = dense, -1 = greedy, 1..64 = TopK
+    int _pad;
+    __device__ int rotary_position(int token, int col) const {
+        return token < grid_end ? coordinates[token * 3 + (col & 31) % 3] : token - delta;
+    }
+    __device__ KvPage &page(int layer, int token) const { return pages[token / PageTokens][layer]; }
+};
+
 struct Params {
     State *state;
     KvPage **pages;
@@ -160,6 +226,7 @@ struct Params {
     CommitPath commit_path;
     uint8_t draft_pages[16];
     TreeInfo tree;
+    const BatchSlot *batch_slots;
     __device__ int rotary_position(int token, int col) const {
         return token < grid_end ? coordinates[token * 3 + (col & 31) % 3] : token - delta;
     }

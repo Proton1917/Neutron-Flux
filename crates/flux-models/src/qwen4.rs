@@ -322,8 +322,10 @@ impl Model {
                 .as_deref()
                 .context("缺少 PLE 索引缓冲区")?;
             Ok(map[t.offset..t.offset + t.bytes]
-                .chunks_exact(8)
-                .map(bytemuck::pod_read_unaligned)
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|chunk| bytemuck::pod_read_unaligned(chunk))
                 .collect())
         };
         let ple_lookup = PleLookup::new(

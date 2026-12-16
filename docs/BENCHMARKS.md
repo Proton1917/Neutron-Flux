@@ -77,6 +77,65 @@ done
 
 四份 CPU 文本参考分别有 1、8、24 和 64 个位置（其中 24 与 64 位置取自真实源码词元）。全部 3,880 组专家集合（40/40、320/320、960/960、2,560/2,560）与 97 个位置的首选 token 100% 一致，四档最大逐位置相对 L2 误差分别为 0.0000075、0.0000458、0.0000838 与 0.0002161。640 × 352 的图像产生 220 个向量，与 PyTorch 参考相比最大逐位置相对 L2 误差为 0.0004653。另用 2 至 8 行的线性验证块及 8 节点任意分支树（`parents = [0,0,0,0,1,1,2,4]`）跨过 2,048 页与 QSA 稀疏分界，全树整表 248,320 维 FP32 logits、Top-20 排序、提交中间分支后的连续续推及 MTP 缓存状态均与逐 token 串行解码逐位一致；65,536 次蒙特卡洛单测验证多分支无放回与混合策略均严格保持目标分布零偏差。
 
+### 连续批处理、RadixAttention 前缀树、长上下文预填充与全格式通用引擎（Blackwell `sm_120`）
+
+2026-12-15，同台 Colab G4（单块 NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GiB GDDR7、驱动 580.82.07、CUDA 13.0.88、Rust 1.100.1，`NFLUX_CUDA_ARCH=sm_120`）。在保持单路 Qwen4 MTP 零退化的前提下，完成了以下端到端架构与内核升级：
+
+1. **连续批处理与显存瘦身**：释放 4/8-bit 打包权重的冗余 FP32 `expand_dense` 副本，Qwen4 基础显存由 **28.88 GiB 降至 20.80 GiB（-8.08 GiB）**；引入 `MaxBatch = 256` 异构并发图缓存（`batch_graphs`）、`BatchHeadStrip = 256` 单遍词表投影、中低并发批内 1 步投机解码（`B = 2..16`）、`RadixTree` 共享前缀树与 1-token 差异尾词锁外合批（`Runtime` 并发突发 `p95_ttft` 由 2.35 s 降至 0.144 s）。
+2. **L2 常驻权重直解 + cuBLAS Tensor Core 与 True FlashAttention-2**：针对 `B > 64` 并发及长预填充，实现 128 B 缓存行全合并 SMEM 重排的 `unpack_pw_to_f16` / `unpack_fp8_to_f16` / `unpack_nvfp4_to_f16` / `unpack_g32_to_f16`，经 Blackwell 128 MiB L2 常驻条带调用 `cublasGemmEx`（FP16 输入、FP32 累加）；在标准 Transformer 后端实现寄存器驻留 Q、8.5 KB 单共享内存与硬件 SFU `__expf` 的 `Bq=64, Bk=32` FlashAttention-2 长预填充核（支持 BF16 KV 与 FP8 E4M3 KV），并为 BF16 / FP8 / NVFP4 / GGUF / FP8-MoE 分别编写 `n = 1` 零浪费带宽饱和专化核（含 NVFP4 3 指令纯寄存器无查表解码）。
+3. **多架构与全量化格式原生覆盖**：通过 `StandardEngine` 与统一多后端抽象（为后续昇腾 950PR 预留接口）原生支持 Llama / Qwen2 / Qwen2.5 / Qwen3 Dense / Qwen3-MoE，覆盖 BF16/FP16、FP8 E4M3（含原生 `mma.m16n8k32.e4m3` 与 FP8 KV）、NVIDIA ModelOpt NVFP4（E2M1 + UE4M3）、AWQ 4-bit、GPTQ / AutoRound 4-bit、MLX Affine 4/8-bit 及单文件零转换直载 GGUF（`Q4_0` / `Q4_K` / `Q6_K` / `Q8_0` 含内嵌分词器与对话模板）。
+
+#### Qwen4-35B-A3B（MLX 4-bit）高并发解码与长上下文预填充
+
+测试命令：`concurrent_bench --mode engine`（`prompt = 256`，`steps = 64`，Code (Mixed) 语料，预热 3 步入图后计时；`T = 0.0` 贪心与 `T = 1.0, top_k = 20` 吞吐一致）及 `--mode prefill`（空缓存重新预填充，计入实际 GPU 事件耗时与总墙钟耗时）。
+
+| 并发批大小 `B` | 单步 GPU 耗时 | 引擎聚合吞吐（GPU） | 单流速度 | `Runtime` 端到端吞吐（共享前缀） | `Runtime` P50 / P95 TTFT | 显存分配 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 3.22 ms | 310.1 tok/s | 303.1 tok/s | 301.4 tok/s（单路 MTP 4K 达 986.5–1,102.4） | 104 / 104 ms | 20.85 GiB |
+| 8 | 5.17 ms | 1,547.9 tok/s | 187.4 tok/s | 946.8 tok/s | 39 / 151 ms | 21.75 GiB |
+| 16 | 10.35 ms | 1,546.0 tok/s | 96.1 tok/s | 1,304.0 tok/s | 77 / 228 ms | 22.78 GiB |
+| 32 | 12.98 ms | 2,464.6 tok/s | 76.5 tok/s | 2,259.3 tok/s | 8.8 / 51.0 ms | 24.85 GiB |
+| 64 | 19.67 ms | 3,254.2 tok/s | 50.4 tok/s | 2,812.0 tok/s | 12.9 / 167.0 ms | 28.98 GiB |
+| 96 | 25.25 ms | **3,801.4 tok/s** | 39.3 tok/s | **3,196.4 tok/s** | **18.9 / 144.2 ms** | 33.11 GiB |
+| 128 | 30.55 ms | **4,190.5 tok/s** | 32.4 tok/s | 3,018.8 tok/s | 60.2 / 539.6 ms | 37.23 GiB |
+| 192 | 40.73 ms | **4,714.0 tok/s** | 24.3 tok/s | 3,046.3 tok/s | 74.3 / 924.7 ms | 45.49 GiB |
+| 256 | 50.34 ms | **5,085.9 tok/s**（墙钟 5,046.1） | 19.7 tok/s | — | — | 53.75 GiB |
+
+Qwen4 长上下文预填充实测（Code (Mixed)，空缓存，`chunk = 2048`，BF16 KV）：
+
+| 输入长度 | `chunk = 1024` GPU tok/s | `chunk = 2048` GPU tok/s | `chunk = 2048` 墙钟 tok/s | 显存分配（`chunk = 2048`） |
+| ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 9,787.5 | 9,837.3 | 7,545.1 | 22.31 GiB |
+| 16,384 | 9,332.3 | **10,435.4** | 9,554.3 | 22.64 GiB |
+| 65,536 | 8,570.5 | **9,191.1** | 8,895.4 | 23.96 GiB |
+| 131,072 | 7,579.1 | **7,963.2** | 7,851.9 | 25.72 GiB |
+
+同版复跑 Qwen4 数值验证：`ref1`（40/40 路由，`max_relative_l2 = 0.000391`）、`ref8`（320/320 路由，`0.000969`）、`ref24 --kv bf16`（960/960 路由，24/24 argmax，`0.000246`）以及全部 5 项真实权重测试（`sampled_candidates`、`verify_across_page`、`verify_tree_matches_single_steps`、`batch_decode_matches_single_steps`、`batched_mtp_matches_single_steps`）均 100% 通过。
+
+#### StandardEngine 7 个真实检查点全格式实测（RTX PRO 6000 Blackwell）
+
+以下 7 个公开 HuggingFace 检查点全部在同台 RTX PRO 6000 Blackwell 上通过 `standard_model_batch_and_reference`（含 PyTorch FP32 参考对照与异构 10 槽混排并发一致性检验，零 NaN），并按统一口径测量（`prompt = 256`、`steps = 64`、贪心 `T = 0.0`、`chunk = 1024`、Code (Mixed) 语料，所有吞吐为 GPU 持续聚合 tok/s）：
+
+| 模型与格式 | KV | PyTorch 参考核对 | `B = 1` | `B = 8` | `B = 64` | `B = 128` | `B = 256` | 4K / 16K 预填充 | 显存（`B=1 → B=256`） |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| `Qwen/Qwen3-8B`（BF16） | BF16 | 13/13（`0.0069`）；96-tok 95/96（`0.0196`） | **92.7** | 647.8 | 4,223.7 | 7,145.0 | **10,716.1** | **12,848** / **7,099** | 15.84 → 24.80 GiB |
+| `Qwen/Qwen3-8B-FP8`（FP8 E4M3） | BF16 | 13/13（`0.0049`）；96-tok 96/96（`0.0109`） | **138.9** | 617.2 | 4,035.1 | 6,079.0 | **8,071.9** | **11,540** / **6,725** | 9.77 → 18.74 GiB |
+| `Qwen/Qwen3-8B-FP8`（FP8 E4M3） | FP8 | 13/13；96-tok 92/96（零 NaN） | 138.5 | — | — | 5,960.4 | **7,922.3** | 9,681 / 5,299 | 9.74 → **14.36 GiB** |
+| `nvidia/Qwen3-8B-FP4`（NVFP4） | BF16 | 13/13（`0.0042`）；96-tok 96/96（`0.0120`） | **159.6** | 879.9 | 3,603.8 | 5,694.5 | **7,752.9** | **11,456** / **6,699** | **7.75** → 16.72 GiB |
+| `Qwen/Qwen3-8B-Q4_K_M.gguf`（单文件直载） | BF16 | 异构批一致性 BF16 & FP8 KV 全过 | **164.5** | **986.4** | 3,733.0 | 5,980.7 | **8,105.1** | **11,911** / **6,851** | 8.20 → 17.16 GiB |
+| `Qwen/Qwen3-30B-A3B-FP8`（128 专家 MoE） | BF16 | 异构批一致性 BF16 & FP8 KV 全过 | **240.2** | 812.2 | 4,758.2 | 6,480.7 | **9,328.3** | **11,064** / **5,788** | 32.47 → 38.45 GiB |
+| `Qwen/Qwen3-30B-A3B-FP8`（128 专家 MoE） | FP8 | 异构批一致性全过 | — | — | — | 6,304.4 | **9,278.6** | 8,741 / 4,570 | 32.45 → **35.53 GiB** |
+| `Qwen/Qwen2.5-3B-Instruct-AWQ`（4-bit） | BF16 | 13/13（`0.0615`，含 QKV Bias） | **249.9** | 1,956.3 | 7,370.6 | 12,941.0 | **18,117.7** | **21,670** / — | 3.66 → 5.90 GiB |
+| `Qwen/Qwen2.5-3B-Instruct-GPTQ-Int4`（4-bit） | BF16 | 13/13（`0.0231`，含 QKV Bias） | **249.8** | 1,955.3 | 7,363.7 | 12,947.0 | **18,123.5** | **20,521** / **9,183** | **3.08** → **5.32 GiB** |
+
+```sh
+# 复现高并发与预填充基准（MODEL 可替换为上述任意目录或 .gguf 单文件，--kv 支持 bf16 / fp8）
+NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
+  --mode engine --batches 1,8,32,64,128,256 --prompt 256 --steps 64 --kv bf16 --corpus "$CORPUS"
+NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
+  --mode prefill --lengths 1024,4096,16384,32768 --chunk 1024 --kv bf16 --corpus "$CORPUS"
+```
+
 ## Apple Silicon
 
 以下实测使用 Apple M4 Pro，20 核 GPU，48 GiB 统一内存，macOS 27.2.1 和 Rust 1.96.0。

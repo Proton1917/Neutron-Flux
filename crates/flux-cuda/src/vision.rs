@@ -1,4 +1,4 @@
-use crate::{Model, Session, ffi};
+use crate::{Model, Qwen4Model, Session, ffi};
 use anyhow::{Context, Result, ensure};
 use flux_models::{
     qwen4::{HIDDEN, Model as Checkpoint},
@@ -59,7 +59,7 @@ impl Vision {
             return Ok(features.clone());
         }
         if let Some(weights) = &self.weights {
-            Model::upload(model, weights, weights.vision_tensors().collect())?;
+            Qwen4Model::upload(model, weights, weights.vision_tensors().collect())?;
             ffi::check(unsafe { ffi::nf_vision_load(model) })?;
             self.weights = None;
         }
@@ -106,7 +106,10 @@ impl Model {
         cache: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
-        let vision = self.vision.as_mut().context("该检查点缺少视觉编码器")?;
+        let (Self::Qwen4(model), Session::Qwen4(state)) = (self, state) else {
+            anyhow::bail!("当前模型架构不支持图像输入");
+        };
+        let vision = model.vision.as_mut().context("该检查点缺少视觉编码器")?;
         let (coords, delta) = positions(images)?;
         ffi::check(unsafe {
             ffi::nf_positions(
@@ -120,7 +123,7 @@ impl Model {
             if image.end() <= state.len() {
                 continue;
             }
-            let features = vision.encode(self.handle, image, cache, check)?;
+            let features = vision.encode(model.handle, image, cache, check)?;
             // nf_attach 复制显存对象的共享所有权。处理完图片所在的最后一个分块后释放会话引用。
             ffi::check(unsafe { ffi::nf_attach(state.handle, image.start, features.0) })?;
         }

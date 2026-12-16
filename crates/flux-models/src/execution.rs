@@ -1,5 +1,5 @@
 use crate::{
-    Architecture, ModelInfo,
+    ModelInfo,
     ple::{DEFAULT_PLE_CACHE_BYTES, PleMode},
 };
 use anyhow::{Result, ensure};
@@ -17,6 +17,7 @@ pub enum DecodeMode {
 pub enum KvFormat {
     Bf16,
     Int8,
+    Fp8,
 }
 
 #[derive(Clone, Debug)]
@@ -70,10 +71,10 @@ impl Options {
             "分块长度须在 1 到 4096 之间"
         );
         self.chunk_size = self.chunk_size.min(self.context_length);
-        if info.architecture == Architecture::Llama {
+        if info.architecture.is_standard() {
             ensure!(
                 matches!(self.decode, DecodeMode::Auto | DecodeMode::Plain) && self.draft.is_none(),
-                "此 Llama 后端只支持普通解码"
+                "此标准 Transformer 后端只支持普通解码"
             );
             self.decode = DecodeMode::Plain;
             self.ple_cache_bytes = 0;
@@ -118,6 +119,8 @@ pub struct Forward {
     pub greedy: Vec<u32>,
     pub gpu_seconds: f64,
 }
+
+pub type SpecBatchStep = (Vec<(Option<u32>, Forward)>, f64);
 
 pub struct Proposal {
     pub tokens: Vec<u32>,

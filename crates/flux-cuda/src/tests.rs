@@ -39,7 +39,10 @@ fn compare_visual_features() -> Result<()> {
         rgb: rgb.data().into(),
     };
     let mut model = model()?;
-    let vision = model.vision.as_mut().context("缺少视觉权重")?;
+    let Model::Qwen4(qwen) = &mut model else {
+        bail!("视觉对照测试需要 Qwen4 模型");
+    };
+    let vision = qwen.vision.as_mut().context("缺少视觉权重")?;
     let expected = data.tensor("embeddings")?;
     let dim = vision.config.out_hidden_size;
     ensure!(
@@ -49,7 +52,7 @@ fn compare_visual_features() -> Result<()> {
     let target: &[u16] = bytemuck::try_cast_slice(expected.data())?;
     let mut actual = vec![0u16; target.len()];
     let start = std::time::Instant::now();
-    let features = vision.encode(model.handle, &image, false, &|| Ok(()))?;
+    let features = vision.encode(qwen.handle, &image, false, &|| Ok(()))?;
     features.read(&mut actual)?;
     let elapsed = start.elapsed();
     let float = |v: u16| f64::from(f32::from_bits(u32::from(v) << 16));
@@ -149,14 +152,14 @@ fn compare_reference() -> Result<()> {
             .collect::<Result<_, _>>()?;
         let mut routes = vec![0; LAYERS * ids.len() * TOP_K];
         let mut session = model.new_session()?;
-        let actual = model.run(&mut session, &ids, Output::All, false, Some(&mut routes))?;
+        let actual = model.run_with_routes(&mut session, &ids, Output::All, &mut routes)?;
         let mut matched = 0;
         for layer in 0..LAYERS {
             let name = format!("layers.{layer}.route_indices");
             let reference = data.tensor(&name)?;
             let expected: &[i64] = bytemuck::try_cast_slice(reference.data())?;
             ensure!(expected.len() == ids.len() * TOP_K, "CPU 专家索引形状有误");
-            for (r, selected) in expected.chunks_exact(TOP_K).enumerate() {
+            for (r, selected) in expected.as_chunks::<TOP_K>().0.iter().enumerate() {
                 let start = (layer * ids.len() + r) * TOP_K;
                 let chosen = &routes[start..start + TOP_K];
                 if selected.iter().all(|&i| chosen.contains(&(i as u32))) {
@@ -180,7 +183,7 @@ fn compare_reference() -> Result<()> {
         let mut correct = 0;
         let mut max_error = 0f32;
         let mut worst_relative = 0f64;
-        for (got, reference) in actual.logits.iter().zip(values.chunks_exact(VOCAB)) {
+        for (got, reference) in actual.logits.iter().zip(values.as_chunks::<VOCAB>().0) {
             correct += usize::from(winner(got) == winner(reference));
             let mut error = 0.;
             let mut norm = 0.;
@@ -383,5 +386,315 @@ fn verify_tree_matches_single_steps() -> Result<()> {
         }
     }
     model.commit_tree(&mut topk_branch, &[0])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "用真实检查点核对异构并发批次解码（混合长短上下文、稠密/QSA、Greedy/TopK/Dense）与独立单步解码一致"]
+fn batch_decode_matches_single_steps() -> Result<()> {
+    let mut model = model()?;
+    let root = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let tokenizer = flux_models::text::Tokenizer::open(&root)?;
+    let ids = tokenizer.encode_ordinary(include_str!("../kernels/network.cuh"))?;
+    let short_len = 64usize;
+    let long_len = model.page_tokens() + 32;
+    let mut short_base = model.new_session()?;
+    model.prefill(&mut short_base, &ids, short_len, Output::None)?;
+    let mut long_base = model.new_session()?;
+    while long_base.len() < long_len {
+        let end = long_len.min(long_base.len() + model.options().chunk_size);
+        model.prefill(&mut long_base, &ids, end, Output::None)?;
+    }
+
+    // 测试两种批大小：B=6（<=DraftWidth 快路径）与 B=12（>DraftWidth Tensor Core gemm_k16_batch 路径）。
+    for batch_size in [6usize, 12usize] {
+        let mut batched = Vec::with_capacity(batch_size);
+        let mut serial = Vec::with_capacity(batch_size);
+        let mut cursors = Vec::with_capacity(batch_size);
+        for r in 0..batch_size {
+            let base = if r % 2 == 0 { &short_base } else { &long_base };
+            let mut s = model.fork(base)?;
+            let extra = (r % 5) + 1;
+            let start = base.len();
+            model.forward(&mut s, &ids[start..start + extra], Output::None)?;
+            let sr = model.fork(&s)?;
+            cursors.push(start + extra);
+            batched.push(s);
+            serial.push(sr);
+        }
+
+        let mask = [ids[10], ids[20]];
+        let outputs: Vec<Output> = (0..batch_size)
+            .map(|r| match r % 4 {
+                0 => Output::Last,
+                1 => Output::Greedy(mask),
+                2 => Output::TopK { k: 20, mask },
+                _ => Output::TopK { k: 64, mask },
+            })
+            .collect();
+
+        for step in 0..4usize {
+            let step_tokens: Vec<u32> = cursors.iter().map(|&c| ids[c + step]).collect();
+            let mut refs: Vec<&mut Session> = batched.iter_mut().collect();
+            let (got, _secs) = model.forward_batch(&mut refs, &step_tokens, &outputs)?;
+            for r in 0..batch_size {
+                let expected = model.forward(&mut serial[r], &[step_tokens[r]], Output::Last)?;
+                let ref_logits = &expected.logits[0];
+                match &outputs[r] {
+                    Output::Last => {
+                        let got_logits = &got[r].logits[0];
+                        let mut err2 = 0f64;
+                        let mut norm2 = 0f64;
+                        for (&a, &b) in got_logits.iter().zip(ref_logits) {
+                            err2 += f64::from(a - b).powi(2);
+                            norm2 += f64::from(b).powi(2);
+                        }
+                        let rel = (err2 / norm2).sqrt();
+                        ensure!(
+                            winner(got_logits) == winner(ref_logits) && rel < 1e-4,
+                            "B={batch_size} step={step} slot={r} dense logits 误差过大: rel={rel:.7}"
+                        );
+                    }
+                    Output::Greedy(m) => {
+                        let ref_best = (0..ref_logits.len() as u32)
+                            .filter(|i| !m.contains(i))
+                            .max_by(|&a, &b| {
+                                ref_logits[a as usize]
+                                    .total_cmp(&ref_logits[b as usize])
+                                    .then_with(|| b.cmp(&a))
+                            })
+                            .unwrap();
+                        ensure!(
+                            got[r].greedy[0] == ref_best,
+                            "B={batch_size} step={step} slot={r} greedy 不一致: {} vs {ref_best}",
+                            got[r].greedy[0]
+                        );
+                    }
+                    Output::TopK { k, mask: m } => {
+                        let mut order = (0..ref_logits.len() as u32)
+                            .filter(|i| !m.contains(i))
+                            .collect::<Vec<_>>();
+                        order.sort_by(|&a, &b| {
+                            ref_logits[b as usize]
+                                .total_cmp(&ref_logits[a as usize])
+                                .then_with(|| a.cmp(&b))
+                        });
+                        let actual = &got[r].ranked[0];
+                        ensure!(actual.len() == *k, "Top-{k} 长度有误");
+                        ensure!(
+                            actual[0].id == order[0]
+                                && (actual[0].score - ref_logits[order[0] as usize]).abs() < 1e-2,
+                            "B={batch_size} step={step} slot={r} Top-{k} top1 不一致: {:?} vs ({}, {})",
+                            actual[0],
+                            order[0],
+                            ref_logits[order[0] as usize]
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 验证批解码结束后，每个会话的 MTP KV 与 previous 状态同步完好，可直接无缝切回单流 MTP 提议。
+        let sampling = flux_core::Sampling::default();
+        for r in [0usize, 1usize] {
+            let anchor = ids[cursors[r] + 4];
+            let p_batch = model.propose(&mut batched[r], anchor, &sampling, &[0.5; 4], 4)?;
+            let p_serial = model.propose(&mut serial[r], anchor, &sampling, &[0.5; 4], 4)?;
+            ensure!(
+                p_batch.tokens.first() == p_serial.tokens.first(),
+                "B={batch_size} slot={r} 批后 MTP 提议首词不一致: {:?} vs {:?}",
+                p_batch.tokens,
+                p_serial.tokens
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "用真实检查点核对中小并发批内 1 步 MTP（含同批内部分接受、部分拒绝混合场景）与串行贪心解码逐词一致"]
+fn batched_mtp_matches_single_steps() -> Result<()> {
+    let mut model = model()?;
+    let root = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let tokenizer = flux_models::text::Tokenizer::open(&root)?;
+    let ids = tokenizer.encode_ordinary(include_str!("../kernels/network.cuh"))?;
+    let mut base = model.new_session()?;
+    model.prefill(&mut base, &ids, 96, Output::None)?;
+
+    let b = 6usize;
+    let mut batched = Vec::with_capacity(b);
+    let mut serial = Vec::with_capacity(b);
+    let mut anchors = Vec::with_capacity(b);
+    let mask = [u32::MAX; 2];
+    for r in 0..b {
+        let mut s = model.fork(&base)?;
+        let extra = r + 1;
+        let last = model.forward(&mut s, &ids[96..96 + extra], Output::Greedy(mask))?;
+        serial.push(model.fork(&s)?);
+        batched.push(s);
+        anchors.push(last.greedy[0]);
+    }
+
+    let masks = vec![mask; b];
+    // 故意混入 allow_two = false 的槽位，强制同批内同时测试接受 2 词（零拷贝提交）与拒绝回退（D2D 恢复 state_after_0）。
+    let allow_two: Vec<bool> = (0..b).map(|r| r % 3 != 0).collect();
+    let mut emitted_batch = vec![Vec::new(); b];
+    let mut emitted_serial = vec![Vec::new(); b];
+    let mut serial_anchors = anchors.clone();
+
+    for _round in 0..8 {
+        let mut refs: Vec<&mut Session> = batched.iter_mut().collect();
+        let (steps, _) = model.speculate_batch_greedy(&mut refs, &anchors, &masks, &allow_two)?;
+        for r in 0..b {
+            let (draft, fwd) = &steps[r];
+            let mut produced = 1usize;
+            if let Some(d) = *draft {
+                emitted_batch[r].push(d);
+                produced = 2;
+            }
+            let next_tok = fwd.greedy[0];
+            emitted_batch[r].push(next_tok);
+            anchors[r] = next_tok;
+
+            for _ in 0..produced {
+                let s_out =
+                    model.forward(&mut serial[r], &[serial_anchors[r]], Output::Greedy(mask))?;
+                let tok = s_out.greedy[0];
+                emitted_serial[r].push(tok);
+                serial_anchors[r] = tok;
+            }
+            ensure!(
+                emitted_batch[r] == emitted_serial[r],
+                "批内 MTP 槽位 {r} 与串行贪心解码不一致: {:?} vs {:?}",
+                emitted_batch[r],
+                emitted_serial[r]
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "用任意 Llama/Qwen2/Qwen3/Qwen3-MoE 权重验证单步解码、异构并发批解码及可选 PyTorch 参考对照"]
+fn standard_model_batch_and_reference() -> Result<()> {
+    let path = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let kv = match env::var("NEUTRON_FLUX_KV").as_deref() {
+        Ok("fp8") => flux_models::execution::KvFormat::Fp8,
+        _ => flux_models::execution::KvFormat::Bf16,
+    };
+    let mut model = Model::load(
+        &path,
+        Options {
+            decode: DecodeMode::Plain,
+            context_length: 4096,
+            kv,
+            ..Options::default()
+        },
+    )?;
+    if let Some(ref_path) = env::var_os("NEUTRON_FLUX_STD_REFERENCE") {
+        let bytes = fs::read(&ref_path)?;
+        let data = SafeTensors::deserialize(&bytes)?;
+        let ids: Vec<u32> = bytemuck::try_cast_slice::<_, i64>(data.tensor("input_ids")?.data())?
+            .iter()
+            .map(|&id| u32::try_from(id))
+            .collect::<Result<_, _>>()?;
+        let expected: &[f32] = bytemuck::try_cast_slice(data.tensor("logits")?.data())?;
+        let mut s = model.new_session()?;
+        let got = model.forward(&mut s, &ids, Output::All)?;
+        let vocab = expected.len() / ids.len();
+        let mut exact = 0usize;
+        let mut worst_rel = 0f64;
+        let mut non_finite = 0usize;
+        for (g, e) in got.logits.iter().zip(expected.chunks_exact(vocab)) {
+            exact += usize::from(winner(g) == winner(e));
+            let mut err2 = 0.0;
+            let mut norm2 = 0.0;
+            for (&a, &b) in g.iter().zip(e) {
+                if !a.is_finite() {
+                    non_finite += 1;
+                }
+                err2 += f64::from(a - b).powi(2);
+                norm2 += f64::from(b).powi(2);
+            }
+            worst_rel = worst_rel.max((err2 / norm2).sqrt());
+        }
+        println!(
+            "Standard ref ({} tokens, kv={kv:?}): argmax {exact}/{}, max_rel_l2 {worst_rel:.6}, non_finite {non_finite}",
+            ids.len(),
+            ids.len()
+        );
+        let max_rel = if kv == flux_models::execution::KvFormat::Fp8 {
+            0.15
+        } else {
+            0.08
+        };
+        ensure!(
+            non_finite == 0 && exact * 100 >= ids.len() * 95 && worst_rel < max_rel,
+            "Standard 模型与参考 logits 偏差过大: argmax={exact}/{}, rel={worst_rel:.6}, non_finite={non_finite}",
+            ids.len()
+        );
+    }
+
+    let tokenizer = flux_models::text::Tokenizer::open(&path)?;
+    let ids = tokenizer.encode_ordinary(
+        "The quick brown fox jumps over the lazy dog. "
+            .repeat(16)
+            .as_str(),
+    )?;
+    let mut base = model.new_session()?;
+    model.prefill(&mut base, &ids, 32, Output::None)?;
+    let batch_size = 10usize;
+    let mut batched = Vec::with_capacity(batch_size);
+    let mut serial = Vec::with_capacity(batch_size);
+    let mut cursors = Vec::with_capacity(batch_size);
+    for r in 0..batch_size {
+        let mut s = model.fork(&base)?;
+        let extra = (r % 4) + 1;
+        model.forward(&mut s, &ids[32..32 + extra], Output::None)?;
+        serial.push(model.fork(&s)?);
+        batched.push(s);
+        cursors.push(32 + extra);
+    }
+    let outputs: Vec<Output> = (0..batch_size)
+        .map(|r| match r % 3 {
+            0 => Output::Last,
+            1 => Output::Greedy([u32::MAX; 2]),
+            _ => Output::TopK {
+                k: 20,
+                mask: [u32::MAX; 2],
+            },
+        })
+        .collect();
+    for step in 0..3 {
+        let toks: Vec<u32> = cursors.iter().map(|&c| ids[c + step]).collect();
+        let mut refs: Vec<&mut Session> = batched.iter_mut().collect();
+        let (got, _) = model.forward_batch(&mut refs, &toks, &outputs)?;
+        for r in 0..batch_size {
+            let ref_out = model.forward(&mut serial[r], &[toks[r]], Output::Last)?;
+            let ref_l = &ref_out.logits[0];
+            match outputs[r] {
+                Output::Last => {
+                    ensure!(
+                        winner(&got[r].logits[0]) == winner(ref_l),
+                        "Standard batch slot {r} step {step} dense argmax 不一致"
+                    );
+                }
+                Output::Greedy(_) => {
+                    ensure!(
+                        got[r].greedy[0] == winner(ref_l) as u32,
+                        "Standard batch slot {r} step {step} greedy 不一致"
+                    );
+                }
+                Output::TopK { .. } => {
+                    ensure!(
+                        got[r].ranked[0][0].id == winner(ref_l) as u32,
+                        "Standard batch slot {r} step {step} topk top1 不一致"
+                    );
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }

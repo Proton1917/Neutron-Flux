@@ -8,6 +8,7 @@ constexpr int VocabPage = 32768;
 constexpr int HistoryTokens = 4096;
 constexpr int DraftTail = 512;
 constexpr int VocabPages = (Vocab + VocabPage - 1) / VocabPage;
+constexpr int BatchHeadStrip = 256;
 
 __global__ void replace_visual(const bf16 *features, float *embedding, float *streams) {
     int i = blockIdx.x * 256 + threadIdx.x;
@@ -37,17 +38,24 @@ struct Work {
         return buffers.back()->as<T>();
     }
 
+    static size_t xp_blocks(int n) {
+        return std::max<size_t>(size_t((n + 7) / 8) * (Width / 64),
+                                size_t((n * 4 + 7) / 8) * (Hidden / 64));
+    }
+
+    int batch_strip;
     Params *params;
+    BatchSlot *batch_slots;
     DraftState *draft_state;
-    u32 *tokens, *indices, *selected, *winner_ids, *trace, *candidates;
+    u32 *tokens, *indices, *selected, *winner_ids, *batch_winner_ids, *trace, *candidates;
     uint8_t *ple;
     float *streams, *embedding, *norm, *low, *gates, *mixed, *gain, *block;
     float *raw, *extra, *inner, *key, *value, *qk, *scores, *routed, *probs;
     float *draft, *logits, *mass, *partial, *split_part;
     uint4 *xp, *xp_alt;
     float4 *gsum, *gsum_alt;
-    Winner *winners;
-    Winner *top_a, *top_b;
+    Winner *winners, *batch_winners;
+    Winner *top_a, *top_b, *batch_top_a, *batch_top_b;
     bf16 *tree_kv_k, *tree_kv_v, *tree_kv_compact;
     float *tree_kv_raw, *tree_conv, *tree_streams, *tree_emb, *tree_gdn_kv, *tree_gdn_ab;
     bf16 *mtp_kv_k, *mtp_kv_v, *mtp_kv_compact;
@@ -55,8 +63,10 @@ struct Work {
     Groups groups;
 
     Work(int n, int limit)
-        : params(alloc<Params>(1)), draft_state(alloc<DraftState>(1)), tokens(alloc<u32>(n)),
-          indices(alloc<u32>(n * 8)), selected(alloc<u32>(n * MaxGroups)), winner_ids(alloc<u32>(n)),
+        : batch_strip(std::min(BatchHeadStrip, n)), params(alloc<Params>(1)),
+          batch_slots(alloc<BatchSlot>(MaxBatch)), draft_state(alloc<DraftState>(1)),
+          tokens(alloc<u32>(n)), indices(alloc<u32>(n * 8)), selected(alloc<u32>(n * MaxGroups)),
+          winner_ids(alloc<u32>(n)), batch_winner_ids(alloc<u32>(MaxBatch)),
           trace(alloc<u32>(Layers * n * 8)), candidates(alloc<u32>(HistoryTokens)),
           ple(alloc<uint8_t>(n * 1280)), streams(alloc(n * Width)), embedding(alloc(n * Hidden)),
           norm(alloc(n * Width)), low(alloc(n * 256)), gates(alloc(n * Width)), mixed(alloc(n * Hidden)),
@@ -65,11 +75,14 @@ struct Work {
           scores(alloc(size_t(n) * ((limit + 3) / 4))), routed(alloc(n * 8 * Hidden)),
           probs(alloc(n * 8)), draft(alloc(n * Width)), logits(alloc(size_t(n) * Vocab)),
           mass(alloc(VocabBlocks)), partial(alloc(DraftWidth * 16 * Parts * PartSize)),
-          split_part(alloc(16 * DraftWidth * Hidden)), xp(alloc<uint4>((Width / 64) * 4 * 32)),
-          xp_alt(alloc<uint4>((256 / 64) * 4 * 32)), gsum(alloc<float4>((Width / 64) * DraftWidth)),
+          split_part(alloc(16 * DraftWidth * Hidden)), xp(alloc<uint4>(xp_blocks(n) * 128)),
+          xp_alt(alloc<uint4>((256 / 64) * 4 * 32)), gsum(alloc<float4>(xp_blocks(n) * 8)),
           gsum_alt(alloc<float4>((256 / 64) * DraftWidth)), winners(alloc<Winner>(n * VocabBlocks)),
+          batch_winners(alloc<Winner>(size_t(batch_strip) * VocabBlocks)),
           top_a(alloc<Winner>(DraftWidth * ((Vocab + TopTile - 1) / TopTile) * MaxTop)),
           top_b(alloc<Winner>(DraftWidth * MaxTop)),
+          batch_top_a(alloc<Winner>(size_t(batch_strip) * ((Vocab + TopTile - 1) / TopTile) * MaxTop)),
+          batch_top_b(alloc<Winner>(MaxBatch * MaxTop)),
           tree_kv_k(alloc<bf16>(10 * DraftWidth * 512)), tree_kv_v(alloc<bf16>(10 * DraftWidth * 512)),
           tree_kv_compact(alloc<bf16>(10 * DraftWidth * 2 * 128)),
           tree_kv_raw(alloc(10 * DraftWidth * 128)),
@@ -99,7 +112,7 @@ struct Work {
                         tree);
     }
     void add(Device &gpu, float *x, int n) const {
-        inject<<<dim3(Hidden / 256, n * 4), 256, 0, gpu.stream>>>(x, block, gain);
+        inject<<<dim3((Hidden / 4) / 128, n * 4), 128, 0, gpu.stream>>>(x, block, gain);
     }
     void inject_experts(Device &gpu, float *x, int n, const Mixer &mixer, const Moe &moe,
                         bool split8_block = false, bool defer_merge = false) const {
@@ -239,6 +252,45 @@ __global__ void remember(const Params *p, const float *streams, int first) {
     p->state->previous[(p->position + row) % DraftWidth][i] = streams[row * Width + i];
 }
 
+__global__ void mtp_prior_batch(const BatchSlot *slots, const float *streams, float *out, const bf16 *weight,
+                                bool pair_mode) {
+    int row = blockIdx.x;
+    BatchSlot bs = slots[row];
+    if (bs.position <= 0) {
+#pragma unroll
+        for (int j = 0; j < Width / 1024; ++j)
+            reinterpret_cast<float4 *>(out + size_t(row) * Width)[j * 256 + threadIdx.x] =
+                make_float4(0.f, 0.f, 0.f, 0.f);
+        return;
+    }
+    const float *previous = (pair_mode && (row & 1)) ? (streams + size_t(row - 1) * Width)
+                                                     : bs.state->previous[(bs.position - 1) % DraftWidth];
+    float sum = 0.f;
+    float4 regs[Width / 1024];
+#pragma unroll
+    for (int j = 0; j < Width / 1024; ++j) {
+        regs[j] = reinterpret_cast<const float4 *>(previous)[j * 256 + threadIdx.x];
+        sum += dot4(regs[j], regs[j]);
+    }
+    float r = rsqrtf(reduce(sum) / Width + 1e-6f);
+#pragma unroll
+    for (int j = 0; j < Width / 1024; ++j) {
+        int at = j * 256 + threadIdx.x;
+        auto a = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(weight)[at * 2]);
+        auto b = __bfloat1622float2(reinterpret_cast<const __nv_bfloat162 *>(weight)[at * 2 + 1]);
+        float4 v = regs[j];
+        reinterpret_cast<float4 *>(out + size_t(row) * Width)[at] = make_float4(
+            v.x * r * (1.f + a.x), v.y * r * (1.f + a.y), v.z * r * (1.f + b.x), v.w * r * (1.f + b.y));
+    }
+}
+
+__global__ void remember_batch(const BatchSlot *slots, const float *streams) {
+    int i = blockIdx.x * 256 + threadIdx.x;
+    int row = blockIdx.y;
+    BatchSlot bs = slots[row];
+    bs.state->previous[bs.position % DraftWidth][i] = streams[size_t(row) * Width + i];
+}
+
 __global__ void probability(const float *logits, const u32 *token, float *partial) {
     int i = blockIdx.x * 256 + threadIdx.x;
     float mass = reduce(token[0] < Vocab ? expf(logits[i] - logits[token[0]]) : 0.f);
@@ -368,6 +420,58 @@ struct Mtp {
         }
         int keep = std::min(n, DraftWidth);
         remember<<<dim3(Width / 256, keep), 256, 0, gpu.stream>>>(work.params, work.streams, n - keep);
+    }
+
+    // 并发异构批次 MTP 状态续写：保持每个会话的 layer 10 KV 与 previous 实时同步，降并发时无缝切回单流 MTP。
+    void extend_batch(Device &gpu, const Work &work, int n, int max_end, bool pair_mode = false) const {
+        rms<<<n, 256, 0, gpu.stream>>>(work.embedding, norm_emb, work.mixed, Hidden, 1);
+        mtp_prior_batch<<<n, 256, 0, gpu.stream>>>(work.batch_slots, work.streams, work.norm, norm_hidden,
+                                                   pair_mode);
+        linear(gpu, fc_emb, work.mixed, work.block, n, work.xp, work.gsum);
+        if (n <= DraftWidth && fc_hidden.pw) {
+            for (int off = 0; off < n; off += 2) {
+                int chunk = std::min(2, n - off);
+                linear(gpu, fc_hidden, work.norm + off * Width, work.draft + off * Width, chunk * 4,
+                       work.xp, work.gsum);
+            }
+        } else {
+            linear(gpu, fc_hidden, work.norm, work.draft, n * 4, work.xp, work.gsum);
+        }
+        mtp_add<<<n * Width / 256, 256, 0, gpu.stream>>>(work.draft, work.block);
+        bool need_mixed = !(layer.full_attn->q.pw && layer.full_attn->k.pw && layer.full_attn->v.pw &&
+                            layer.full_attn->index.pw);
+        bool x_ready = work.mix(gpu, layer.before, work.draft, n, false, need_mixed);
+        layer.full_attn->run_batch(gpu, work.params, work.batch_slots, 10, -1, n, max_end, work.mixed,
+                                   nullptr, work.raw, work.key, work.value, work.qk, work.inner,
+                                   work.scores, work.selected, work.partial, work.xp, work.gsum, x_ready);
+        remember_batch<<<dim3(Width / 256, n), 256, 0, gpu.stream>>>(work.batch_slots, work.streams);
+    }
+
+    // 并发中小批次（B = 2..16）单步并行 MTP 草拟：一次推进所有活跃会话的下一词候选。
+    bool predict_batch_trunk(Device &gpu, const Work &work, Matrix words, int b, int max_end) const {
+        embedding<<<dim3(Hidden / 256, b), 256, 0, gpu.stream>>>(words, work.tokens, work.embedding,
+                                                                 nullptr);
+        rms<<<b, 256, 0, gpu.stream>>>(work.embedding, norm_emb, work.mixed, Hidden, 1);
+        mtp_prior_batch<<<b, 256, 0, gpu.stream>>>(work.batch_slots, nullptr, work.norm, norm_hidden, false);
+        linear(gpu, fc_emb, work.mixed, work.block, b, work.xp, work.gsum);
+        if (b <= DraftWidth && fc_hidden.pw) {
+            for (int off = 0; off < b; off += 2) {
+                int chunk = std::min(2, b - off);
+                linear(gpu, fc_hidden, work.norm + off * Width, work.draft + off * Width, chunk * 4,
+                       work.xp, work.gsum);
+            }
+        } else {
+            linear(gpu, fc_hidden, work.norm, work.draft, b * 4, work.xp, work.gsum);
+        }
+        mtp_add<<<b * Width / 256, 256, 0, gpu.stream>>>(work.draft, work.block);
+        bool need_mixed = !(layer.full_attn->q.pw && layer.full_attn->k.pw && layer.full_attn->v.pw &&
+                            layer.full_attn->index.pw);
+        bool x_ready = work.mix(gpu, layer.before, work.draft, b, true, need_mixed);
+        layer.full_attn->run_batch(gpu, work.params, work.batch_slots, 10, -1, b, max_end, work.mixed,
+                                   work.block, work.raw, work.key, work.value, work.qk, work.inner,
+                                   work.scores, work.selected, work.partial, work.xp, work.gsum, x_ready);
+        work.inject_experts(gpu, work.draft, b, layer.after, layer.moe, false, false);
+        return work.mix(gpu, mixer, work.draft, b, false, b > work.batch_strip);
     }
 
     void predict(Device &gpu, const Work &work, Matrix words, Matrix head, int end, bool recursive,
@@ -568,6 +672,80 @@ struct Network {
                                   : w.mix(gpu, mixer, w.streams + (n - rows) * Width, rows, false, false);
             linear(gpu, head, w.mixed, w.logits, rows, w.xp, w.gsum, head_ready, true);
         }
+    }
+
+    // 并发异构批次主干前向（40 层 + MTP 同步 + 最终 Mixer），由调用方按 L2 热条带完成 lm_head 与提取。
+    bool forward_batch_trunk(Device &gpu, const Work &w, int b, int max_end) const {
+        embedding<<<dim3(Hidden / 256, b), 256, 0, gpu.stream>>>(words, w.tokens, w.embedding, w.streams);
+        int full = 0, gdn = 0;
+        bool deferred_merge = false;
+        for (int i = 0; i < Layers; ++i) {
+            auto &l = layers[i];
+            if (i == 1) {
+                ple.apply_batch(gpu, w.batch_slots, w.ple, b, w.streams, w.mixed, w.raw, w.norm, w.block,
+                                w.extra, w.xp, w.gsum);
+            }
+            bool need_mixed = l.linear_attn
+                                  ? !(l.linear_attn->qkv.pw && l.linear_attn->z.pw &&
+                                      l.linear_attn->a.pw && l.linear_attn->b.pw)
+                                  : !(l.full_attn->q.pw && l.full_attn->k.pw && l.full_attn->v.pw &&
+                                      l.full_attn->index.pw);
+            bool x_ready = deferred_merge ? w.merge_mix(gpu, l.before, w.streams, b, true, need_mixed)
+                                          : w.mix(gpu, l.before, w.streams, b, true, need_mixed);
+            if (l.linear_attn) {
+                l.linear_attn->run_batch(gpu, w.batch_slots, gdn++, b, w.mixed, w.block, w.raw, w.extra,
+                                         w.inner, w.key, w.value, w.xp, w.gsum, x_ready);
+            } else {
+                l.full_attn->run_batch(gpu, w.params, w.batch_slots, full++, 0, b, max_end, w.mixed,
+                                       w.block, w.raw, w.key, w.value, w.qk, w.inner, w.scores, w.selected,
+                                       w.partial, w.xp, w.gsum, x_ready);
+            }
+            bool next_defer =
+                (i >= 1 && b <= DraftWidth && i + 1 < Layers && layers[i + 1].before.fast_ready(true));
+            w.inject_experts(gpu, w.streams, b, l.after, l.moe, false, next_defer);
+            deferred_merge = next_defer;
+        }
+        if (mtp)
+            mtp->extend_batch(gpu, w, b, max_end);
+        return w.mix(gpu, mixer, w.streams, b, false, b > w.batch_strip || !head.pw);
+    }
+
+    // 并发中小批次（B = 2..16）批内 1 步投机验证主干（2*b 行 [anchor, draft]），同时保留接受 anchor 后的 GDN 中间态快照。
+    bool forward_batch_pair_trunk(Device &gpu, const Work &w, int b, int max_end,
+                                  float *backup_after0) const {
+        int n = b * 2;
+        embedding<<<dim3(Hidden / 256, n), 256, 0, gpu.stream>>>(words, w.tokens, w.embedding, w.streams);
+        int full = 0, gdn = 0;
+        bool deferred_merge = false;
+        for (int i = 0; i < Layers; ++i) {
+            auto &l = layers[i];
+            if (i == 1) {
+                ple.apply_batch(gpu, w.batch_slots, w.ple, n, w.streams, w.mixed, w.raw, w.norm, w.block,
+                                w.extra, w.xp, w.gsum);
+            }
+            bool need_mixed = l.linear_attn
+                                  ? !(l.linear_attn->qkv.pw && l.linear_attn->z.pw &&
+                                      l.linear_attn->a.pw && l.linear_attn->b.pw)
+                                  : !(l.full_attn->q.pw && l.full_attn->k.pw && l.full_attn->v.pw &&
+                                      l.full_attn->index.pw);
+            bool x_ready = deferred_merge ? w.merge_mix(gpu, l.before, w.streams, n, true, need_mixed)
+                                          : w.mix(gpu, l.before, w.streams, n, true, need_mixed);
+            if (l.linear_attn) {
+                l.linear_attn->run_batch_pair(gpu, w.batch_slots, gdn++, b, w.mixed, w.block, w.raw, w.extra,
+                                              w.inner, w.key, w.value, backup_after0, w.xp, w.gsum, x_ready);
+            } else {
+                l.full_attn->run_batch(gpu, w.params, w.batch_slots, full++, 0, n, max_end, w.mixed,
+                                       w.block, w.raw, w.key, w.value, w.qk, w.inner, w.scores, w.selected,
+                                       w.partial, w.xp, w.gsum, x_ready);
+            }
+            bool next_defer =
+                (i >= 1 && n <= DraftWidth && i + 1 < Layers && layers[i + 1].before.fast_ready(true));
+            w.inject_experts(gpu, w.streams, n, l.after, l.moe, false, next_defer);
+            deferred_merge = next_defer;
+        }
+        if (mtp)
+            mtp->extend_batch(gpu, w, n, max_end, true);
+        return w.mix(gpu, mixer, w.streams, n, false, n > w.batch_strip || !head.pw);
     }
 
     // 双流并行入图树提交：aux 流执行 KV/压缩/卷积/30 层 L2 Delta 重放，主流并行执行 MTP 缓存续写。

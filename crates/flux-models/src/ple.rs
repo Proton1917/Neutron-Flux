@@ -185,7 +185,7 @@ impl PleLookup {
 pub fn dequantize_row(row: &[u8; ROW_BYTES]) -> [f32; ROW_FEATURES] {
     let coefficient = |offset| f16::from_le_bytes([row[offset], row[offset + 1]]).to_f32();
     let mut output = [0.0; ROW_FEATURES];
-    for (group, elements) in output.chunks_exact_mut(32).enumerate() {
+    for (group, elements) in output.as_chunks_mut::<32>().0.iter_mut().enumerate() {
         let scale = coefficient(64 + 2 * group);
         let minimum = coefficient(72 + 2 * group);
         let packed_offset = (group % 2) * 32;

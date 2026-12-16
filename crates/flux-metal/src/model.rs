@@ -75,6 +75,9 @@ impl Model {
                 Architecture::Qwen4Moe => {
                     Self::Qwen4(Box::new(qwen4::Qwen4::load(root, gpu, options)?))
                 }
+                Architecture::Qwen2 | Architecture::Qwen3 | Architecture::Qwen3Moe => {
+                    bail!("Metal 后端暂未启用 Qwen2/Qwen3，请使用 CUDA 后端运行")
+                }
             };
             ensure!(
                 Memory::pressure_level()? == 1,
@@ -299,6 +302,47 @@ impl Model {
         let linear = accepted_path.iter().enumerate().all(|(i, &node)| node == i);
         ensure!(linear, "Metal 后端暂不支持分支草稿树提交");
         self.commit(session, accepted_path.len())
+    }
+
+    pub fn max_batch(&self) -> usize {
+        1
+    }
+
+    pub fn supports_batched_mtp(&self) -> bool {
+        false
+    }
+
+    pub fn speculate_batch_greedy(
+        &mut self,
+        _sessions: &mut [&mut Session],
+        _anchors: &[u32],
+        _masks: &[[u32; 2]],
+        _allow_two: &[bool],
+    ) -> Result<flux_models::execution::SpecBatchStep> {
+        bail!("Metal 后端暂不启用批内 MTP 投机")
+    }
+
+    /// 预留与 CUDA 后端一致的并发批解码接口，Metal 端当前顺序推进各会话。
+    pub fn forward_batch(
+        &mut self,
+        sessions: &mut [&mut Session],
+        tokens: &[u32],
+        outputs: &[Output],
+    ) -> Result<(Vec<Forward>, f64)> {
+        ensure!(
+            !sessions.is_empty()
+                && tokens.len() == sessions.len()
+                && outputs.len() == sessions.len(),
+            "并发解码批次参数长度不一致"
+        );
+        let mut results = Vec::with_capacity(sessions.len());
+        let mut total_seconds = 0.0;
+        for ((session, &token), &output) in sessions.iter_mut().zip(tokens).zip(outputs) {
+            let out = self.forward(session, &[token], output)?;
+            total_seconds += out.gpu_seconds;
+            results.push(out);
+        }
+        Ok((results, total_seconds))
     }
 
     pub fn trace(&mut self, input: &Path, destination: &Path) -> Result<serde_json::Value> {

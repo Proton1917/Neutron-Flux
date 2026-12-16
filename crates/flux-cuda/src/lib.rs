@@ -1,6 +1,7 @@
 #![cfg(target_os = "linux")]
 
 mod ffi;
+mod standard;
 #[cfg(test)]
 mod tests;
 mod vision;
@@ -71,53 +72,67 @@ impl Gpu {
     }
 }
 
-pub struct Session {
-    handle: *mut c_void,
+pub struct Qwen4Session {
+    pub(crate) handle: *mut c_void,
     tokens: Vec<u32>,
     pending: usize,
     pending_tree: Vec<u32>,
 }
 
-impl Session {
-    pub fn len(&self) -> usize {
+impl Qwen4Session {
+    fn len(&self) -> usize {
         self.tokens.len()
     }
-    pub fn is_empty(&self) -> bool {
-        self.tokens.is_empty()
-    }
-    pub fn private_bytes(&self) -> usize {
+    fn private_bytes(&self) -> usize {
         (unsafe { ffi::nf_private_bytes(self.handle) }) + self.tokens.capacity() * size_of::<u32>()
     }
 }
 
-impl Drop for Session {
+impl Drop for Qwen4Session {
     fn drop(&mut self) {
         unsafe { ffi::nf_free_session(self.handle) }
     }
 }
 
-pub struct Model {
-    handle: *mut c_void,
+pub enum Session {
+    Qwen4(Qwen4Session),
+    Standard(standard::StandardSession),
+}
+
+impl Session {
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Qwen4(s) => s.len(),
+            Self::Standard(s) => s.len(),
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    pub fn private_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(s) => s.private_bytes(),
+            Self::Standard(s) => s.private_bytes(),
+        }
+    }
+}
+
+pub struct Qwen4Model {
+    pub(crate) handle: *mut c_void,
     options: Options,
     storage: PleStore,
     device: Gpu,
-    vision: Option<vision::Vision>,
+    pub(crate) vision: Option<vision::Vision>,
 }
 
-impl Drop for Model {
+impl Drop for Qwen4Model {
     fn drop(&mut self) {
         unsafe { ffi::nf_free_model(self.handle) }
     }
 }
 
-impl Model {
-    pub fn load(root: &Path, options: Options) -> Result<Self> {
-        let info = ModelInfo::open(root)?;
-        ensure!(
-            info.architecture == Architecture::Qwen4Moe,
-            "CUDA 后端需要 Qwen4 MoE 架构"
-        );
-        let mut options = options.resolve(root, &info)?;
+impl Qwen4Model {
+    fn load(root: &Path, mut options: Options) -> Result<Self> {
         ensure!(
             options.decode == DecodeMode::Mtp || options.decode == DecodeMode::Plain,
             "CUDA 后端支持 plain 和内置 MTP"
@@ -127,7 +142,7 @@ impl Model {
             "CUDA 后端使用 mmap PLE 和 BF16 KV"
         );
         // 每批的 QSA 分数矩阵按上下文容量分配。
-        options.chunk_size = options.chunk_size.min(1024);
+        options.chunk_size = options.chunk_size.min(2048);
         let mtp = options.decode == DecodeMode::Mtp;
         let weights = Checkpoint::open(root)?;
         ensure!(weights.mlx(), "CUDA 后端需要 MLX affine 量化权重");
@@ -154,7 +169,7 @@ impl Model {
         Ok(model)
     }
 
-    fn upload(
+    pub(crate) fn upload(
         handle: *mut c_void,
         weights: &Checkpoint,
         mut tensors: Vec<(&str, &flux_models::qwen4::Tensor)>,
@@ -185,10 +200,7 @@ impl Model {
         Ok(())
     }
 
-    pub fn options(&self) -> &Options {
-        &self.options
-    }
-    pub fn info(&self) -> DeviceInfo {
+    fn info(&self) -> DeviceInfo {
         let gpu = self.device.info();
         DeviceInfo {
             name: gpu.name.clone(),
@@ -197,32 +209,23 @@ impl Model {
             allocated_bytes: unsafe { ffi::nf_allocated_bytes() },
         }
     }
-    pub fn ple_stats(&self) -> PleStats {
-        self.storage.stats()
-    }
-    pub fn resident_expert_layers(&self) -> Option<usize> {
-        Some(LAYERS)
-    }
-    pub fn vision_config(&self) -> Option<&VisionConfig> {
-        self.vision.as_ref().map(|v| &v.config)
-    }
-    pub fn draft_width(&self) -> usize {
+
+    fn draft_width(&self) -> usize {
         if self.options.decode == DecodeMode::Mtp {
             8
         } else {
             1
         }
     }
-    pub fn page_tokens(&self) -> usize {
-        unsafe { ffi::nf_page_tokens() }
+
+    fn max_batch(&self) -> usize {
+        self.options.chunk_size.clamp(self.draft_width(), 256)
     }
-    pub fn kv_page_bytes(&self) -> usize {
-        unsafe { ffi::nf_page_bytes(self.handle) }
-    }
-    pub fn new_session(&self) -> Result<Session> {
+
+    fn new_session(&self) -> Result<Qwen4Session> {
         let mut handle = ptr::null_mut();
         ffi::check(unsafe { ffi::nf_session(self.handle, ptr::null(), &mut handle) })?;
-        Ok(Session {
+        Ok(Qwen4Session {
             handle,
             tokens: vec![],
             pending: 0,
@@ -230,14 +233,14 @@ impl Model {
         })
     }
 
-    pub fn fork(&self, source: &Session) -> Result<Session> {
+    fn fork(&self, source: &Qwen4Session) -> Result<Qwen4Session> {
         ensure!(
             source.pending == 0 && source.pending_tree.is_empty(),
             "请先提交验证块"
         );
         let mut handle = ptr::null_mut();
         ffi::check(unsafe { ffi::nf_session(self.handle, source.handle, &mut handle) })?;
-        Ok(Session {
+        Ok(Qwen4Session {
             handle,
             tokens: source.tokens.clone(),
             pending: 0,
@@ -245,32 +248,9 @@ impl Model {
         })
     }
 
-    pub fn prefill(
-        &mut self,
-        state: &mut Session,
-        tokens: &[u32],
-        end: usize,
-        output: Output,
-    ) -> Result<Forward> {
-        ensure!(
-            state.len() < end && end <= tokens.len(),
-            "预填充范围超出提示长度"
-        );
-        self.forward(state, &tokens[state.len()..end], output)
-    }
-
-    pub fn forward(
-        &mut self,
-        state: &mut Session,
-        tokens: &[u32],
-        output: Output,
-    ) -> Result<Forward> {
-        self.run(state, tokens, output, false, None)
-    }
-
     fn run(
         &mut self,
-        state: &mut Session,
+        state: &mut Qwen4Session,
         tokens: &[u32],
         output: Output,
         verify: bool,
@@ -294,7 +274,7 @@ impl Model {
         let rows = match output {
             Output::None => 0,
             Output::Last => 1,
-            Output::TopK { .. } if !verify => 1,
+            Output::TopK { .. } | Output::Greedy(_) if !verify => 1,
             _ => n,
         };
         let mut greedy = vec![];
@@ -322,7 +302,6 @@ impl Model {
         } else {
             ptr::null_mut()
         };
-        // 输入、路由和结果均由 Rust 持有，GPU 工作在本次调用内同步完成。
         ffi::check(unsafe {
             ffi::nf_forward(
                 self.handle,
@@ -358,7 +337,11 @@ impl Model {
         let logits = if rows == 1 && !flat.is_empty() {
             vec![flat]
         } else {
-            flat.chunks_exact(VOCAB).map(<[f32]>::to_vec).collect()
+            flat.as_chunks::<VOCAB>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect()
         };
         Ok(Forward {
             logits,
@@ -371,20 +354,176 @@ impl Model {
         })
     }
 
-    pub fn propose(
+    fn forward_batch(
         &mut self,
-        state: &mut Session,
+        sessions: &mut [&mut Qwen4Session],
+        tokens: &[u32],
+        outputs: &[Output],
+    ) -> Result<(Vec<Forward>, f64)> {
+        let b = sessions.len();
+        ensure!(
+            b > 0 && b <= self.max_batch() && tokens.len() == b && outputs.len() == b,
+            "并发解码批次参数长度不一致或超出容量"
+        );
+        let mut handles = Vec::with_capacity(b);
+        let mut positions = Vec::with_capacity(b);
+        let mut flat_rows = Vec::with_capacity(b * flux_models::ple::ROWS_PER_TOKEN);
+        let mut mask0 = Vec::with_capacity(b);
+        let mut mask1 = Vec::with_capacity(b);
+        let mut topk_k = Vec::with_capacity(b);
+        let mut dense_row_map = Vec::with_capacity(b);
+        let mut dense_count = 0usize;
+        let mut any_greedy = false;
+        let mut any_topk = false;
+
+        for r in 0..b {
+            let s = &sessions[r];
+            let pos = s.len();
+            ensure!(
+                s.pending == 0 && s.pending_tree.is_empty() && pos < self.options.context_length,
+                "会话 {r} 超出上下文上限或仍有未提交的验证块"
+            );
+            handles.push(s.handle);
+            positions.push(pos);
+            let rows = self
+                .storage
+                .lookup
+                .rows(&s.tokens[pos.saturating_sub(2)..], &[tokens[r]])?;
+            flat_rows.extend_from_slice(&rows[0]);
+            match outputs[r] {
+                Output::Greedy(ids) => {
+                    mask0.push(ids[0]);
+                    mask1.push(ids[1]);
+                    topk_k.push(-1);
+                    dense_row_map.push(-1);
+                    any_greedy = true;
+                }
+                Output::TopK { k, mask } => {
+                    ensure!((1..=64).contains(&k), "GPU Top-K 超出范围");
+                    mask0.push(mask[0]);
+                    mask1.push(mask[1]);
+                    topk_k.push(k as i32);
+                    dense_row_map.push(-1);
+                    any_topk = true;
+                }
+                Output::Last | Output::All => {
+                    mask0.push(u32::MAX);
+                    mask1.push(u32::MAX);
+                    topk_k.push(0);
+                    dense_row_map.push(dense_count as i32);
+                    dense_count += 1;
+                }
+                Output::None => {
+                    mask0.push(u32::MAX);
+                    mask1.push(u32::MAX);
+                    topk_k.push(0);
+                    dense_row_map.push(-1);
+                }
+            }
+        }
+
+        let ple = self.storage.read_rows(&flat_rows)?.wait()?;
+        ensure!(ple.len() == b * BYTES_PER_TOKEN, "批量 PLE 返回的行数有误");
+
+        let mut out_greedy = if any_greedy {
+            vec![0u32; b]
+        } else {
+            Vec::new()
+        };
+        let mut out_ranked = if any_topk {
+            vec![RankedToken::default(); b * 64]
+        } else {
+            Vec::new()
+        };
+        let mut out_dense = if dense_count > 0 {
+            vec![0f32; dense_count * VOCAB]
+        } else {
+            Vec::new()
+        };
+        let mut gpu_seconds = 0.;
+
+        ffi::check(unsafe {
+            ffi::nf_forward_batch(
+                self.handle,
+                handles.as_ptr(),
+                positions.as_ptr(),
+                tokens.as_ptr(),
+                ple.as_ptr(),
+                mask0.as_ptr(),
+                mask1.as_ptr(),
+                topk_k.as_ptr(),
+                if out_greedy.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    out_greedy.as_mut_ptr()
+                },
+                if out_ranked.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    out_ranked.as_mut_ptr()
+                },
+                if out_dense.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    out_dense.as_mut_ptr()
+                },
+                dense_row_map.as_ptr(),
+                b,
+                &mut gpu_seconds,
+            )
+        })?;
+
+        let mut results = Vec::with_capacity(b);
+        let share_seconds = gpu_seconds / b as f64;
+        for r in 0..b {
+            sessions[r].tokens.push(tokens[r]);
+            let fwd = match outputs[r] {
+                Output::Greedy(_) => Forward {
+                    logits: Vec::new(),
+                    ranked: Vec::new(),
+                    greedy: vec![out_greedy[r]],
+                    gpu_seconds: share_seconds,
+                },
+                Output::TopK { k, .. } => Forward {
+                    logits: Vec::new(),
+                    ranked: vec![out_ranked[r * 64..r * 64 + k].to_vec()],
+                    greedy: Vec::new(),
+                    gpu_seconds: share_seconds,
+                },
+                Output::Last | Output::All => {
+                    let idx = dense_row_map[r] as usize;
+                    Forward {
+                        logits: vec![out_dense[idx * VOCAB..(idx + 1) * VOCAB].to_vec()],
+                        ranked: Vec::new(),
+                        greedy: Vec::new(),
+                        gpu_seconds: share_seconds,
+                    }
+                }
+                Output::None => Forward {
+                    logits: Vec::new(),
+                    ranked: Vec::new(),
+                    greedy: Vec::new(),
+                    gpu_seconds: share_seconds,
+                },
+            };
+            results.push(fwd);
+        }
+        Ok((results, gpu_seconds))
+    }
+
+    fn propose(
+        &mut self,
+        state: &mut Qwen4Session,
         anchor: u32,
         sampling: &flux_core::Sampling,
         uniforms: &[f32],
-        plan: impl Into<DraftPlan>,
+        plan: DraftPlan,
     ) -> Result<Proposal> {
-        let plan = plan.into();
         ensure!(
             plan.depth > 0
                 && plan.depth < self.draft_width()
                 && plan.depth <= uniforms.len()
-                && !state.is_empty()
+                && !state.tokens.is_empty()
                 && state.pending == 0
                 && state.pending_tree.is_empty()
                 && state.len() + plan.depth <= self.options.context_length
@@ -451,9 +590,9 @@ impl Model {
         })
     }
 
-    pub fn verify_tree(
+    fn verify_tree(
         &mut self,
-        state: &mut Session,
+        state: &mut Qwen4Session,
         tokens: &[u32],
         parents: &[u8],
         output: Output,
@@ -530,7 +669,11 @@ impl Model {
         let logits = if flat.is_empty() {
             vec![]
         } else {
-            flat.chunks_exact(VOCAB).map(<[f32]>::to_vec).collect()
+            flat.as_chunks::<VOCAB>()
+                .0
+                .iter()
+                .map(|row| row.to_vec())
+                .collect()
         };
         Ok(Forward {
             logits,
@@ -543,7 +686,7 @@ impl Model {
         })
     }
 
-    pub fn commit_tree(&mut self, state: &mut Session, accepted_path: &[usize]) -> Result<f64> {
+    fn commit_tree(&mut self, state: &mut Qwen4Session, accepted_path: &[usize]) -> Result<f64> {
         ensure!(
             !state.pending_tree.is_empty()
                 && !accepted_path.is_empty()
@@ -575,9 +718,9 @@ impl Model {
         Ok(seconds)
     }
 
-    pub fn verify(
+    fn verify(
         &mut self,
-        state: &mut Session,
+        state: &mut Qwen4Session,
         tokens: &[u32],
         output: Output,
     ) -> Result<Forward> {
@@ -598,14 +741,13 @@ impl Model {
         )
     }
 
-    pub fn commit(&mut self, state: &mut Session, accepted: usize) -> Result<f64> {
+    fn commit(&mut self, state: &mut Qwen4Session, accepted: usize) -> Result<f64> {
         ensure!(
             (1..=state.pending).contains(&accepted),
             "接受长度超出验证块"
         );
         let mut seconds = 0.;
         if accepted < state.pending {
-            // 整块接受时，state->recurrent 已为最终状态（零提交开销）；部分接受时从单份初态备份 L2 重放。
             ffi::check(unsafe {
                 ffi::nf_commit(self.handle, state.handle, accepted, &mut seconds)
             })?;
@@ -615,5 +757,386 @@ impl Model {
         }
         state.pending = 0;
         Ok(seconds)
+    }
+}
+
+pub enum Model {
+    Qwen4(Box<Qwen4Model>),
+    Standard(Box<standard::StandardModel>),
+}
+
+impl Model {
+    pub fn load(root: &Path, options: Options) -> Result<Self> {
+        let info = ModelInfo::open(root)?;
+        let options = options.resolve(root, &info)?;
+        match info.architecture {
+            Architecture::Qwen4Moe => Ok(Self::Qwen4(Box::new(Qwen4Model::load(root, options)?))),
+            Architecture::Llama
+            | Architecture::Qwen2
+            | Architecture::Qwen3
+            | Architecture::Qwen3Moe => Ok(Self::Standard(Box::new(
+                standard::StandardModel::load(root, options)?,
+            ))),
+        }
+    }
+
+    pub fn options(&self) -> &Options {
+        match self {
+            Self::Qwen4(m) => &m.options,
+            Self::Standard(m) => m.options(),
+        }
+    }
+
+    pub fn info(&self) -> DeviceInfo {
+        match self {
+            Self::Qwen4(m) => m.info(),
+            Self::Standard(m) => m.info(),
+        }
+    }
+
+    pub fn ple_stats(&self) -> PleStats {
+        match self {
+            Self::Qwen4(m) => m.storage.stats(),
+            Self::Standard(_) => PleStats::default(),
+        }
+    }
+
+    pub fn resident_expert_layers(&self) -> Option<usize> {
+        match self {
+            Self::Qwen4(_) => Some(LAYERS),
+            Self::Standard(_) => None,
+        }
+    }
+
+    pub fn vision_config(&self) -> Option<&VisionConfig> {
+        match self {
+            Self::Qwen4(m) => m.vision.as_ref().map(|v| &v.config),
+            Self::Standard(_) => None,
+        }
+    }
+
+    pub fn draft_width(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.draft_width(),
+            Self::Standard(_) => 1,
+        }
+    }
+
+    pub fn max_batch(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => m.max_batch(),
+            Self::Standard(m) => m.max_batch(),
+        }
+    }
+
+    pub fn supports_batched_mtp(&self) -> bool {
+        matches!(self, Self::Qwen4(m) if m.draft_width() > 1)
+    }
+
+    /// 中小并发（B = 2..16）批内 1 步无损贪心 MTP 投机解码：单次并行草拟 + 并行双词验证 + 零重放提交。
+    pub fn speculate_batch_greedy(
+        &mut self,
+        sessions: &mut [&mut Session],
+        anchors: &[u32],
+        masks: &[[u32; 2]],
+        allow_two: &[bool],
+    ) -> Result<flux_models::execution::SpecBatchStep> {
+        let Self::Qwen4(m) = self else {
+            bail!("当前架构不支持批内 MTP 投机解码");
+        };
+        let b = sessions.len();
+        ensure!(
+            b > 0
+                && b <= 16
+                && m.draft_width() > 1
+                && anchors.len() == b
+                && masks.len() == b
+                && allow_two.len() == b,
+            "批内 MTP 参数超出范围"
+        );
+        let mut q_sessions = Vec::with_capacity(b);
+        for s in sessions.iter_mut() {
+            match s {
+                Session::Qwen4(qs) => q_sessions.push(qs),
+                _ => bail!("批内 MTP 会话架构不匹配"),
+            }
+        }
+        let mut handles = Vec::with_capacity(b);
+        let mut positions = Vec::with_capacity(b);
+        let mut mask0 = Vec::with_capacity(b);
+        let mut mask1 = Vec::with_capacity(b);
+        for r in 0..b {
+            let s = &q_sessions[r];
+            let pos = s.len();
+            ensure!(
+                pos > 0
+                    && s.pending == 0
+                    && s.pending_tree.is_empty()
+                    && pos + 2 <= m.options.context_length,
+                "会话 {r} 状态不满足批内 MTP 投机条件"
+            );
+            handles.push(s.handle);
+            positions.push(pos);
+            mask0.push(masks[r][0]);
+            mask1.push(masks[r][1]);
+        }
+
+        let mut drafts = vec![0u32; b];
+        let mut draft_secs = 0.0;
+        ffi::check(unsafe {
+            ffi::nf_propose_batch_one(
+                m.handle,
+                handles.as_ptr(),
+                positions.as_ptr(),
+                anchors.as_ptr(),
+                mask0.as_ptr(),
+                mask1.as_ptr(),
+                drafts.as_mut_ptr(),
+                b,
+                &mut draft_secs,
+            )
+        })?;
+
+        let mut pair_tokens = Vec::with_capacity(b * 2);
+        let mut flat_rows = Vec::with_capacity(b * 2 * flux_models::ple::ROWS_PER_TOKEN);
+        for r in 0..b {
+            let s = &q_sessions[r];
+            let pos = positions[r];
+            let pair = [anchors[r], drafts[r]];
+            pair_tokens.extend_from_slice(&pair);
+            let rows = m
+                .storage
+                .lookup
+                .rows(&s.tokens[pos.saturating_sub(2)..], &pair)?;
+            flat_rows.extend_from_slice(&rows[0]);
+            flat_rows.extend_from_slice(&rows[1]);
+        }
+        let ple = m.storage.read_rows(&flat_rows)?.wait()?;
+        ensure!(
+            ple.len() == b * 2 * BYTES_PER_TOKEN,
+            "批内投机 PLE 行数有误"
+        );
+
+        let mut greedy = vec![0u32; b * 2];
+        let mut verify_secs = 0.0;
+        ffi::check(unsafe {
+            ffi::nf_verify_batch_pair(
+                m.handle,
+                handles.as_ptr(),
+                positions.as_ptr(),
+                pair_tokens.as_ptr(),
+                ple.as_ptr(),
+                mask0.as_ptr(),
+                mask1.as_ptr(),
+                greedy.as_mut_ptr(),
+                b,
+                &mut verify_secs,
+            )
+        })?;
+
+        let mut accepted = Vec::with_capacity(b);
+        for r in 0..b {
+            let w0 = greedy[r * 2];
+            if allow_two[r] && w0 == drafts[r] {
+                accepted.push(2i32);
+            } else {
+                accepted.push(1i32);
+            }
+        }
+        let mut commit_secs = 0.0;
+        ffi::check(unsafe {
+            ffi::nf_commit_batch_pair(
+                m.handle,
+                handles.as_ptr(),
+                accepted.as_ptr(),
+                b,
+                &mut commit_secs,
+            )
+        })?;
+
+        let total_secs = draft_secs + verify_secs + commit_secs;
+        let share = total_secs / b as f64;
+        let mut out = Vec::with_capacity(b);
+        for r in 0..b {
+            q_sessions[r].tokens.push(anchors[r]);
+            if accepted[r] == 2 {
+                q_sessions[r].tokens.push(drafts[r]);
+                out.push((
+                    Some(drafts[r]),
+                    Forward {
+                        logits: Vec::new(),
+                        ranked: Vec::new(),
+                        greedy: vec![greedy[r * 2 + 1]],
+                        gpu_seconds: share,
+                    },
+                ));
+            } else {
+                out.push((
+                    None,
+                    Forward {
+                        logits: Vec::new(),
+                        ranked: Vec::new(),
+                        greedy: vec![greedy[r * 2]],
+                        gpu_seconds: share,
+                    },
+                ));
+            }
+        }
+        Ok((out, total_secs))
+    }
+
+    pub fn page_tokens(&self) -> usize {
+        match self {
+            Self::Qwen4(_) => unsafe { ffi::nf_page_tokens() },
+            Self::Standard(m) => m.page_tokens(),
+        }
+    }
+
+    pub fn kv_page_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => unsafe { ffi::nf_page_bytes(m.handle) },
+            Self::Standard(m) => m.kv_page_bytes(),
+        }
+    }
+
+    pub fn new_session(&self) -> Result<Session> {
+        match self {
+            Self::Qwen4(m) => Ok(Session::Qwen4(m.new_session()?)),
+            Self::Standard(m) => Ok(Session::Standard(m.new_session()?)),
+        }
+    }
+
+    pub fn fork(&self, source: &Session) -> Result<Session> {
+        match (self, source) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => Ok(Session::Qwen4(m.fork(s)?)),
+            (Self::Standard(m), Session::Standard(s)) => Ok(Session::Standard(m.fork(s)?)),
+            _ => bail!("会话与模型架构不一致"),
+        }
+    }
+
+    pub fn prefill(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        end: usize,
+        output: Output,
+    ) -> Result<Forward> {
+        ensure!(
+            state.len() < end && end <= tokens.len(),
+            "预填充范围超出提示长度"
+        );
+        self.forward(state, &tokens[state.len()..end], output)
+    }
+
+    pub fn forward(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        output: Output,
+    ) -> Result<Forward> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.run(s, tokens, output, false, None),
+            (Self::Standard(m), Session::Standard(s)) => m.forward(s, tokens, output),
+            _ => bail!("会话与模型架构不一致"),
+        }
+    }
+
+    pub fn forward_batch(
+        &mut self,
+        sessions: &mut [&mut Session],
+        tokens: &[u32],
+        outputs: &[Output],
+    ) -> Result<(Vec<Forward>, f64)> {
+        match self {
+            Self::Qwen4(m) => {
+                let mut q_sessions = Vec::with_capacity(sessions.len());
+                for s in sessions.iter_mut() {
+                    match s {
+                        Session::Qwen4(qs) => q_sessions.push(qs),
+                        _ => bail!("并发批次包含架构不匹配的会话"),
+                    }
+                }
+                m.forward_batch(&mut q_sessions, tokens, outputs)
+            }
+            Self::Standard(m) => {
+                let mut s_sessions = Vec::with_capacity(sessions.len());
+                for s in sessions.iter_mut() {
+                    match s {
+                        Session::Standard(ss) => s_sessions.push(ss),
+                        _ => bail!("并发批次包含架构不匹配的会话"),
+                    }
+                }
+                m.forward_batch(&mut s_sessions, tokens, outputs)
+            }
+        }
+    }
+
+    pub fn propose(
+        &mut self,
+        state: &mut Session,
+        anchor: u32,
+        sampling: &flux_core::Sampling,
+        uniforms: &[f32],
+        plan: impl Into<DraftPlan>,
+    ) -> Result<Proposal> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => {
+                m.propose(s, anchor, sampling, uniforms, plan.into())
+            }
+            _ => bail!("当前架构没有内置 MTP 草稿预测头"),
+        }
+    }
+
+    pub fn verify_tree(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        parents: &[u8],
+        output: Output,
+    ) -> Result<Forward> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.verify_tree(s, tokens, parents, output),
+            _ => bail!("当前架构不支持草稿树验证"),
+        }
+    }
+
+    pub fn commit_tree(&mut self, state: &mut Session, accepted_path: &[usize]) -> Result<f64> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.commit_tree(s, accepted_path),
+            _ => bail!("当前架构不支持草稿树提交"),
+        }
+    }
+
+    pub fn verify(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        output: Output,
+    ) -> Result<Forward> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.verify(s, tokens, output),
+            _ => bail!("当前架构不支持推测验证"),
+        }
+    }
+
+    pub fn commit(&mut self, state: &mut Session, accepted: usize) -> Result<f64> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.commit(s, accepted),
+            _ => bail!("当前架构不支持推测提交"),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn run_with_routes(
+        &mut self,
+        state: &mut Session,
+        tokens: &[u32],
+        output: Output,
+        routes: &mut [u32],
+    ) -> Result<Forward> {
+        match (self, state) {
+            (Self::Qwen4(m), Session::Qwen4(s)) => m.run(s, tokens, output, false, Some(routes)),
+            _ => bail!("路由跟踪仅用于 Qwen4 MoE"),
+        }
     }
 }

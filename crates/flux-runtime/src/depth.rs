@@ -189,8 +189,13 @@ impl Adaptive {
         let accepted = committed - 1;
         self.costs[depth].record(elapsed, self.cycles);
         // 首次拒绝后的候选缺少独立标签，跳过这些位置。
-        for i in 0..depth.min(accepted + 1) {
-            self.chances[i][usize::from(self.after_full)].update(i < accepted);
+        for (i, slot) in self
+            .chances
+            .iter_mut()
+            .enumerate()
+            .take(depth.min(accepted + 1))
+        {
+            slot[usize::from(self.after_full)].update(i < accepted);
         }
         self.after_full = depth > 0 && accepted == depth;
     }

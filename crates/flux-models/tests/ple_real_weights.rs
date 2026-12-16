@@ -108,9 +108,9 @@ fn ple_reads_original_rows_and_preserves_ngram_order() -> Result<()> {
     let expected_rows = WEIGHT_ROWS.map(|(row, _, _)| row);
     let packed = store.read_rows(&expected_rows)?.wait()?;
     assert_eq!(packed, mmap.read_rows(&expected_rows)?.wait()?);
-    for (data, (row, prefix, values)) in packed.chunks_exact(ROW_BYTES).zip(WEIGHT_ROWS) {
+    for (data, (row, prefix, values)) in packed.as_chunks::<ROW_BYTES>().0.iter().zip(WEIGHT_ROWS) {
         assert_eq!(data[..prefix.len()], prefix, "packed PLE row {row}");
-        let output = dequantize_row(data.try_into()?);
+        let output = dequantize_row(data);
         let actual = LANES.map(|lane| bf16::from_f32(output[lane]).to_bits());
         assert_eq!(actual, values, "BF16 PLE row {row}");
     }

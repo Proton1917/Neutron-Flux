@@ -13,9 +13,15 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Metrics, cache::PrefixCache, decode, output};
+use crate::{Metrics, batch::Batcher, cache::PrefixCache, decode, output};
 
+#[cfg(target_os = "linux")]
+const REQUEST_LIMIT: usize = 512;
+#[cfg(target_os = "linux")]
+const ACTIVE_LIMIT: usize = 256;
+#[cfg(not(target_os = "linux"))]
 const REQUEST_LIMIT: usize = 32;
+#[cfg(not(target_os = "linux"))]
 const ACTIVE_LIMIT: usize = 4;
 const EVENT_BUFFER: usize = 32;
 
@@ -190,7 +196,8 @@ impl Drop for Runtime {
 }
 
 struct Worker {
-    model: RefCell<Model>,
+    model: Rc<RefCell<Model>>,
+    batcher: Batcher,
     tokenizer: Arc<Tokenizer>,
     options: Options,
     cache: PrefixCache,
@@ -201,14 +208,15 @@ impl Worker {
     fn load(root: &Path, options: Options) -> Result<(Self, tokio::runtime::Runtime)> {
         let scheduler = tokio::runtime::Builder::new_current_thread()
             .enable_time()
-            .max_blocking_threads(ACTIVE_LIMIT)
+            .max_blocking_threads(ACTIVE_LIMIT.min(16))
             .build()?;
         let tokenizer = Arc::new(Tokenizer::open(root)?);
         let model = Model::load(root, options)?;
         let options = model.options().clone();
         let cache = PrefixCache::new(&model, &options);
         let worker = Self {
-            model: RefCell::new(model),
+            model: Rc::new(RefCell::new(model)),
+            batcher: Batcher::new(),
             tokenizer,
             options,
             cache,
@@ -295,6 +303,7 @@ impl Worker {
             .cache
             .prefill(
                 &self.model,
+                &self.batcher,
                 job,
                 prompt,
                 self.tokenizer.message_start_id(),
@@ -305,6 +314,7 @@ impl Worker {
             job,
             &self.tokenizer,
             &self.model,
+            &self.batcher,
             &self.options,
             active,
             metrics,

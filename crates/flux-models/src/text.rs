@@ -25,14 +25,19 @@ pub struct Template {
 
 impl Template {
     fn open(root: &Path, info: &ModelInfo) -> Result<Self> {
+        if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
+            return Self::open_gguf(&gguf_path, info);
+        }
         let config: Value = serde_json::from_slice(&fs::read(root.join("tokenizer_config.json"))?)?;
-        let template = config["chat_template"]
-            .as_str()
-            .context("需要 tokenizer_config.json 中的文本对话模板")?;
+        let template = match config["chat_template"].as_str() {
+            Some(t) => t.to_owned(),
+            None => fs::read_to_string(root.join("chat_template.jinja"))
+                .context("需要 tokenizer_config.json 中的 chat_template 或 chat_template.jinja")?,
+        };
         let mut chat = Environment::new();
         chat.set_trim_blocks(true);
         chat.set_lstrip_blocks(true);
-        chat.add_template_owned("chat", template.to_owned())?;
+        chat.add_template_owned("chat", template)?;
         let mut encoder = HuggingFace::from_file(root.join("tokenizer.json"))
             .map_err(anyhow::Error::from_boxed)?;
         encoder.with_padding(None);
@@ -70,6 +75,54 @@ impl Template {
             config,
             stops,
             vocabulary: vocab,
+        })
+    }
+
+    fn open_gguf(gguf_path: &Path, info: &ModelInfo) -> Result<Self> {
+        let gguf = crate::gguf::GgufFile::open(gguf_path)?;
+        let parent = gguf_path.parent().unwrap_or_else(|| Path::new("."));
+        let encoder = if parent.join("tokenizer.json").is_file() {
+            let mut enc = HuggingFace::from_file(parent.join("tokenizer.json"))
+                .map_err(anyhow::Error::from_boxed)?;
+            enc.with_padding(None);
+            enc.with_truncation(None)
+                .map_err(anyhow::Error::from_boxed)?;
+            enc
+        } else {
+            let tokens = gguf
+                .vocab_tokens()
+                .context("GGUF 缺少 tokenizer.ggml.tokens 且同目录无 tokenizer.json")?;
+            let vocab: tokenizers::models::bpe::Vocab = tokens
+                .into_iter()
+                .enumerate()
+                .map(|(i, tok)| (tok, i as u32))
+                .collect();
+            let merges = gguf.bpe_merges();
+            let bpe = tokenizers::models::bpe::BPE::builder()
+                .vocab_and_merges(vocab, merges)
+                .build()
+                .map_err(anyhow::Error::from_boxed)?;
+            let mut enc = HuggingFace::new(bpe);
+            let byte_level =
+                tokenizers::pre_tokenizers::byte_level::ByteLevel::new(false, true, false);
+            enc.with_pre_tokenizer(Some(byte_level));
+            enc.with_decoder(Some(tokenizers::decoders::byte_level::ByteLevel::default()));
+            enc
+        };
+        let default_template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+        let template = gguf.chat_template().unwrap_or(default_template).to_owned();
+        let mut chat = Environment::new();
+        chat.set_trim_blocks(true);
+        chat.set_lstrip_blocks(true);
+        chat.add_template_owned("chat", template)?;
+        let eos = gguf.eos_token_id();
+        Ok(Self {
+            encoder,
+            ordinary: OnceLock::new(),
+            chat,
+            config: Value::Null,
+            stops: vec![eos],
+            vocabulary: info.text.vocab_size,
         })
     }
 
@@ -136,6 +189,7 @@ impl Template {
         };
         let prompt = self.chat.get_template("chat")?.render(context! {
             messages=>chat, add_generation_prompt=>options.add_generation_prompt,
+            enable_thinking=>options.enable_thinking.unwrap_or(false),
             bos_token=>special("bos_token"), eos_token=>special("eos_token")
         })?;
         self.encode(&prompt, false)
@@ -154,7 +208,10 @@ impl Tokenizer {
         let info = ModelInfo::open(root)?;
         Ok(match info.architecture {
             Architecture::Qwen4Moe => Self::Qwen4(Box::new(native::Tokenizer::open(root)?)),
-            Architecture::Llama => Self::Template(Box::new(Template::open(root, &info)?)),
+            Architecture::Llama
+            | Architecture::Qwen2
+            | Architecture::Qwen3
+            | Architecture::Qwen3Moe => Self::Template(Box::new(Template::open(root, &info)?)),
         })
     }
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {

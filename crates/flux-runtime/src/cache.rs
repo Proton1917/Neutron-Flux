@@ -1,45 +1,50 @@
 use std::cell::{Cell, RefCell};
-use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
 use crate::backend::{Memory, Model, Options, Output, Session};
+use crate::radix::RadixTree;
 use anyhow::{Context, Result};
 use flux_models::vision::{EncodedPrompt, Image};
 use tokio::sync::{Mutex, Notify};
 
+use crate::batch::Batcher;
 use crate::{Job, Metrics};
 
-const SNAPSHOTS: usize = 3;
+#[cfg(target_os = "linux")]
+const SNAPSHOTS: usize = 64;
+#[cfg(not(target_os = "linux"))]
+const SNAPSHOTS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) enum Scores {
     Dense(Vec<f32>),
     Ranked(Output, Vec<flux_models::execution::RankedToken>),
+    Greedy(u32),
 }
 
 struct Snapshot {
-    tokens: Vec<u32>,
     images: Rc<[Image]>,
     session: Session,
     logits: Scores,
 }
 
 impl Snapshot {
-    fn matches(&self, prompt: &Prompt, expected: Output) -> bool {
+    fn matches(&self, matched_len: usize, prompt: &Prompt, expected: Output) -> bool {
         // 继续追加时复用 KV。复用完整提示的末行时，候选数与屏蔽项也要匹配。
-        if self.tokens.len() == prompt.tokens.len()
-            && matches!(self.logits, Scores::Ranked(head, _) if head != expected)
-        {
-            return false;
+        if matched_len == prompt.tokens.len() {
+            match &self.logits {
+                Scores::Ranked(head, _) if *head != expected => return false,
+                Scores::Greedy(_) => return false,
+                _ => {}
+            }
         }
         // 占位符只能表明图像 token 的数量。比较快照内每张图片的位置和像素，允许在其后追加图片。
-        prompt.tokens.starts_with(&self.tokens)
-            && prompt.images.starts_with(&self.images)
+        prompt.images.starts_with(&self.images)
             && prompt
                 .images
                 .get(self.images.len())
-                .is_none_or(|next| next.start >= self.tokens.len())
+                .is_none_or(|next| next.start >= matched_len)
     }
 }
 
@@ -63,7 +68,7 @@ impl Prompt {
 }
 
 pub(crate) struct PrefixCache {
-    snapshots: Mutex<VecDeque<Snapshot>>,
+    snapshots: Mutex<RadixTree<Snapshot>>,
     pending: RefCell<Vec<Weak<Prompt>>>,
     chunk: usize,
     page_tokens: usize,
@@ -75,7 +80,7 @@ pub(crate) struct PrefixCache {
 }
 
 pub(crate) struct Active<'a> {
-    pub(crate) session: Session,
+    pub(crate) session: Option<Session>,
     pub(crate) logits: Scores,
     pub(crate) cached: usize,
     reservation: usize,
@@ -83,6 +88,22 @@ pub(crate) struct Active<'a> {
 }
 
 impl Active<'_> {
+    pub(crate) fn session(&self) -> &Session {
+        self.session.as_ref().expect("会话由当前解码任务持有")
+    }
+
+    pub(crate) fn session_mut(&mut self) -> &mut Session {
+        self.session.as_mut().expect("会话由当前解码任务持有")
+    }
+
+    fn shrink_reservation(&mut self, next: usize) {
+        if next < self.reservation {
+            let delta = self.reservation - next;
+            self.reservation = next;
+            self.owner.reserved.update(|bytes| bytes - delta);
+            self.owner.released.notify_waiters();
+        }
+    }
     #[cfg(target_os = "macos")]
     pub(crate) async fn relieve_pressure(&self, model: &RefCell<Model>, job: &Job) -> Result<()> {
         self.owner.relieve_pressure(model, job).await
@@ -122,7 +143,7 @@ impl PrefixCache {
     pub(crate) fn new(model: &Model, options: &Options) -> Self {
         let info = model.info();
         Self {
-            snapshots: Mutex::new(VecDeque::new()),
+            snapshots: Mutex::new(RadixTree::new()),
             pending: RefCell::new(Vec::new()),
             chunk: options.chunk_size,
             page_tokens: model.page_tokens(),
@@ -255,7 +276,8 @@ impl PrefixCache {
 
     pub(crate) async fn prefill(
         &self,
-        model: &RefCell<Model>,
+        model: &Rc<RefCell<Model>>,
+        batcher: &Batcher,
         job: &Job,
         input: EncodedPrompt,
         message_start: Option<u32>,
@@ -265,21 +287,16 @@ impl PrefixCache {
         // 持锁至完整快照发布。解码在锁外执行，各路线独立持有递归与卷积状态。
         let mut cache = self.snapshots.lock().await;
         let tokens = &prompt.tokens;
-        let hit = if job.cache {
+        let cached = if job.cache {
             cache
-                .iter()
-                .enumerate()
-                .filter(|(_, snapshot)| snapshot.matches(&prompt, job.head))
-                .max_by_key(|(_, snapshot)| snapshot.tokens.len())
-                .map(|(index, _)| index)
+                .find_longest_matching(tokens, |depth, snapshot| {
+                    depth > 0 && snapshot.matches(depth, &prompt, job.head)
+                })
+                .unwrap_or(0)
         } else {
-            None
+            0
         };
-        if let Some(index) = hit {
-            let snapshot = cache.remove(index).unwrap();
-            cache.push_back(snapshot);
-        }
-        let cached = hit.map_or(0, |_| cache.back().unwrap().tokens.len());
+        let protected = (cached > 0).then(|| &tokens[..cached]);
         // 省略输出上限时默认按 65536 上限生成，但 KV 页按需分配，准入先预留 8192 token 避免挤压前缀缓存。
         let planned_output = if job.request.clamp_max_tokens {
             job.request.max_tokens.min(8192)
@@ -287,19 +304,19 @@ impl PrefixCache {
             job.request.max_tokens
         };
         let total_pages = (tokens.len() + planned_output).div_ceil(self.page_tokens);
-        // 尾页发生写时复制，完整共享页已经计入 Metal 的实际分配量。
+        // 尾页发生写时复制，完整共享页已经计入设备的实际分配量。
         let pages = total_pages - cached / self.page_tokens;
         // 服务空闲时 Metal 可以暂时归还映射页。下一批会重新固定这些页，
         // 不能把此时的空闲读数全部留给两份互不相关的长文。
         if cached == 0 {
-            cache.retain(|s| {
-                s.tokens.len().div_ceil(self.page_tokens) + pages <= self.context_pages
-            });
+            let page_tokens = self.page_tokens;
+            let context_pages = self.context_pages;
+            cache.retain_with(|depth, _| depth.div_ceil(page_tokens) + pages <= context_pages);
         }
         let mut active = loop {
             job.check()?;
             let start = Instant::now();
-            let (session, logits) = match cache.back().filter(|_| cached != 0) {
+            let (session, logits) = match protected.and_then(|key| cache.get(key)) {
                 Some(snapshot) => (
                     model.borrow().fork(&snapshot.session)?,
                     snapshot.logits.clone(),
@@ -309,15 +326,14 @@ impl PrefixCache {
             let additional = self.reserved.get() + pages * self.page_bytes;
             #[cfg(target_os = "macos")]
             if Memory::pressure_level()? != 1 {
-                let keep = cached != 0;
-                while cache.len() > usize::from(keep) {
-                    cache.pop_front();
-                }
+                while cache.len() > usize::from(cached != 0) && cache.evict_lru(protected) {}
                 Self::wait_pressure_green(model, job).await?;
             }
             let mut available = self.available(model)?;
-            while cache.len() > usize::from(cached != 0) && available < additional {
-                cache.pop_front();
+            while cache.len() > usize::from(cached != 0)
+                && available < additional
+                && cache.evict_lru(protected)
+            {
                 available = self.available(model)?;
             }
             if self.reserved.get() == 0 && available < additional {
@@ -328,7 +344,7 @@ impl PrefixCache {
                 let reservation = (total_pages - tokens.len() / self.page_tokens) * self.page_bytes;
                 self.reserved.update(|bytes| bytes + reservation);
                 break Active {
-                    session,
+                    session: Some(session),
                     logits,
                     cached,
                     reservation,
@@ -345,13 +361,58 @@ impl PrefixCache {
             self.released.notified().await;
         };
 
-        if prompt
+        let has_pending_images = prompt
             .images
             .last()
-            .is_some_and(|image| image.end() > cached)
-        {
+            .is_some_and(|image| image.end() > cached);
+        let tail_len = tokens.len() - cached;
+        let max_batch = model.borrow().max_batch();
+        if !has_pending_images && cached > 0 && tail_len == 1 && max_batch > 1 {
+            // 命中 Radix 前缀且仅剩 1 个差异尾词：立刻释放前缀锁并通过 Batcher 与同伴合并单步推进，
+            // 消除高并发突发时的串行持锁前向与无效快照拷贝。
+            drop(cache);
+            let future_decode_pages =
+                total_pages.saturating_sub(tokens.len().div_ceil(self.page_tokens));
+            active.shrink_reservation(future_decode_pages * self.page_bytes);
+            let outcome = batcher
+                .step(model, &mut active.session, tokens[cached], job.head, false)
+                .await?;
+            metrics.gpu_seconds += outcome.forward.gpu_seconds;
+            job.check()?;
+            active.logits = match job.head {
+                Output::Greedy(_) => Scores::Greedy(
+                    *outcome
+                        .forward
+                        .greedy
+                        .first()
+                        .context("批尾词预填充缺少贪心结果")?,
+                ),
+                Output::TopK { .. } => Scores::Ranked(
+                    job.head,
+                    outcome
+                        .forward
+                        .ranked
+                        .into_iter()
+                        .next()
+                        .context("批尾词预填充缺少 Top-K")?,
+                ),
+                _ => Scores::Dense(
+                    outcome
+                        .forward
+                        .logits
+                        .into_iter()
+                        .next()
+                        .context("批尾词预填充缺少末行 logits")?,
+                ),
+            };
+            metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
+            metrics.prefill_gpu_seconds = metrics.gpu_seconds;
+            return Ok(active);
+        }
+
+        if has_pending_images {
             model.borrow_mut().prepare_images(
-                &mut active.session,
+                active.session_mut(),
                 &prompt.images,
                 job.cache,
                 &|| job.check(),
@@ -370,8 +431,7 @@ impl PrefixCache {
                 Self::wait_pressure_green(model, job).await?;
             }
             let mut available = self.available(model)?;
-            while !cache.is_empty() && available < remaining {
-                cache.pop_front();
+            while !cache.is_empty() && available < remaining && cache.evict_lru(None) {
                 available = self.available(model)?;
             }
             #[cfg(target_os = "macos")]
@@ -417,7 +477,7 @@ impl PrefixCache {
             };
             let result = model
                 .borrow_mut()
-                .prefill(&mut active.session, tokens, end, output)?;
+                .prefill(active.session_mut(), tokens, end, output)?;
             metrics.gpu_seconds += result.gpu_seconds;
             offset = end;
             job.check()?;
@@ -439,23 +499,23 @@ impl PrefixCache {
                             .context("预填充缺少末行 logits")?,
                     ),
                 };
-                if job.cache {
+                if job.cache && (branch || cached == 0 || offset - cached > 1) {
                     let future = (tokens.len() / self.page_tokens - offset / self.page_tokens)
                         * self.page_bytes;
                     let model = model.borrow();
-                    if cache.len() == SNAPSHOTS {
-                        cache.pop_front();
-                    }
-                    let needed = active.session.private_bytes() + future + self.reserved.get();
+                    while cache.len() >= SNAPSHOTS && cache.evict_lru(None) {}
+                    let needed = active.session().private_bytes() + future + self.reserved.get();
                     if model.info().allocated_bytes + needed <= self.limit
                         && needed <= Memory::read()?.headroom()
                     {
-                        cache.push_back(Snapshot {
-                            tokens: tokens[..offset].to_vec(),
-                            images: prompt.images.clone(),
-                            session: model.fork(&active.session)?,
-                            logits: active.logits.clone(),
-                        });
+                        cache.insert(
+                            &tokens[..offset],
+                            Snapshot {
+                                images: prompt.images.clone(),
+                                session: model.fork(active.session())?,
+                                logits: active.logits.clone(),
+                            },
+                        );
                     }
                 }
             }
@@ -471,6 +531,10 @@ impl PrefixCache {
                     .balance_memory(available, self.reserved.get(), true)?;
             }
         }
+        // 预填充页已落盘到显存，仅保留后续解码可能新增的 KV 页预留，释放大并发下的重复扣减。
+        let future_decode_pages =
+            total_pages.saturating_sub(tokens.len().div_ceil(self.page_tokens));
+        active.shrink_reservation(future_decode_pages * self.page_bytes);
         metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
         metrics.prefill_gpu_seconds = metrics.gpu_seconds;
         Ok(active)

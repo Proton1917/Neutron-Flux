@@ -320,7 +320,7 @@ impl AttentionState {
             if count > SPLIT_ROWS {
                 let (score, value) = match self.format {
                     KvFormat::Bf16 => ("sparse_score_bf16", "sparse_value_bf16"),
-                    KvFormat::Int8 => ("sparse_score_int8", "sparse_value_int8"),
+                    KvFormat::Int8 | KvFormat::Fp8 => ("sparse_score_int8", "sparse_value_int8"),
                 };
                 enc.dispatch(
                     score,
@@ -358,7 +358,7 @@ impl AttentionState {
             }
             let kernel = match self.format {
                 KvFormat::Bf16 => "attention_apply_gqa_bf16",
-                KvFormat::Int8 => "attention_apply_gqa_int8",
+                KvFormat::Int8 | KvFormat::Fp8 => "attention_apply_gqa_int8",
             };
             enc.dispatch(
                 kernel,
@@ -393,7 +393,7 @@ impl AttentionState {
         let elements = 2 * KV_HEADS * HEAD_DIM;
         let mut values = match self.format {
             KvFormat::Bf16 => read_bf16(&row, elements),
-            KvFormat::Int8 => {
+            KvFormat::Int8 | KvFormat::Fp8 => {
                 let scales = row.slice(elements).read::<f32>(2 * KV_HEADS);
                 row.read::<i8>(elements)
                     .into_iter()
@@ -427,7 +427,7 @@ impl AttentionState {
 fn kv_row_bytes(format: KvFormat) -> usize {
     match format {
         KvFormat::Bf16 => 2 * KV_HEADS * HEAD_DIM * size_of::<u16>(),
-        KvFormat::Int8 => 2 * KV_HEADS * (HEAD_DIM + size_of::<f32>()),
+        KvFormat::Int8 | KvFormat::Fp8 => 2 * KV_HEADS * (HEAD_DIM + size_of::<f32>()),
     }
 }
 

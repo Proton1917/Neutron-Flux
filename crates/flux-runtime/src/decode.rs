@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::Instant;
 
 use crate::backend::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
@@ -6,6 +7,7 @@ use anyhow::{Context, Result, ensure};
 use flux_core::{Event, Usage};
 use flux_models::text::Tokenizer;
 
+use crate::batch::Batcher;
 use crate::cache::{Active, Scores};
 use crate::output::Output;
 use crate::sampling::{BranchDecision, Decision, Sampler};
@@ -321,18 +323,23 @@ impl Generation<'_> {
 pub(crate) async fn generate(
     job: &Job,
     tokenizer: &Tokenizer,
-    model: &RefCell<Model>,
+    model: &Rc<RefCell<Model>>,
+    batcher: &Batcher,
     options: &Options,
     mut active: Active<'_>,
     metrics: &mut Metrics,
 ) -> Result<Event> {
     let usage = Usage {
-        prompt_tokens: active.session.len(),
+        prompt_tokens: active.session().len(),
         cached_tokens: active.cached,
         ..Usage::default()
     };
     job.send(Event::Usage(usage.clone())).await?;
-    let width = model.borrow().draft_width();
+    let _decoder = batcher.enter();
+    let (width, max_batch) = {
+        let m = model.borrow();
+        (m.draft_width(), m.max_batch())
+    };
     let mut generation = Generation {
         job,
         sampler: Sampler::new(&job.request.sampling),
@@ -351,6 +358,7 @@ pub(crate) async fn generate(
             let token = generation.sampler.draw(1.);
             generation.accept(token)?;
         }
+        Scores::Greedy(token) => generation.accept(*token)?,
     }
     metrics.first_token_seconds = job.start.elapsed().as_secs_f64();
     loop {
@@ -380,7 +388,9 @@ pub(crate) async fn generate(
             }
             return Ok(Event::Finished { reason, usage });
         }
-        tokio::task::yield_now().await;
+        if !batcher.should_batch(max_batch) {
+            tokio::task::yield_now().await;
+        }
         job.check()?;
         #[cfg(target_os = "macos")]
         if crate::backend::Memory::pressure_level()? != 1 {
@@ -388,12 +398,33 @@ pub(crate) async fn generate(
         }
         if job.request.clamp_max_tokens {
             let page_tokens = model.borrow().page_tokens();
-            let offset = active.session.len() % page_tokens;
+            let offset = active.session().len() % page_tokens;
             if offset == 0 || offset + width > page_tokens {
                 active.ensure_page_headroom(model, job).await?;
             }
         }
-        let session = &mut active.session;
+        if batcher.should_batch(max_batch) {
+            let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
+            let allow_spec = remaining >= 2 && job.request.sampling.stop.is_empty();
+            let mut outcome = batcher
+                .step(model, &mut active.session, anchor, job.head, allow_spec)
+                .await?;
+            metrics.gpu_seconds += outcome.forward.gpu_seconds;
+            if let Some(draft_tok) = outcome.accepted_draft {
+                metrics.drafted += 1;
+                metrics.accepted += 1;
+                metrics.mtp_rounds += 1;
+                generation.accept(draft_tok)?;
+                if generation.output.finish.is_none() {
+                    generation.next_row(&mut outcome.forward, 0)?;
+                }
+            } else {
+                generation.next_row(&mut outcome.forward, 0)?;
+                metrics.plain_steps += 1;
+            }
+            continue;
+        }
+        let session = active.session_mut();
         let slots = options.context_length - session.len();
         let remaining = job.request.max_tokens - generation.output.usage.completion_tokens;
         let plan = if width <= 1 || slots < width || remaining <= 1 {

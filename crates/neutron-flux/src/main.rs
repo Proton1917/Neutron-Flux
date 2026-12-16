@@ -92,7 +92,7 @@ struct Config {
     #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
     #[cfg_attr(target_os="macos",arg(long,default_value="bf16", value_parser=["bf16","int8"]))]
-    #[cfg_attr(target_os="linux",arg(long,default_value="bf16", value_parser=["bf16"]))]
+    #[cfg_attr(target_os="linux",arg(long,default_value="bf16", value_parser=["bf16","fp8"]))]
     kv: String,
     #[cfg_attr(target_os="macos",arg(long,default_value="direct",value_parser=["direct","mmap"]))]
     #[cfg_attr(target_os="linux",arg(long,default_value="mmap",value_parser=["mmap"]))]
@@ -111,10 +111,10 @@ impl Config {
         Options {
             context_length: self.context_length.unwrap_or(0) as usize,
             chunk_size: self.chunk_size,
-            kv: if self.kv == "int8" {
-                KvFormat::Int8
-            } else {
-                KvFormat::Bf16
+            kv: match self.kv.as_str() {
+                "int8" => KvFormat::Int8,
+                "fp8" => KvFormat::Fp8,
+                _ => KvFormat::Bf16,
             },
             ple_mode: if self.ple == "direct" {
                 PleMode::Direct

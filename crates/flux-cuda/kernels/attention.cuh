@@ -637,6 +637,445 @@ __global__ void attention_gqa_tc(const Params *p, int layer, int shift, const fl
     pdl_signal();
 }
 
+// 4-warp GQA-8 Tensor Core 在线 FlashAttention / FlashDecoding：兼顾长预填充（比标量快 ~10x）与大并发批解码。
+template <bool BatchSlots, int Split>
+__global__ void attention_gqa_tc_online(const Params *p, int layer, int shift,
+                                        const float * __restrict__ query,
+                                        const u32 * __restrict__ groups, float * __restrict__ out) {
+    int kv_head = blockIdx.x;
+    int row = blockIdx.y;
+    int part = blockIdx.z;
+    int visible =
+        BatchSlots ? (p->batch_slots[row].position + shift + 1) : (p->position + shift + row + 1);
+    int total_len = min(visible / 4, MaxGroups) * 4 + visible % 4;
+    int tiles_total = (total_len + Tile - 1) / Tile;
+    int t_per = (tiles_total + Split - 1) / Split;
+    int tile_start = part * t_per;
+    int tile_end = min(tiles_total, tile_start + t_per);
+
+    if (tile_start >= tile_end) {
+        if constexpr (Split > 1) {
+            if (threadIdx.x < 8) {
+                int h = threadIdx.x;
+                int base = ((row * 16 + kv_head * 8 + h) * Split + part) * PartSize;
+                out[base + 256] = -INFINITY;
+                out[base + 257] = 0.f;
+            }
+        }
+        return;
+    }
+
+    int warp = threadIdx.x >> 5;
+    int lane = threadIdx.x & 31;
+    int gid = lane >> 2;
+    int tid4 = lane & 3;
+    int c0 = tid4 * 2, c1 = tid4 * 2 + 1;
+    const u32 *selection = groups + size_t(row) * MaxGroups;
+    int key_offset = kv_head * 256;
+
+    // 预载入当前查询切片并拆为双段 BF16，循环跨所有分块零重复访存。
+    int t_half = warp >> 1;
+    int k_half = warp & 1;
+    int t0_base = t_half * 16;
+    const float *qh = query + size_t(row) * Width + (kv_head * 8 + gid) * 512 + k_half * 128;
+    u32 qhi[8][2], qlo[8][2];
+#pragma unroll
+    for (int s = 0; s < 8; ++s) {
+        int k = s * 16;
+        float2 v0 = *reinterpret_cast<const float2 *>(qh + k + tid4 * 2);
+        float2 v1 = *reinterpret_cast<const float2 *>(qh + k + 8 + tid4 * 2);
+        __nv_bfloat162 h0 = __float22bfloat162_rn(v0), h1 = __float22bfloat162_rn(v1);
+        float2 f0 = __bfloat1622float2(h0), f1 = __bfloat1622float2(h1);
+        __nv_bfloat162 l0 = __float22bfloat162_rn(make_float2(v0.x - f0.x, v0.y - f0.y));
+        __nv_bfloat162 l1 = __float22bfloat162_rn(make_float2(v1.x - f1.x, v1.y - f1.y));
+        qhi[s][0] = *reinterpret_cast<const u32 *>(&h0);
+        qhi[s][1] = *reinterpret_cast<const u32 *>(&h1);
+        qlo[s][0] = *reinterpret_cast<const u32 *>(&l0);
+        qlo[s][1] = *reinterpret_cast<const u32 *>(&l1);
+    }
+
+    __shared__ int s_pos[Tile];
+    __align__(16) __shared__ bf16 skv[Tile][256 + 8];
+    __shared__ float s_sc[2][2][8][16];
+    __shared__ float s_m[8], s_l[8], s_alpha[8];
+    __align__(16) __shared__ bf16 s_phi[8][32];
+    __align__(16) __shared__ bf16 s_plo[8][32];
+
+    if (threadIdx.x < 8) {
+        s_m[threadIdx.x] = -INFINITY;
+        s_l[threadIdx.x] = 0.f;
+        s_alpha[threadIdx.x] = 0.f;
+    }
+    __syncthreads();
+
+    float acc[4][4];
+#pragma unroll
+    for (int tile = 0; tile < 4; ++tile)
+        acc[tile][0] = acc[tile][1] = acc[tile][2] = acc[tile][3] = 0.f;
+
+    for (int ti = tile_start; ti < tile_end; ++ti) {
+        int block_first = ti * Tile;
+        int block_cnt = min(Tile, total_len - block_first);
+        if (threadIdx.x < block_cnt)
+            s_pos[threadIdx.x] = source_token(selection, visible, block_first + threadIdx.x);
+        __syncthreads();
+
+        for (int t = warp; t < Tile; t += 4) {
+            if (t < block_cnt) {
+                int pos = s_pos[t];
+                const bf16 *k_src =
+                    BatchSlots ? (p->batch_slots[row].page(layer, pos).k[pos % PageTokens] + key_offset)
+                               : (p->page(layer, pos).k[pos % PageTokens] + key_offset);
+                reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(k_src)[lane];
+            } else {
+                reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
+            }
+        }
+        __syncthreads();
+
+        float sc[4] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+        for (int s = 0; s < 8; ++s) {
+            int kk = k_half * 128 + s * 16;
+            u32 a[4] = {
+                *reinterpret_cast<const u32 *>(&skv[t0_base + gid][kk + tid4 * 2]),
+                *reinterpret_cast<const u32 *>(&skv[t0_base + gid + 8][kk + tid4 * 2]),
+                *reinterpret_cast<const u32 *>(&skv[t0_base + gid][kk + 8 + tid4 * 2]),
+                *reinterpret_cast<const u32 *>(&skv[t0_base + gid + 8][kk + 8 + tid4 * 2]),
+            };
+            mma_m16n8k16_bf16(sc, a, qhi[s], sc);
+            mma_m16n8k16_bf16(sc, a, qlo[s], sc);
+        }
+        s_sc[t_half][k_half][c0][gid] = sc[0];
+        s_sc[t_half][k_half][c1][gid] = sc[1];
+        s_sc[t_half][k_half][c0][gid + 8] = sc[2];
+        s_sc[t_half][k_half][c1][gid + 8] = sc[3];
+        __syncthreads();
+
+        for (int t = warp; t < Tile; t += 4) {
+            if (t < block_cnt) {
+                int pos = s_pos[t];
+                const bf16 *v_src =
+                    BatchSlots ? (p->batch_slots[row].page(layer, pos).v[pos % PageTokens] + key_offset)
+                               : (p->page(layer, pos).v[pos % PageTokens] + key_offset);
+                reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(v_src)[lane];
+            } else {
+                reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
+            }
+        }
+
+        if (threadIdx.x < 64) {
+            int h = threadIdx.x >> 3;
+            int sub = threadIdx.x & 7;
+            int t0 = sub * 4;
+            auto get_sc = [&](int idx) -> float {
+                if (idx >= block_cnt)
+                    return -INFINITY;
+                int th = idx >> 4, lo = idx & 15;
+                return (s_sc[th][0][h][lo] + s_sc[th][1][h][lo]) * (1.f / 16.f);
+            };
+            float w0 = get_sc(t0), w1 = get_sc(t0 + 1), w2 = get_sc(t0 + 2), w3 = get_sc(t0 + 3);
+            float pk = fmaxf(fmaxf(w0, w1), fmaxf(w2, w3));
+            pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 1));
+            pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 2));
+            pk = fmaxf(pk, __shfl_xor_sync(0xffffffff, pk, 4));
+            float m_old = s_m[h];
+            float m_new = fmaxf(m_old, pk);
+            float a_old = m_old == -INFINITY ? 0.f : expf(m_old - m_new);
+            w0 = expf(w0 - m_new);
+            w1 = expf(w1 - m_new);
+            w2 = expf(w2 - m_new);
+            w3 = expf(w3 - m_new);
+            float dm = (w0 + w1) + (w2 + w3);
+            dm += __shfl_xor_sync(0xffffffff, dm, 1);
+            dm += __shfl_xor_sync(0xffffffff, dm, 2);
+            dm += __shfl_xor_sync(0xffffffff, dm, 4);
+            if (sub == 0) {
+                s_m[h] = m_new;
+                s_l[h] = s_l[h] * a_old + dm;
+                s_alpha[h] = a_old;
+            }
+            auto split_store = [&](int idx, float v) {
+                bf16 hi = __float2bfloat16(v);
+                bf16 lo = __float2bfloat16(v - float(hi));
+                s_phi[h][idx] = hi;
+                s_plo[h][idx] = lo;
+            };
+            split_store(t0, w0);
+            split_store(t0 + 1, w1);
+            split_store(t0 + 2, w2);
+            split_store(t0 + 3, w3);
+        }
+        __syncthreads();
+
+        float a0 = s_alpha[c0], a1 = s_alpha[c1];
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            acc[tile][0] *= a0;
+            acc[tile][2] *= a0;
+            acc[tile][1] *= a1;
+            acc[tile][3] *= a1;
+            int d0 = warp * 64 + tile * 16;
+#pragma unroll
+            for (int tk = 0; tk < Tile; tk += 16) {
+                auto load_vt = [&](int dm, int t_off) -> u32 {
+                    __nv_bfloat162 pair = __halves2bfloat162(skv[t_off][dm], skv[t_off + 1][dm]);
+                    return *reinterpret_cast<const u32 *>(&pair);
+                };
+                u32 a[4] = {
+                    load_vt(d0 + gid, tk + tid4 * 2),
+                    load_vt(d0 + gid + 8, tk + tid4 * 2),
+                    load_vt(d0 + gid, tk + 8 + tid4 * 2),
+                    load_vt(d0 + gid + 8, tk + 8 + tid4 * 2),
+                };
+                u32 bhi[2] = {
+                    *reinterpret_cast<const u32 *>(&s_phi[gid][tk + tid4 * 2]),
+                    *reinterpret_cast<const u32 *>(&s_phi[gid][tk + 8 + tid4 * 2]),
+                };
+                u32 blo[2] = {
+                    *reinterpret_cast<const u32 *>(&s_plo[gid][tk + tid4 * 2]),
+                    *reinterpret_cast<const u32 *>(&s_plo[gid][tk + 8 + tid4 * 2]),
+                };
+                mma_m16n8k16_bf16(acc[tile], a, bhi, acc[tile]);
+                mma_m16n8k16_bf16(acc[tile], a, blo, acc[tile]);
+            }
+        }
+        __syncthreads();
+    }
+
+    if constexpr (Split == 1) {
+        float inv0 = 1.f / s_l[c0], inv1 = 1.f / s_l[c1];
+        const float *qg0 = query + size_t(row) * Width + (kv_head * 8 + c0) * 512 + 256;
+        const float *qg1 = query + size_t(row) * Width + (kv_head * 8 + c1) * 512 + 256;
+        float *o0 = out + size_t(row) * 4096 + (kv_head * 8 + c0) * 256;
+        float *o1 = out + size_t(row) * 4096 + (kv_head * 8 + c1) * 256;
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            int d0 = warp * 64 + tile * 16;
+            o0[d0 + gid] = (acc[tile][0] * inv0) * sigmoid(qg0[d0 + gid]);
+            o0[d0 + gid + 8] = (acc[tile][2] * inv0) * sigmoid(qg0[d0 + gid + 8]);
+            o1[d0 + gid] = (acc[tile][1] * inv1) * sigmoid(qg1[d0 + gid]);
+            o1[d0 + gid + 8] = (acc[tile][3] * inv1) * sigmoid(qg1[d0 + gid + 8]);
+        }
+    } else {
+        int base0 = ((row * 16 + kv_head * 8 + c0) * Split + part) * PartSize;
+        int base1 = ((row * 16 + kv_head * 8 + c1) * Split + part) * PartSize;
+#pragma unroll
+        for (int tile = 0; tile < 4; ++tile) {
+            int d0 = warp * 64 + tile * 16;
+            out[base0 + d0 + gid] = acc[tile][0];
+            out[base0 + d0 + gid + 8] = acc[tile][2];
+            out[base1 + d0 + gid] = acc[tile][1];
+            out[base1 + d0 + gid + 8] = acc[tile][3];
+        }
+        if (threadIdx.x < 8) {
+            int h = threadIdx.x;
+            int base = ((row * 16 + kv_head * 8 + h) * Split + part) * PartSize;
+            out[base + 256] = s_m[h];
+            out[base + 257] = s_l[h];
+        }
+    }
+}
+
+template <int Split>
+__global__ void merge_attention_split(const float * __restrict__ query, const float * __restrict__ shards,
+                                      float * __restrict__ out) {
+    int row = blockIdx.y;
+    int head = blockIdx.x;
+    int t = threadIdx.x;
+    const float *data = shards + size_t(row * 16 + head) * Split * PartSize;
+    float peaks[Split], denoms[Split];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < Split; ++i) {
+        peaks[i] = data[i * PartSize + 256];
+        denoms[i] = data[i * PartSize + 257];
+        maximum = fmaxf(maximum, peaks[i]);
+    }
+    float total_denom = 0.f, y = 0.f;
+#pragma unroll
+    for (int i = 0; i < Split; ++i) {
+        if (denoms[i] > 0.f) {
+            float sc = expf(peaks[i] - maximum);
+            total_denom += sc * denoms[i];
+            y = fmaf(data[i * PartSize + t], sc, y);
+        }
+    }
+    out[size_t(row) * 4096 + head * 256 + t] =
+        (y / total_denom) * sigmoid(query[size_t(row) * Width + head * 512 + 256 + t]);
+}
+
+// 并发异构批次全注意力辅助核：每行读写各自会话的 KV 页、压缩键与稀疏分组。
+__global__ void prepare_kv_index_batch(const BatchSlot *slots, int layer, int shift, float *q,
+                                       const float *k, const float *v, float *qk, const bf16 *qw,
+                                       const bf16 *kw, const bf16 *iq) {
+    int head = blockIdx.x;
+    int row = blockIdx.y;
+    BatchSlot bs = slots[row];
+    int pos = bs.position + shift;
+    if (pos < 0)
+        return;
+    int col = threadIdx.x;
+    if (head < 18) {
+        bool query = head < 16;
+        size_t base = query ? size_t(row) * Width + head * 512 : size_t(row) * 512 + (head - 16) * 256;
+        const float *x = query ? q + base : k + base;
+        const bf16 *weight = query ? qw : kw;
+        float a = x[col];
+        float b = x[col ^ 32];
+        float r = rsqrtf(reduce(a * a) / 256.f + 1e-6f);
+        float angle =
+            col < 64 ? bs.rotary_position(pos, col) * powf(1e7f, -float(col & 31) / 32.f) : 0.f;
+        float s_ang = 0.f, c_ang = 1.f;
+        if (col < 64)
+            sincosf(angle, &s_ang, &c_ang);
+        float xa = a * r * (1.f + float(weight[col]));
+        float xb = b * r * (1.f + float(weight[col ^ 32]));
+        float y = col < 64 ? (xa * c_ang + (col < 32 ? -xb : xb) * s_ang) : xa;
+        if (query) {
+            q[base + col] = y;
+        } else {
+            auto &page = bs.page(layer, pos);
+            int i = (head - 16) * 256 + col;
+            page.k[pos % PageTokens][i] = bf16(y);
+            page.v[pos % PageTokens][i] = bf16(v[base + col]);
+        }
+        return;
+    }
+    int ih = head - 18;
+    float *src = qk + size_t(row) * 640 + ih * 128;
+    if (ih == 4) {
+        if (col < 128)
+            bs.page(layer, pos).raw[pos % PageTokens][col] = src[col];
+        return;
+    }
+    float a = col < 128 ? src[col] : 0.f;
+    float b = col < 128 ? src[col ^ 32] : 0.f;
+    float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
+    if (col < 128) {
+        float xa = a * r * (1.f + float(iq[col]));
+        float xb = b * r * (1.f + float(iq[col ^ 32]));
+        if (col < 64) {
+            float angle = bs.rotary_position(pos, col) * powf(1e7f, -float(col & 31) / 32.f);
+            float s_ang, c_ang;
+            sincosf(angle, &s_ang, &c_ang);
+            src[col] = xa * c_ang + (col < 32 ? -xb : xb) * s_ang;
+        } else {
+            src[col] = xa;
+        }
+    }
+}
+
+__global__ void compress_index_batch(const BatchSlot *slots, int layer, int shift, const bf16 *weight) {
+    BatchSlot bs = slots[blockIdx.x];
+    int pos = bs.position + shift;
+    if (pos < 0 || (pos & 3) != 3)
+        return;
+    int first = (pos - 3) % PageTokens;
+    auto &page = bs.page(layer, pos);
+    int col = threadIdx.x;
+    float a = 0.f, b = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        a += page.raw[first + i][col] * 0.25f;
+        b += page.raw[first + i][col ^ 32] * 0.25f;
+    }
+    float r = rsqrtf(reduce(a * a) / 128.f + 1e-6f);
+    float xa = a * r * (1.f + float(weight[col]));
+    float xb = b * r * (1.f + float(weight[col ^ 32]));
+    if (col < 64) {
+        float angle = bs.rotary_position(pos - 3, col) * powf(1e7f, -float(col & 31) / 32.f);
+        float s_ang, c_ang;
+        sincosf(angle, &s_ang, &c_ang);
+        page.compact[first / 4][col] = bf16(xa * c_ang + (col < 32 ? -xb : xb) * s_ang);
+    } else {
+        page.compact[first / 4][col] = bf16(xa);
+    }
+}
+
+__global__ void index_scores_batch(const BatchSlot *slots, int layer, int shift, const float *qk,
+                                   float *scores, int pitch) {
+    int row = blockIdx.y;
+    BatchSlot bs = slots[row];
+    int groups = (bs.position + shift + 1) / 4;
+    if (groups <= MaxGroups)
+        return;
+    int lane = threadIdx.x & 31;
+    for (int g = blockIdx.x * 8 + (threadIdx.x / 32); g < groups; g += gridDim.x * 8) {
+        const auto *k = bs.page(layer, g * 4).compact[g % (PageTokens / 4)];
+        float total = 0.f;
+#pragma unroll
+        for (int h = 0; h < 4; ++h) {
+            float dot = 0.f;
+#pragma unroll
+            for (int i = lane; i < 128; i += 32)
+                dot += float(k[i]) * qk[size_t(row) * 640 + h * 128 + i];
+            total += fmaxf(0.f, warp_sum(dot));
+        }
+        if (lane == 0)
+            scores[size_t(row) * pitch + g] = total;
+    }
+}
+
+__global__ void select_groups_batch(const BatchSlot *slots, int shift, const float *scores, int pitch,
+                                    u32 *selected) {
+    int row = blockIdx.x;
+    int groups = (slots[row].position + shift + 1) / 4;
+    if (groups <= MaxGroups)
+        return;
+    using Scan = cub::BlockScan<u32, 256>;
+    __shared__ typename Scan::TempStorage tmp;
+    __shared__ u32 counts[256], threshold, needed;
+    int t = threadIdx.x;
+    scores += size_t(row) * pitch;
+    u32 mask = 0, cut = 0, rank = MaxGroups;
+    for (int bit = 24; bit >= 0; bit -= 8) {
+        counts[t] = 0;
+        __syncthreads();
+        for (int base = 0; base < groups; base += 256) {
+            int pos = base + t;
+            u32 key = pos < groups ? __float_as_uint(scores[pos]) : 0;
+            bool relevant = pos < groups && (key & mask) == cut;
+            u32 lanes = __ballot_sync(0xffffffff, relevant);
+            if (relevant) {
+                int bucket = 255 - ((key >> bit) & 255);
+                u32 peers = __match_any_sync(lanes, bucket);
+                if ((t & 31) == __ffs(peers) - 1)
+                    atomicAdd(&counts[bucket], __popc(peers));
+            }
+        }
+        __syncthreads();
+        u32 before, count = counts[t];
+        Scan(tmp).ExclusiveSum(count, before);
+        if (before < rank && rank <= before + count) {
+            threshold = cut | (u32(255 - t) << bit);
+            needed = rank - before;
+        }
+        __syncthreads();
+        cut = threshold;
+        rank = needed;
+        mask |= 255u << bit;
+    }
+    u32 higher = 0, equal = 0;
+    for (int base = 0; base < groups; base += 256) {
+        int pos = base + t;
+        u32 key = pos < groups ? __float_as_uint(scores[pos]) : 0;
+        u32 flag = pos >= groups ? 0 : (key > cut ? 1u : (key == cut ? 65536u : 0u));
+        u32 before, sum;
+        Scan(tmp).ExclusiveSum(flag, before, sum);
+        u32 ties = equal + (before >> 16);
+        if (flag == 1 || (flag && ties < rank)) {
+            u32 k = higher + (before & 65535u) + min(ties, rank);
+            selected[size_t(row) * MaxGroups + k] = pos;
+        }
+        higher += sum & 65535u;
+        equal += sum >> 16;
+        __syncthreads();
+        if (higher + min(equal, rank) == MaxGroups)
+            break;
+    }
+}
+
 struct Attention {
     Matrix q, k, v, index, output;
     const bf16 *qw, *kw, *iq, *ik;
@@ -703,11 +1142,64 @@ struct Attention {
             launch_pdl(dim3(16, n), 256, gpu.stream, merge_attention<false, false>, p, shift,
                        (const float *)query, (const float *)partial, context, xp, gsum);
         } else {
-            attention<false>
-                <<<dim3(16, n), 256, 0, gpu.stream>>>(p, layer, shift, query, selection, context);
+            if (n <= 24) {
+                attention_gqa_tc_online<false, 8><<<dim3(2, n, 8), 128, 0, gpu.stream>>>(
+                    p, layer, shift, query, selection, partial);
+                merge_attention_split<8><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+            } else if (n <= 64) {
+                attention_gqa_tc_online<false, 4><<<dim3(2, n, 4), 128, 0, gpu.stream>>>(
+                    p, layer, shift, query, selection, partial);
+                merge_attention_split<4><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+            } else if (n <= 128) {
+                attention_gqa_tc_online<false, 2><<<dim3(2, n, 2), 128, 0, gpu.stream>>>(
+                    p, layer, shift, query, selection, partial);
+                merge_attention_split<2><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+            } else {
+                attention_gqa_tc_online<false, 1><<<dim3(2, n, 1), 128, 0, gpu.stream>>>(
+                    p, layer, shift, query, selection, context);
+            }
         }
         linear(gpu, output, context, y, n, xp, gsum);
         return false;
+    }
+
+    void run_batch(Device &gpu, const Params *p, const BatchSlot *slots, int layer, int shift, int n,
+                   int max_end, const float *x, float *y, float *query, float *key, float *value, float *qk,
+                   float *context, float *scores, u32 *selection, float *partial, uint4 *xp, float4 *gsum,
+                   bool x_ready = false) const {
+        projections(gpu, x, n, xp, gsum, x_ready, {q, query}, {k, key}, {v, value}, {index, qk});
+        prepare_kv_index_batch<<<dim3(23, n), 256, 0, gpu.stream>>>(slots, layer, shift, query, key, value,
+                                                                    qk, qw, kw, iq);
+        compress_index_batch<<<n, 128, 0, gpu.stream>>>(slots, layer, shift, ik);
+        if (!y)
+            return;
+        if (max_end / 4 > MaxGroups) {
+            int pitch = max_end / 4;
+            index_scores_batch<<<dim3(std::min((pitch + 7) / 8, 256), n), 256, 0, gpu.stream>>>(
+                slots, layer, shift, qk, scores, pitch);
+            select_groups_batch<<<n, 256, 0, gpu.stream>>>(slots, shift, scores, pitch, selection);
+        }
+        if (n <= 8) {
+            attention_gqa_tc_online<true, 16><<<dim3(2, n, 16), 128, 0, gpu.stream>>>(
+                p, layer, shift, query, selection, partial);
+            merge_attention_split<16><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+        } else if (n <= 24) {
+            attention_gqa_tc_online<true, 8><<<dim3(2, n, 8), 128, 0, gpu.stream>>>(
+                p, layer, shift, query, selection, partial);
+            merge_attention_split<8><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+        } else if (n <= 64) {
+            attention_gqa_tc_online<true, 4><<<dim3(2, n, 4), 128, 0, gpu.stream>>>(
+                p, layer, shift, query, selection, partial);
+            merge_attention_split<4><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+        } else if (n <= 128) {
+            attention_gqa_tc_online<true, 2><<<dim3(2, n, 2), 128, 0, gpu.stream>>>(
+                p, layer, shift, query, selection, partial);
+            merge_attention_split<2><<<dim3(16, n), 256, 0, gpu.stream>>>(query, partial, context);
+        } else {
+            attention_gqa_tc_online<true, 1><<<dim3(2, n, 1), 128, 0, gpu.stream>>>(
+                p, layer, shift, query, selection, context);
+        }
+        linear(gpu, output, context, y, n, xp, gsum);
     }
 };
 }

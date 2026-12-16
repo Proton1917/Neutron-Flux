@@ -26,7 +26,10 @@ use std::path::Path;
 #[cfg(target_os = "macos")]
 pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
     match ModelInfo::open(root)?.architecture {
-        Architecture::Llama => {
+        Architecture::Llama
+        | Architecture::Qwen2
+        | Architecture::Qwen3
+        | Architecture::Qwen3Moe => {
             anyhow::bail!("此模型不支持这些单层测试，请使用 corpus、prefix 或 full")
         }
         Architecture::Qwen4Moe => {

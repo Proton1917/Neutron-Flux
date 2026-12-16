@@ -8,9 +8,10 @@
 | M5–M6 | 按 GPU 时间优化执行计划，实测 MTP、DFlash2 的接受长度、数值和速度 |
 | M7–M9 | 262144 个 token 总窗口，检索、联合推理、续写、工具回传、前缀共享、取消、内存与稳定性，双协议验收 |
 | M10 | [Linux CUDA](CUDA.md) 已在 RTX PRO 6000 Blackwell Server Edition 上运行 MLX 4bit、MTP、图文对话和 256K 续写 |
-| 后续平台 | 在对应设备上分别验证 RTX 5090 和昇腾 950PR |
+| M11 | Blackwell 通用高并发引擎：连续批处理（`B = 1..256`）、RadixAttention 前缀树、批内 1 步 MTP、True FlashAttention-2 长预填充、StandardEngine（Llama/Qwen2/Qwen3/Qwen3-MoE）及全量化格式（BF16/FP8/NVFP4/AWQ/GPTQ/MLX/GGUF 单文件直载 + FP8 KV）在 8 个真实检查点全部验收通过 |
+| 后续平台 | 在对应设备上分别验证 RTX 5090 和昇腾 950PR（`flux-models/src/backend.rs` 多后端抽象已就位） |
 
-M0–M4 已通过原权重加载、分词差分、逐层数值对照、生成和本机双协议 SDK 检查。MLX 4bit 权重也已通过本机 SDK 对话、取消、工具回传和 Pro 多路线检查。M5–M6 已实现普通解码、递归 MTP 与 DFlash2。M7–M9 已分别用 INT8 和 BF16 KV 完成 262,016 个输入加 128 个输出的整窗口续写。长文检索、分支、工具及稳定性分别验收。性能目标和已取得的结果见[基准测试](BENCHMARKS.md)。
+M0–M4 已通过原权重加载、分词差分、逐层数值对照、生成和本机双协议 SDK 检查。MLX 4bit 权重也已通过本机 SDK 对话、取消、工具回传和 Pro 多路线检查。M5–M6 已实现普通解码、递归 MTP 与 DFlash2。M7–M9 已分别用 INT8 和 BF16 KV 完成 262,016 个输入加 128 个输出的整窗口续写。长文检索、分支、工具及稳定性分别验收。M11 已在 RTX PRO 6000 Blackwell（96 GiB）上完成 Qwen4-35B-A3B（`B=256` 达 5,086 tok/s、基础显存降 8.08 GiB）及 7 个标准架构检查点（Qwen3-8B BF16/FP8/NVFP4/GGUF、Qwen3-30B-A3B-FP8、Qwen2.5-3B AWQ/GPTQ，涵盖 BF16 与 FP8 KV）的 PyTorch FP32 数值核对、异构批一致性与高并发基准，性能目标和实测结果见[基准测试](BENCHMARKS.md)。
 
 ## 图文对话
 

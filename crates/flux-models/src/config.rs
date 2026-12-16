@@ -7,6 +7,18 @@ use serde::Deserialize;
 pub enum Architecture {
     Qwen4Moe,
     Llama,
+    Qwen2,
+    Qwen3,
+    Qwen3Moe,
+}
+
+impl Architecture {
+    pub fn is_standard(self) -> bool {
+        matches!(
+            self,
+            Self::Llama | Self::Qwen2 | Self::Qwen3 | Self::Qwen3Moe
+        )
+    }
 }
 
 #[derive(Deserialize, Debug, Clone)]
@@ -39,18 +51,56 @@ impl ModelInfo {
 
     pub fn inventory(&self, root: &Path) -> Result<(usize, crate::WeightStats)> {
         match self.architecture {
-            Architecture::Llama => {
-                let model = crate::llama::Checkpoint::open(root)?;
-                Ok((model.shards.len(), model.stats))
-            }
             Architecture::Qwen4Moe => {
                 let model = crate::qwen4::Model::open(root)?;
                 Ok((model.shards.len(), model.stats))
+            }
+            Architecture::Llama
+            | Architecture::Qwen2
+            | Architecture::Qwen3
+            | Architecture::Qwen3Moe => {
+                if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
+                    let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
+                    Ok((1, gguf.stats))
+                } else {
+                    let model = crate::standard::Checkpoint::open(root)?;
+                    Ok((model.shards.len(), model.stats))
+                }
             }
         }
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
+            let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
+            let c = &gguf.config;
+            let model_type = match c.architecture {
+                Architecture::Qwen4Moe => "qwen4_moe",
+                Architecture::Llama => "llama",
+                Architecture::Qwen2 => "qwen2",
+                Architecture::Qwen3 => "qwen3",
+                Architecture::Qwen3Moe => "qwen3_moe",
+            }
+            .to_owned();
+            let id = gguf_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("gguf-model")
+                .to_lowercase();
+            return Ok(Self {
+                id,
+                architecture: c.architecture,
+                text: TextConfig {
+                    model_type,
+                    hidden_size: c.hidden_size,
+                    num_hidden_layers: c.num_hidden_layers,
+                    vocab_size: c.vocab_size,
+                    max_position_embeddings: c.max_position_embeddings,
+                    eos_token_id: serde_json::Value::from(gguf.eos_token_id()),
+                    mtp_num_hidden_layers: 0,
+                },
+            });
+        }
         let path = root.join("config.json");
         let config: serde_json::Value = serde_json::from_slice(
             &fs::read(&path).with_context(|| format!("打开 {}", path.display()))?,
@@ -67,7 +117,10 @@ impl ModelInfo {
         );
         let architecture = match text.model_type.as_str() {
             "qwen4_moe_text" | "qwen4_moe" => Architecture::Qwen4Moe,
-            "llama" => Architecture::Llama,
+            "llama" | "mistral" => Architecture::Llama,
+            "qwen2" => Architecture::Qwen2,
+            "qwen3" => Architecture::Qwen3,
+            "qwen3_moe" => Architecture::Qwen3Moe,
             other => bail!("当前版本缺少 {other} 文本架构的执行实现"),
         };
         let dir = root.canonicalize()?;
