@@ -136,36 +136,56 @@ NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
   --mode prefill --lengths 1024,4096,16384,32768 --chunk 1024 --kv bf16 --corpus "$CORPUS"
 ```
 
-#### Qwen3.8-27B（Hybrid GatedDeltaNet + Full Attention + Native MTP，`sm_120a` Blackwell Hyperdrive）
+#### Qwen3.8-27B（Hybrid GatedDeltaNet + Full Attention + Native MTP，`sm_120a` Blackwell Hyperdrive Wave 3）
 
-2026-12-16，同台 Colab G4（单块 NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GiB GDDR7、驱动 580.82.07、CUDA 13.0.88，`NFLUX_CUDA_ARCH=sm_120a`）。完整原生支持 `Qwen3_5ForConditionalGeneration`（64 层混合架构：48 层 GatedDeltaNet + 16 层门控全注意力 `head_dim=256`、`partial_rotary_factor=0.25`、零中心 RMSNorm + 内置 1 层 MTP，稀疏 KV 仅占 17 层），并通过以下 Blackwell `sm_120a` 底层内核突破实现全场景加速，同时保持单卡显存紧凑（20.4–21.0 GiB 基础显存与 72 MiB/会话 BF16 GDN 状态，兼顾 32 GiB RTX 5090 单卡部署，并预留多卡 `ParallelConfig` 接口）：
+2026-12-16，同台 Colab G4（单块 NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GiB GDDR7、1,792 GB/s、188 SM、驱动 580.82.07、CUDA 13.0.88，`build.rs` 自动识别 `compute_cap=12.0` 并启用 `sm_120a`）。完整原生支持 `Qwen3_5ForConditionalGeneration`（64 层混合架构：48 层 GatedDeltaNet + 16 层门控全注意力 `head_dim=256`、`partial_rotary_factor=0.25`、零中心 RMSNorm + 内置 1 层 MTP，稀疏 KV 仅占 17 层），通过 Wave 1–3 全栈底层内核极限压榨实现全场景突破，同时将单卡显存压缩至紧凑区间（MXFP4 基础仅 20.47 GiB、`B=256` 仅 41.96 GiB、131K 预填充仅 30.64 GiB，兼顾 32 GiB RTX 5090 单卡部署并预留多卡 `ParallelConfig` 接口）：
 
-1. **零解包原生行主序 FP4/FP8 直通 Blackwell `cublasLt`**：加载期保留原始行主序 `E2M1` / `E4M3` 权重仅预重排 128×4 块缩放，在 `B >= 16` 与长预填充中零解包直驱原生 `cublasLtMatmul` FP4（1,290 TFLOPS，动态自适应张量缩放无下溢）与 Per-Tensor FP8（670 TFLOPS），单层实测相对 PyTorch W4A4/W8A8 的 `rel_l2 = 1e-6`；`lm_head` 保持无损 W4A16。
-2. **带宽饱和 `n=1` 与 128B 缓存行 XOR-Swizzle 行主序 MMA（`n=2..8`）**：`n=1` 采用 1 周期硬件 `__nv_cvt_fp4x2_to_halfraw2` + `__hfma2` + 无 Bank 冲突 SMEM 共享激活（含融合 `q+k+v`、`lin_qkv+lin_z`、`gate+up+SwiGLU` 与 8K 稀疏热词页 MTP 草拟），27B MXFP4 单路跑满 GDDR7 持续带宽的 93%（`82.9 tok/s`、`12.07 ms/tok`）；`n=2..8` 采用 128B 完整缓存行合并读 + XOR-Swizzle 8-warp `mma.m16n8k16`。
-3. **BF16 GDN 递归态默认存储**：计算全程保持 FP32 寄存器精度，仅 HBM 读写采用 BF16，单会话 GDN 状态由 144 MiB 减半至 **72 MiB**；1K 与 4K 长度连续 128 步单步贪心解码与 FP32 GDN 实现 **128/128 逐 token 完全一致**，同时将 `B=128` 吞吐推至 **3,422 tok/s**、`B=256` 推至 **4,366 tok/s**。
-4. **Turbo `FA2-256`（180.8 TFLOPS）+ 分块并行 `C=64` GDN 预填充**：4-warp 无 Split-D 零空闲 `std_attn_prefill_fa2_d256` 将 Q 常驻 32 KB XOR-Swizzle SMEM，配合 16 KB `cp.async` 异步 KV、硬件 `ldmatrix.x4` (Q/K) + `ldmatrix.x4.trans` (V) 及 GQA-2 共享 KV（较前代提速 **3.36×**）；GDN 预填充采用 `C=64` WY-Transform + 单核寄存器驻留跨块递推 `std_gdn_chunk64_recurrence_fused`（零额外显存、单核替代 80 次小启动）。
+1. **零 SMEM L1 + Blackwell PDL `n=1` GEMV 与多投影融合 MMA（`n=2..8`）**：为 MXFP4 / NVFP4 / Blockwise & Per-Tensor FP8 实现零共享内存、零 `__syncthreads()`、2-Row/Warp（窄矩阵自动切换 1-Row/Warp 填满 188 SM）硬件 PDL 流水 GEMV，并配合 `gate+up+SwiGLU` 乒乓 `x_h2` 缓存与 `gemv_bf16_n1` 2-Row/Warp PDL（`lm_head` 达 1,534 GB/s）；`n=2..8` 融合 `q+k+v`、`lin_qkv+lin_z` 与 `gate+up+SwiGLU` 行主序 MMA + PDL，且在 `n <= 12` 合并 `std_gdn_save_conv` 省去 48 次核启动；非贪心 `T=1.0` MTP 采用设备端 `DraftLoopGraph` 消除逐轮 7 次主机同步，稠密模型按边际吞吐最优置信阈值（`keep=0.10/0.15, extend=0.22/0.35`）充分释放草拟深度。
+2. **原生零拷贝行主序 Blockwise `128×128` FP8 Move-37-Ultra GEMM（最高 687.7 TFLOPS）与全直通 `cublasLt`**：`Qwen/Qwen3.8-27B-FP8` 加载期零 27 GB 重排、省去约 1.4 GiB 显存；大矩阵使用 3 级单栅栏 `128×128×64` 原位尺度递推内核（`gemm_fp8_blk128_w8a8_m37`，124 寄存器零溢出、每 SM 2 CTA = 16 Warp 满载、列主序合并激活缩放 `sx_col`、实测 `down_proj` 达 **687.7 TFLOPS**），中小批 `B=16..128` 使用 3 级单栅栏动态 Split-K `BM=64` 内核；NVFP4 同步开启 `lm_head` 原生零解包 `cublasLt` FP4（`B=32..256` 省去 77 条带 FP16 解包）与 Per-Tensor FP8 `FAST_ACCUM` + 启发式自动择优（最高 827.7 TFLOPS）。
+3. **每通道对称 INT8 GDN 递归态默认存储（37.1 MiB/会话）**：计算全程保持 FP32 寄存器精度，仅 HBM 读写按通道对称量化为 INT8（512 B 对齐连续布局），并实现 64-bit `uint2` 双通道/Warp 半缓存行合并读写 `std_gdn_delta_rule_batch_i8`；相比 FP32 GDN 省 74% 状态显存（单会话 144 → 37.1 MiB），1K 长度 128 步连续贪心与 FP32 128/128 完全一致，16K 长度连续解码精度不低于 BF16 GDN，将 `B=256` 吞吐推至 **5,700 tok/s**（MXFP4）、**5,493 tok/s**（NVFP4）与 **4,189 tok/s**（FP8）。
+4. **全 BF16 预填充管道 + 双缓冲 `FA2-256` + 向量化 Halo 卷积与全 BF16 `ldmatrix` Chunk64 GDN**：将 `std_rms`/`std_add_rms` 寄存器驻留缓存并融合直出 FP8（列主序缩放）或 BF16（80/128 层跳过冗余 FP32 `work.norm` 写），MLP `gate`/`up` 直出 BF16 接 `std_swiglu_bf16_in_*`（16K 省 146 GB 流量）；`FA2-256` 升级至 64 KB 双缓冲 `skv[2]` 重叠 K/V 预取与硬件 `exp2f`；GDN 预填充采用 32 行 SMEM Halo `float4` 因果卷积、2048 单遍全 BF16 5× 批量 Tensor Core GEMM、4-Warp Block-32×32 下三角求逆、硬件 `ldmatrix.x4/.x2/.x4.trans` 寄存器驻留跨块递推以及融合 `unpack_norm_gate` 直出，`chunk_size` 上限放宽至 4,096。
 
-三套官方量化检查点横向实测对比（Code (Mixed) 语料，空缓存预填充，`B=1..256` 测量口径 `prompt=256, steps=64, T=0.0`，BF16 KV + 默认 BF16 GDN 状态）：
+三套官方量化检查点 Wave 3 最终横向实测对比（Code (Mixed) 语料，空缓存预填充，`plain`/`mtp` 使用 `nflux bench --chunk-size 2048 --output-tokens 128`，`B=1..256` 使用 `concurrent_bench --mode engine --prompt 256 --steps 64 --kv bf16` 贪心 `T=0.0`，长预填充使用 `concurrent_bench --mode prefill --chunk 4096 --kv bf16` 热态计时，默认 INT8 GDN 状态）：
 
-| 模型与格式 | PyTorch FP32 核对 & MTP 一致性 | Plain `B=1` / 1K / 4K | Native MTP 1K / 4K / `T=1.0` | `B = 8` / `16` / `32` | `B = 64` / `128` / `256` | 预填充 4K / 16K / 65K / 131K | 显存（`B=1 → B=256`） |
+| 模型与格式 | PyTorch FP32 核对 & MTP 一致性 | Plain `B=1` / 1K / 4K | Native MTP 1K / 4K / `T=1.0` | `B = 8` / `16` / `32` | `B = 64` / `128` / `256` | 预填充 4K / 16K / 65K / 131K（`chunk=4096`） | 显存（`B=1 → B=256`） |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `RedHatAI/Qwen3.8-27B-MXFP4`（4.25-bit） | 13/13 (`0.0024`)；128/128 (`0.0034`)；FP8 KV 127/128 (`0.0259`)；MTP 49/49 (`6.00 t/r`) | **82.9** / **78.2** / **73.0** | 113.5 / **306.3** (`7.47 t/r`) / **209.1** (`5.04 t/r`) | 453.5 / 667.4 / **1,289.3** | 2,248.9 / **3,422.1** / **4,366.3** | **10,354** / **9,039** / **6,210** / **4,392** (`chunk=2048`) | **20.43** → **50.60 GiB**（131K 仅 29.45 GiB） |
-| `nvidia/Qwen3.8-27B-NVFP4`（MLP 4.5-bit + Attn FP8） | 13/13 (`0.0009`)；128-tok 125/128 (`0.0658`)；MTP 49/49 (`6.00 t/r`) | 74.4 / 70.2 / 65.6 | **138.5** / 146.7 / **200.4** (`4.38 t/r`) | **463.4** / **708.1** / 1,115.6 | 1,922.6 / 2,969.9 / **3,888.2** | **9,410** / **8,231** / **5,386** / — | 20.96 → 51.13 GiB |
-| `Qwen/Qwen3.8-27B-FP8`（128×128 块 FP8） | 13/13 (`0.0349`)；MTP 49/49 (`6.00 t/r`) | 48.3 / 45.0 / 42.5 | 96.5 / 87.4 / 98.2 (`4.88 t/r`) | 174.7 / — / 647.7 | 1,129.6 / 1,612.1 / 2,176.8 | 4,005 / 3,778 / 3,047 / — | 30.72 → 60.89 GiB |
+| `RedHatAI/Qwen3.8-27B-MXFP4`（4.25-bit） | 13/13 (`0.0024`)；128/128 (`0.0063`)；MTP 49/49 (`6.00 t/r`) | **83.9** / **80.2** / **75.6** | **151.6** (`3.15 t/r`) / **305.6** (`7.41 t/r`) / **208.0** (`4.70 t/r`) | 479.3 / 733.2 / **1,420.8** | **2,549.9** / **4,192.3** / **5,699.6** | **12,981** / **11,314** / **7,398** / **5,039** | **20.47** → **41.96 GiB**（131K 仅 30.64 GiB） |
+| `nvidia/Qwen3.8-27B-NVFP4`（MLP 4.5-bit + Attn FP8） | 13/13 (`0.0009`)；MTP 49/49 (`6.00 t/r`) | 75.7 / 72.6 / 68.4 | **156.5** (`3.02 t/r`) / **186.4** (`4.06 t/r`) / **231.1** (`4.88 t/r`) | **480.9** / **763.2** / 1,416.6 | 2,502.6 / 4,105.6 / **5,492.8** | **11,762** / **10,356** / **6,978** / — | 21.00 → 42.48 GiB |
+| `Qwen/Qwen3.8-27B-FP8`（128×128 块 FP8） | 13/13 (`0.0029`)；127/128 (`0.0065`)；MTP 49/49 (`6.00 t/r`) | 51.5 / 50.0 / 48.1 | **130.0** (`3.23 t/r`) / **247.6** (`6.68 t/r`) / **175.8** (`4.54 t/r`) | 362.3 / 614.6 / **1,140.0** | **2,015.7** / **3,298.2** / **4,188.6** | **8,833** / **8,033** / **5,839** / — | **29.33** → **50.82 GiB** |
 
-另实测 `MXFP4` 开启 `--kv fp8` 时的超长上下文预填充（`chunk = 2048`）：16K 达 **7,288 tok/s**（21.49 GiB）、65K 达 **3,505 tok/s**（23.11 GiB）、131K 达 **1,924 tok/s**（仅 **25.27 GiB**）。相对初版未优化 `Qwen3.8-27B-MXFP4` 基线（Plain 65.5 tok/s、`B=128` 1,495 tok/s、4K/16K/65K 预填充 3,881 / 3,313 / 1,924 tok/s），Wave 1–2 端到端优化将单流解码提升 **+27%**、`B=128` 并发提升 **+2.29×**、4K/16K/65K 预填充分别提升 **+2.67× / +2.73× / +3.23×**。
+#### 同卡正面实测对比：Neutron-Flux（Wave 3）vs `vLLM 0.35.0`（RTX PRO 6000 Blackwell）
+
+同台机器、同一份 `omlx-code-mixed.txt` 语料、`T=0.0`、BF16 KV、`max_model_len=32768`、关闭前缀缓存、`vLLM 0.35.0`（PyTorch + FlashInfer + CUTLASS SM120 + `qwen3_next_mtp num_speculative_tokens=5`、`max_num_batched_tokens=16384`、`gpu_memory_utilization=0.90`）正面实测结果：
+
+| 检查点 | 指标 | Neutron-Flux（Wave 3） | `vLLM 0.35.0` | 对比结论 |
+| --- | --- | ---: | ---: | --- |
+| **`RedHatAI/Qwen3.8-27B-MXFP4`** | 原生运行支持 | **全链路原生 1,290 TFLOPS** | **启动崩溃**（SM12x 不支持 MXFP4 UE8M0） | **独家支持**（Plain 83.9 / MTP 305.6 / `B=256` **5,700 tok/s** / 4K 预填充 **12,981**） |
+| **`nvidia/Qwen3.8-27B-NVFP4`** | 冷启动加载 | **~3.5 s** | 54.6 s（MTP 120.0 s） | **快 15×–34×** |
+| | Plain 单流 `B=1` / 1K / 4K | **75.7** / **72.6** / **68.4 tok/s** | 65.9 / 69.0 / 67.5 tok/s | **+14.9% / +5.2% / +1.3%** |
+| | 并发 `B=8` / `32` / `64` | **480.9** / 1,416.6 / **2,502.6 tok/s** | 480.3 / **1,582.9** / 2,100.4 tok/s | `B=64` **+19.1%** |
+| | 并发 `B=128` / `256` | **4,105.6** / **5,492.8 tok/s**（42.5 GiB） | 2,661.0 / 3,288.1 tok/s（85.5 GiB） | **+54.3% / +67.0%**，显存减半 |
+| | MTP 1K / 4K（`T=0`） | 156.5 / 186.4 tok/s（`T=1.0` **231.1**） | **201.1** / **283.1 tok/s** | vLLM 固定 5 步草拟更高，MXFP4 4K **305.6** 已反超 |
+| | 预填充 4K / 16K | 11,762 / 10,356 tok/s（`chunk=4096`） | **17,440** / **15,533 tok/s**（`chunk=16384`） | vLLM 全程 BF16 激活 + 16K 单块预填充占优 |
+| **`Qwen/Qwen3.8-27B-FP8`** | 冷启动加载 | **~4.5 s** | 29.1 s（MTP 30.7 s） | **快 6.5×** |
+| | Plain 单流 `B=1` / 1K / 4K | **51.5** / **50.0** / **48.1 tok/s** | 46.8 / 46.8 / 46.6 tok/s | **+10.1% / +6.8% / +3.2%** |
+| | MTP 1K / 4K（`T=0`） | **130.0** / **247.6 tok/s**（逐字一致） | 107.2 / 179.8 tok/s | **+21.3% / +37.7% 全面反超** |
+| | 并发 `B=8` / `32` / `64` | **362.3** / **1,140.0** / **2,015.7 tok/s** | 342.1 / 1,103.1 / 1,747.5 tok/s | **全档领先（+3.3% 至 +15.3%）** |
+| | 并发 `B=128` / `256` | **3,298.2** / **4,188.6 tok/s**（50.8 GiB） | 2,372.1 / 2,346.8 tok/s（85.5 GiB） | **+39.0% / +78.5%**，显存省 35 GiB |
+| | 预填充 4K / 16K | 8,833 / 8,033 tok/s（`chunk=4096`） | **11,796** / **10,543 tok/s**（`chunk=16384`） | 较 Wave 2D 翻倍提速（+121%），`down_proj` 688 TFLOPS 已超 CUTLASS |
+
+另实测 `MXFP4` 开启 `--kv fp8` 时的超长上下文预填充（`chunk = 2048`）：16K 达 **7,288 tok/s**（21.49 GiB）、65K 达 **3,505 tok/s**（23.11 GiB）、131K 达 **1,924 tok/s**（仅 **25.27 GiB**）。相对初版未优化 `Qwen3.8-27B-MXFP4` 基线（Plain 65.5 tok/s、`B=128` 1,495 tok/s、4K/16K/65K 预填充 3,881 / 3,313 / 1,924 tok/s），Wave 1–3 端到端优化将单流解码提升 **+28%**、`B=128` 并发提升 **+2.80×**、4K/16K/65K 预填充分别提升 **+3.34× / +3.42× / +3.85×**；`FP8` 相对 Wave 2D 将 `B=256` 提升 **+92%**、4K MTP 提升 **+183%**、4K/16K 预填充提升 **+121% / +113%**。
 
 ```sh
-# 复现 Qwen3.8-27B 数值对照、MTP 单流、高并发与 131K 预填充基准（需 NFLUX_CUDA_ARCH=sm_120a 编译）
+# 复现 Qwen3.8-27B 数值对照、MTP 单流、高并发与 131K 预填充基准（build.rs 自动启用 sm_120a）
 NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_STD_REFERENCE="$REF" \
   cargo test --release --locked -p flux-cuda -- --ignored --nocapture standard_model_batch_and_reference
 ./target/release/nflux bench --backend cuda --model "$MODEL" --suite corpus --input-file "$CORPUS" \
-  --decode mtp --kv bf16 --context-length 32768 --chunk-size 1024 \
+  --decode mtp --kv bf16 --context-length 32768 --chunk-size 2048 \
   --benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b --lengths 1024,4096 --output-tokens 128
 NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
   --mode engine --batches 1,8,16,32,64,128,256 --prompt 256 --steps 64 --kv bf16 --corpus "$CORPUS"
 NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
-  --mode prefill --lengths 4096,16384,65536,131072 --chunk 2048 --kv bf16 --corpus "$CORPUS"
+  --mode prefill --lengths 4096,16384,65536,131072 --chunk 4096 --kv bf16 --corpus "$CORPUS"
 ```
 
 ## Apple Silicon

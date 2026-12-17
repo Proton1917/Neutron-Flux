@@ -1213,7 +1213,7 @@ const char *nf_std_build(StdEngine *e) {
     return protect([&] { e->build(); });
 }
 const char *nf_std_session(StdEngine *e, const StdSession *source, StdSession **out) {
-    return protect([&] { *out = new StdSession(e->context, e->cfg, e->gpu.gdn_bf16_state, source); });
+    return protect([&] { *out = new StdSession(e->context, e->cfg, e->gpu.gdn_state_mode, source); });
 }
 const char *nf_std_forward(StdEngine *e, StdSession *s, size_t pos, const u32 *tokens, size_t n,
                            size_t rows, float *logits, u32 *greedy, u32 mask0, u32 mask1, Winner *selected,

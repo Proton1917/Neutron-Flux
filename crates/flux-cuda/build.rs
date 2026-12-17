@@ -9,11 +9,23 @@ fn main() {
     println!("cargo:rerun-if-changed=kernels");
     let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
     let raw_arch = env::var("NFLUX_CUDA_ARCH").unwrap_or_else(|_| "native".into());
-    // Blackwell sm_120 启用 sm_120a 以解锁硬件 cvt.rn.f16x2.e2m1x2 及 FP4/FP8 Tensor Core 指令。
-    let arch = if raw_arch == "sm_120" {
-        "sm_120a".to_owned()
+    // Blackwell sm_120 / Hopper sm_90 / B200 sm_100 在 native 下自动升级至架构加速后缀 (a)，
+    // 确保持续解锁硬件 cvt.rn.f16x2.e2m1x2、PDL 及 FP4/FP8 Tensor Core 指令。
+    let detected = if raw_arch == "native" {
+        Command::new("nvidia-smi")
+            .args(["--query-gpu=compute_cap", "--format=csv,noheader"])
+            .output()
+            .ok()
+            .and_then(|o| String::from_utf8(o.stdout).ok())
+            .and_then(|s| s.lines().next().map(|l| l.trim().to_owned()))
     } else {
-        raw_arch
+        None
+    };
+    let arch = match (raw_arch.as_str(), detected.as_deref()) {
+        ("sm_120", _) | ("native", Some("12.0")) => "sm_120a".to_owned(),
+        ("sm_100", _) | ("native", Some("10.0")) => "sm_100a".to_owned(),
+        ("sm_90", _) | ("native", Some("9.0")) => "sm_90a".to_owned(),
+        _ => raw_arch,
     };
     let output = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let status = Command::new(cuda.join("bin/nvcc"))

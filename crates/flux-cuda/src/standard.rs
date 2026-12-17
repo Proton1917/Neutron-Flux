@@ -65,7 +65,7 @@ impl StandardModel {
             (None, Some(s)) => &s.config,
             _ => unreachable!(),
         };
-        options.chunk_size = options.chunk_size.min(2048);
+        options.chunk_size = options.chunk_size.min(4096);
         let (quant_kind, quant_group, quant_sym, quant_auto_round, fp8_block_n, fp8_block_k) =
             match cfg.quant {
                 QuantFormat::Dense => (0, 0, 0, 0, 0, 0),

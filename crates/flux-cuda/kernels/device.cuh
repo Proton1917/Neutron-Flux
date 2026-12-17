@@ -97,11 +97,11 @@ struct Event {
 
 struct Device {
     static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16，常驻 Blackwell 128 MiB L2
-    static constexpr size_t ScratchX16Elems = 36 * 1024 * 1024; // 72 MiB FP16，覆盖 2048x17408 (Qwen3.8-27B) 预填充激活
+    static constexpr size_t ScratchX16Elems = 72 * 1024 * 1024; // 144 MiB FP16/BF16，单遍覆盖 4096x17408 (Qwen3.8-27B) 预填充激活与全 BF16 Chunk64 缓冲
     static constexpr size_t ScratchW4Bytes = 64 * 1024 * 1024;  // 64 MiB L2 常驻 FP4/FP8 权重条带（单遍覆盖 17408x5120 FP4 与 12288x5120 FP8）
     static constexpr size_t ScratchSW4Bytes = 8 * 1024 * 1024;  // 8 MiB 128x4 块缩放条带
-    static constexpr size_t ScratchX4Bytes = 36 * 1024 * 1024;  // 36 MiB FP4/FP8 激活（单遍覆盖 2048x17408 FP8）
-    static constexpr size_t ScratchSX4Bytes = 4 * 1024 * 1024;  // 4 MiB 128x4 激活缩放
+    static constexpr size_t ScratchX4Bytes = 72 * 1024 * 1024;  // 72 MiB FP4/FP8 激活（单遍覆盖 4096x17408 FP8）
+    static constexpr size_t ScratchSX4Bytes = 8 * 1024 * 1024;  // 8 MiB 128x4 / 1x128 激活缩放
     Stream stream, aux;
     Blas blas, blas_tc;
     BlasLt blas_lt;
@@ -112,14 +112,15 @@ struct Device {
     int fp8_cublas_min_count;
     int fp4_lt_min_count;
     bool fast_moe_f16;
-    bool gdn_bf16_state;
+    int gdn_state_mode; // 0=FP32, 1=BF16, 2=INT8(默认，实测 1K/4K 128/128 逐 token 一致且省近半显存)
+    bool fp8_blk_w8a8;
 
     Device()
         : blas_ws(64 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
           scratch_x16(ScratchX16Elems * sizeof(uint16_t)), scratch_w4(ScratchW4Bytes),
           scratch_sw4(ScratchSW4Bytes), scratch_x4(ScratchX4Bytes), scratch_sx4(ScratchSX4Bytes),
           lt_scales(64), cublas_min_count(65), fp8_cublas_min_count(16), fp4_lt_min_count(16),
-          fast_moe_f16(false), gdn_bf16_state(true) {
+          fast_moe_f16(false), gdn_state_mode(2), fp8_blk_w8a8(true) {
         float init_lt[8] = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
         check(cudaMemcpy(lt_scales.ptr, init_lt, sizeof(init_lt), cudaMemcpyHostToDevice));
         if (const char *env = std::getenv("NFLUX_CUBLAS_MIN_N")) {
@@ -139,7 +140,16 @@ struct Device {
             fast_moe_f16 = std::atoi(env) != 0;
         }
         if (const char *env = std::getenv("NFLUX_GDN_BF16")) {
-            gdn_bf16_state = std::atoi(env) != 0;
+            gdn_state_mode = std::atoi(env) != 0 ? 1 : 0;
+        }
+        if (const char *env = std::getenv("NFLUX_GDN_INT8")) {
+            if (std::atoi(env) != 0)
+                gdn_state_mode = 2;
+            else if (gdn_state_mode == 2)
+                gdn_state_mode = 1;
+        }
+        if (const char *env = std::getenv("NFLUX_FP8_BLK_W8A8")) {
+            fp8_blk_w8a8 = std::atoi(env) != 0;
         }
         check(cublasSetStream(blas.value, stream));
         check(cublasSetMathMode(blas.value, CUBLAS_PEDANTIC_MATH));
