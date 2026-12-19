@@ -1,5 +1,7 @@
 #pragma once
 #include "device.cuh"
+#include "nvfp4_tuning.h"
+#include <cstring>
 #include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp16.h>
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
@@ -4305,7 +4307,19 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
     auto &algo_cache = gpu.lt_algorithms;
     auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int r0, int strip) {
-        cublasLtMatmulDesc_t desc;
+        struct Descriptors {
+            cublasLtMatmulDesc_t desc = nullptr;
+            cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+            cublasLtMatmulPreference_t pref = nullptr;
+            ~Descriptors() {
+                if (pref) cublasLtMatmulPreferenceDestroy(pref);
+                if (a) cublasLtMatrixLayoutDestroy(a);
+                if (b) cublasLtMatrixLayoutDestroy(b);
+                if (c) cublasLtMatrixLayoutDestroy(c);
+                if (desc) cublasLtMatmulDescDestroy(desc);
+            }
+        } handles;
+        auto &desc = handles.desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
@@ -4318,34 +4332,100 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &sa_ptr, sizeof(sa_ptr)));
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &sx4, sizeof(sx4)));
 
-        cublasLtMatrixLayout_t lA, lB, lC;
+        auto &lA = handles.a, &lB = handles.b, &lC = handles.c;
         check(cublasLtMatrixLayoutCreate(&lA, CUDA_R_4F_E2M1, w.cols, strip, w.cols));
         check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, w.cols, count, w.cols));
         check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, count, w.rows));
         void *c_ptr = out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0);
 
-        LtAlgoKey key{4, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
+        auto launch = [&](const cublasLtMatmulAlgo_t &algo) {
+            return cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x4, lB, lt_sc + 3,
+                                  c_ptr, lC, c_ptr, lC, &algo, gpu.blas_ws.ptr, gpu.blas_ws.bytes, gpu.stream);
+        };
+        // Isolate timed direct NVFP4 shapes from MXFP4, unpacked strips and
+        // capture-only choices. All buffers on this path are cudaMalloc-aligned.
+        bool tune = gpu.nvfp4_lt_tune && w.bits == 5 && w.lt_w && w.lt_sw &&
+                    count >= Nvfp4Trial::MinRows && (reinterpret_cast<uintptr_t>(c_ptr) & 255) == 0;
+        LtAlgoKey key{tune ? 5 : 4, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
         auto it = algo_cache.find(key);
-        if (it == algo_cache.end()) {
-            cublasLtMatmulPreference_t pref;
-            check(cublasLtMatmulPreferenceCreate(&pref));
-            size_t ws_sz = gpu.blas_ws.bytes;
-            check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
-                                                       &ws_sz, sizeof(ws_sz)));
-            cublasLtMatmulHeuristicResult_t res{};
-            int found = 0;
-            check(cublasLtMatmulAlgoGetHeuristic(gpu.blas_lt.value, desc, lA, lB, lC, lC, pref, 1, &res,
-                                                 &found));
-            cublasLtMatmulPreferenceDestroy(pref);
-            require(found > 0, "Blackwell cublasLt FP4 未找到可用算法");
-            it = algo_cache.emplace(key, res.algo).first;
+        if (tune && it == algo_cache.end()) {
+            cudaStreamCaptureStatus capture;
+            check(cudaStreamIsCapturing(gpu.stream, &capture));
+            if (capture != cudaStreamCaptureStatusNone) {
+                tune = false;
+                key.kind = 4;
+                it = algo_cache.find(key);
+            }
         }
-        check(cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x4, lB, lt_sc + 3, c_ptr, lC,
-                             c_ptr, lC, &it->second, gpu.blas_ws.ptr, gpu.blas_ws.bytes, gpu.stream));
-        cublasLtMatrixLayoutDestroy(lA);
-        cublasLtMatrixLayoutDestroy(lB);
-        cublasLtMatrixLayoutDestroy(lC);
-        cublasLtMatmulDescDestroy(desc);
+        if (it != algo_cache.end()) {
+            check(launch(it->second));
+            return;
+        }
+
+        auto &pref = handles.pref;
+        check(cublasLtMatmulPreferenceCreate(&pref));
+        size_t ws_sz = gpu.blas_ws.bytes;
+        check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
+                                                   &ws_sz, sizeof(ws_sz)));
+        cublasLtMatmulHeuristicResult_t res[Nvfp4Trial::MaxCandidates]{};
+        int found = 0;
+        auto query = [&](int requested, cublasLtMatmulHeuristicResult_t *results, int *returned) {
+            return cublasLtMatmulAlgoGetHeuristic(gpu.blas_lt.value, desc, lA, lB, lC, lC, pref,
+                                                  requested, results, returned);
+        };
+        auto valid = [&](const cublasLtMatmulHeuristicResult_t &r) {
+            return r.state == CUBLAS_STATUS_SUCCESS && r.workspaceSize <= ws_sz;
+        };
+        // Keep the original single-candidate heuristic in slot zero even if
+        // requesting a longer list changes the order.
+        check(query(1, res, &found));
+        require(found == 1 && valid(res[0]), "Blackwell cublasLt FP4 未找到可用算法");
+        Nvfp4Trial trial;
+        if (tune) {
+            cublasLtMatmulHeuristicResult_t extra[Nvfp4Trial::MaxCandidates]{};
+            int returned = 0;
+            auto status = query(Nvfp4Trial::MaxCandidates, extra, &returned);
+            if (status != CUBLAS_STATUS_NOT_SUPPORTED) {
+                check(status);
+                for (int i = 0; i < returned && found < Nvfp4Trial::MaxCandidates; ++i) {
+                    if (!valid(extra[i]))
+                        continue;
+                    auto same = [&](const cublasLtMatmulHeuristicResult_t &r) {
+                        return std::memcmp(&r.algo, &extra[i].algo, sizeof(r.algo)) == 0;
+                    };
+                    if (std::none_of(res, res + found, same))
+                        res[found++] = extra[i];
+                }
+            }
+        }
+        if (found > 1) {
+            Event start, stop;
+            // lt_set_alpha and lt_update_alpha_only set beta=0. Trials can
+            // overwrite C/D on the same stream without accumulating into it.
+            trial.run(found, [&](int i, float *ms) {
+                if (ms)
+                    check(cudaEventRecord(start.value, gpu.stream));
+                auto result = launch(res[i].algo);
+                if (i != 0 && result == CUBLAS_STATUS_NOT_SUPPORTED)
+                    return false;
+                check(result);
+                if (ms) {
+                    check(cudaEventRecord(stop.value, gpu.stream));
+                    check(cudaEventSynchronize(stop.value));
+                    check(cudaEventElapsedTime(ms, start.value, stop.value));
+                }
+                return true;
+            });
+        }
+        // Execute the winner again. The last trial may have used a different algorithm.
+        check(launch(res[trial.selected].algo));
+        algo_cache.emplace(key, res[trial.selected].algo);
+        if (tune)
+            std::fprintf(stderr, "nflux:nvfp4-lt {\"m\":%d,\"n\":%d,\"k\":%d,\"bf16\":%d,"
+                         "\"candidates\":%d,\"measured\":%d,\"selected\":%d,"
+                         "\"first_ms\":%.9g,\"best_ms\":%.9g}\n",
+                         strip, count, w.cols, key.out_bf16, found, trial.measured, trial.selected,
+                         trial.first_ms, trial.best_ms);
     };
 
     if (w.lt_w && w.lt_sw) {

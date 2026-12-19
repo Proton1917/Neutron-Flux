@@ -11,20 +11,58 @@ import sys
 
 BENCHMARK_ID = "3b3ba19b-a662-4d83-9339-6a365328364b"
 METRICS = ("prefill_tps", "decode_tps", "ttft_s")
+EXPERIMENTS = {
+    "dispatch": ("baseline", "auto"),
+    "nvfp4-lt": ("baseline", "tuned"),
+    "nvfp4-mtp": ("baseline", "fixed5"),
+}
+LT_PREFIX = "nflux:nvfp4-lt "
+FIXED5_MARKER = "nflux:nvfp4-mtp fixed5"
 
 
-def run(mode, command):
-    env = dict(os.environ, NFLUX_CUDA_DISPATCH=mode)
+def run(mode, env, command):
     process = subprocess.run(command, env=env, capture_output=True, text=True)
     if process.returncode:
         raise ValueError(f"{mode} {command[1]} failed: {process.stderr.strip()}")
-    return json.loads(process.stdout)
+    return json.loads(process.stdout), process.stderr.splitlines()
 
 
-def measure(args, mode, expected_tokens):
+def experiment_log(mode, lines):
+    # Check actual execution, including when testing against an older nflux binary.
+    if (FIXED5_MARKER in lines) != (mode == "fixed5"):
+        raise ValueError(f"{mode}: unexpected or missing NVFP4 fixed5 marker")
+    trials = [json.loads(line[len(LT_PREFIX):]) for line in lines if line.startswith(LT_PREFIX)]
+    if mode != "tuned":
+        if trials:
+            raise ValueError(f"{mode}: unexpected NVFP4 Lt tuning")
+        return []
+    for trial in trials:
+        if (any(type(trial[key]) is not int for key in ("m", "n", "k", "candidates", "measured", "selected"))
+                or min(trial["m"], trial["n"], trial["k"]) <= 0
+                or not 0 <= trial["measured"] <= trial["candidates"]
+                or not 0 <= trial["selected"] < trial["candidates"]):
+            raise ValueError(f"invalid NVFP4 Lt trial: {trial}")
+    if not any(t["n"] >= 512 and t["measured"] >= 2 for t in trials):
+        raise ValueError("NVFP4 Lt did not time at least two candidates for a prefill shape (n >= 512)")
+    return trials
+
+
+def mtp_metrics(row, mode, label):
+    drafted, accepted, rounds = row["drafted"], row["accepted"], row["rounds"]
+    if (any(type(n) is not int for n in (drafted, accepted, rounds)) or rounds <= 0
+            or not 0 <= accepted <= drafted <= rounds * (5 if mode == "fixed5" else 7)
+            or (mode == "fixed5" and drafted < 5)
+            or not math.isclose(row["tokens_per_round"], 1 + accepted / rounds)):
+        raise ValueError(f"{label}: inconsistent MTP counters")
+    row["drafted_per_round"] = drafted / rounds
+    # Confidence filtering can suppress all proposals. In that case the rate is undefined.
+    row["acceptance_rate"] = accepted / drafted if drafted else None
+
+
+def measure(args, mode, env, expected_tokens):
     # One unscored pass per shape to include graph and algorithm setup only in warmup.
     schedule = args.lengths * (1 + args.repeats)
-    report = run(mode, [
+    report, lines = run(mode, env, [
         args.nflux, "bench", "--backend", "cuda", "--suite", "corpus",
         "--model", args.model, "--input-file", args.input_file, "--benchmark-id", BENCHMARK_ID,
         "--lengths", ",".join(map(str, schedule)), "--output-tokens", str(args.output_tokens),
@@ -37,6 +75,12 @@ def measure(args, mode, expected_tokens):
     if len(report["runs"]) != len(schedule):
         raise ValueError(f"{mode} returned an unexpected number of measurements")
 
+    trials = experiment_log(mode, lines)
+    metrics = METRICS
+    if args.experiment == "nvfp4-mtp":
+        metrics += ("drafted_per_round", "acceptance_rate", "tokens_per_round",
+                    "draft_s", "verify_s", "commit_s")
+    warmup = {}
     samples = {length: [] for length in args.lengths}
     for index, (length, row) in enumerate(zip(schedule, report["runs"])):
         label = f"{mode} input={length} pass={index // len(args.lengths)}"
@@ -50,14 +94,26 @@ def measure(args, mode, expected_tokens):
         if tokens != reference:
             i = next(i for i, token in enumerate(tokens) if token != reference[i])
             raise ValueError(f"{label}: token_ids[{i}]={tokens[i]}, baseline={reference[i]}")
-        if index >= len(args.lengths):
-            for key in METRICS:
-                value = row[key]
-                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
-                    raise ValueError(f"{label}: invalid {key}={value}")
+        if args.experiment == "nvfp4-mtp":
+            mtp_metrics(row, mode, label)
+        for key in metrics:
+            value = row[key]
+            if key == "acceptance_rate" and value is None:
+                continue
+            if (type(value) not in (int, float) or not math.isfinite(value)
+                    or value < 0 or (key in METRICS and value == 0)):
+                raise ValueError(f"{label}: invalid {key}={value}")
+        if index < len(args.lengths):
+            warmup[length] = row["ttft_s"]
+        else:
             samples[length].append(row)
-    return {length: {key: median(row[key] for row in rows) for key in METRICS}
-            for length, rows in samples.items()}
+    medians = {}
+    for length, rows in samples.items():
+        medians[length] = {}
+        for key in metrics:
+            values = [r[key] for r in rows if r[key] is not None]
+            medians[length][key] = median(values) if values else None
+    return medians, warmup, trials
 
 
 def main():
@@ -65,6 +121,7 @@ def main():
     parser.add_argument("--nflux", default="target/release/nflux")
     parser.add_argument("--model", required=True)
     parser.add_argument("--input-file", required=True)
+    parser.add_argument("--experiment", choices=EXPERIMENTS, default="dispatch")
     parser.add_argument("--lengths", default="1024,4096", help="comma-separated input lengths")
     parser.add_argument("--output-tokens", type=int, default=128)
     parser.add_argument("--context-length", type=int, help="default: longest input plus output")
@@ -78,27 +135,46 @@ def main():
         parser.error("provide distinct positive input lengths")
     if args.repeats < 1 or args.output_tokens < 2 or not 1 <= args.chunk_size <= 4096:
         parser.error("requires repeats >= 1, output tokens >= 2 and chunk size in 1..4096")
+    if args.experiment == "nvfp4-lt":
+        if args.chunk_size % 16 or any(min(n, args.chunk_size) < 512 or min(n, args.chunk_size) % 16
+                                       for n in args.lengths):
+            parser.error("nvfp4-lt requires chunk size and first prefill blocks >= 512 and divisible by 16")
+    if args.experiment == "nvfp4-mtp" and (args.decode != "mtp" or args.output_tokens < 8):
+        parser.error("nvfp4-mtp requires --decode mtp and at least 8 output tokens")
     minimum = max(max(args.lengths) + args.output_tokens, 40)
     if args.context_length is None:
         args.context_length = minimum
     if args.context_length < minimum:
         parser.error("context must fit each input plus output and the 32+8 corpus warmup")
     args.chunk_size = min(args.context_length, args.chunk_size)
+    if args.experiment == "nvfp4-lt":
+        # Keep the chunk aligned if a shorter context caps the requested size.
+        # The first block still covers the input. Any tail can use the default kernel.
+        args.chunk_size -= args.chunk_size % 16
 
     tokens = {}
     results = {}
+    warmup = {}
+    diagnostics = {}
     device = None
-    for mode in ("baseline", "auto"):
-        info = run(mode, [args.nflux, "inspect", "--model", args.model])
+    for mode in EXPERIMENTS[args.experiment]:
+        dispatch = mode if args.experiment == "dispatch" else "auto"
+        env = dict(os.environ, NFLUX_CUDA_DISPATCH=dispatch,
+                   NFLUX_NVFP4_LT_TUNE="1" if mode == "tuned" else "0",
+                   NFLUX_NVFP4_MTP_FIXED5="1" if mode == "fixed5" else "0")
+        info, _ = run(mode, env, [args.nflux, "inspect", "--model", args.model])
         cuda = info["cuda"]
         current = {"device": info["device"], "sm_count": cuda["sm_count"], "l2_bytes": cuda["l2_bytes"]}
-        if cuda["dispatch"] != mode or (device is not None and current != device):
+        if cuda["dispatch"] != dispatch or (device is not None and current != device):
             raise ValueError(f"{mode}: unexpected CUDA device or dispatch mode")
         device = current
-        results[mode] = measure(args, mode, tokens)
+        results[mode], warmup[mode], trials = measure(args, mode, env, tokens)
+        if trials:
+            diagnostics["lt_trials"] = trials
     print(json.dumps({**device,
                       "benchmark_id": BENCHMARK_ID, "config": vars(args), "same_token_ids": True,
-                      "medians": results}, indent=2, ensure_ascii=False))
+                      "medians": results, "warmup_ttft_s": warmup, **diagnostics},
+                     indent=2, ensure_ascii=False))
 
 
 if __name__ == "__main__":

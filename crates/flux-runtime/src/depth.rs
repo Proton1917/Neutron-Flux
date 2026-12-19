@@ -32,6 +32,7 @@ impl DepthCost {
 }
 
 pub(crate) struct Native {
+    fixed: Option<usize>,
     elapsed: f64,
     tokens: f64,
     weight: f64,
@@ -41,8 +42,9 @@ pub(crate) struct Native {
 }
 
 impl Native {
-    pub(crate) fn new(depth: usize) -> Self {
+    pub(crate) fn new(depth: usize, fixed: Option<usize>) -> Self {
         Self {
+            fixed,
             elapsed: 0.,
             tokens: 0.,
             weight: 0.,
@@ -73,6 +75,9 @@ impl Native {
     }
 
     fn depth(&self, limit: usize) -> usize {
+        if let Some(fixed) = self.fixed {
+            return fixed.min(limit);
+        }
         // 从实测长度不同的轮次估算每多预测一个位置需要的草拟和验证时间。
         if self.rounds < 6 || self.rounds.is_multiple_of(12) {
             return limit;
@@ -198,5 +203,26 @@ impl Adaptive {
             slot[usize::from(self.after_full)].update(i < accepted);
         }
         self.after_full = depth > 0 && accepted == depth;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Native;
+
+    #[test]
+    fn fixed_chain_respects_token_budget_and_skips_adaptive_shortening() {
+        let mut fixed = Native::new(7, Some(5));
+        let mut adaptive = Native::new(7, None);
+        for round in 0..10 {
+            let offered = if round % 2 == 0 { 4 } else { 7 };
+            for plan in [&mut fixed, &mut adaptive] {
+                plan.record(offered, 1, offered as f64, false);
+            }
+        }
+        assert_eq!(adaptive.choose(7).depth, 4);
+        for limit in 0..=7 {
+            assert_eq!(fixed.choose(limit).depth, limit.min(5));
+        }
     }
 }

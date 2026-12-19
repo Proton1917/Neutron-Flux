@@ -356,7 +356,14 @@ pub(crate) async fn generate<B: Backend>(
         uniforms: vec![0.0; width - 1],
     };
     let mut adaptive = (options.decode == DecodeMode::Auto).then(|| Adaptive::new(width - 1));
-    let mut native = (options.decode == DecodeMode::Mtp).then(|| Native::new(width - 1));
+    let mut native = (options.decode == DecodeMode::Mtp).then(|| {
+        let fixed = if job.request.sampling.temperature == 0. {
+            model.borrow().fixed_greedy_mtp_depth()
+        } else {
+            None
+        };
+        Native::new(width - 1, fixed)
+    });
     match &mut active.logits {
         Scores::Dense(logits) => generation.next(logits)?,
         Scores::Ranked(_, scores) => {

@@ -119,6 +119,7 @@ struct LtAlgoKeyHash {
 struct Device {
     const Dispatch dispatch;
     std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> lt_algorithms;
+    bool nvfp4_lt_tune = false;
     bool m37_smem_ready = false;
     bool fa2_smem_ready[2] = {};
     static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16 暂存区
