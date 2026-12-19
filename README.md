@@ -14,7 +14,9 @@
 
 # Neutron Flux
 
-**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. The macOS build uses Metal on Apple Silicon. The [Linux build](docs/CUDA.md) uses CUDA on NVIDIA GPUs. Both backends read quantized checkpoints directly.
+**Neutron Flux is an LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs.
+
+The macOS build uses Metal on Apple Silicon. The [Linux build](docs/CUDA.md) uses CUDA on NVIDIA GPUs. Both backends read quantized checkpoints directly.
 
 On an RTX PRO 6000 Blackwell, a single stream decoded **1,102.4 tok/s** at 4K in a repeated C++ passage (prefill **5,101 tok/s**; 1K prefill **6,428 tok/s**). A Chinese image critique with temperature 1.0 reached **457.9 tok/s** at 3,428 input tokens (short Chinese chat **472.3 tok/s**). All numbers are medians of seven runs. [See the full measurements](docs/BENCHMARKS.md#nvidia-g4).
 
@@ -129,6 +131,8 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
 
 `Qwen35` covers the `qwen3_5` family of model types. On Linux, `--kv fp8` is available for this family. Qwen4 MoE requires `--kv bf16`. At load time, `--decode auto` selects a path using the backend profile, checkpoint and draft settings.
+
+On CUDA, `nflux inspect --model "$MODEL"` reports the GPU's SM count, L2 size and [dispatch policy](docs/CUDA.md#device-aware-dispatch). At startup, `nflux serve` reports the active request limit for the loaded model. The runtime checks memory again for each prompt.
 
 To add a backend, implement the [execution traits](crates/flux-runtime/src/executor.rs) in a separate crate and select it at compile time with `Runtime::load_with::<MyModel>`. Native Windows CUDA, AMD ROCm and Huawei Ascend still require platform support. See the [backend integration guide](docs/ARCHITECTURE.md#接入新的计算后端) and [validation instructions](validation/README.md).
 

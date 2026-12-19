@@ -62,6 +62,9 @@ impl<const M: bool, const SHORT: bool> MemoryPolicy for Counter<M, SHORT> {
     fn headroom(&self) -> Result<usize> {
         Ok(*self.capacity)
     }
+    fn session_base_bytes(&self) -> Option<usize> {
+        (!M).then_some(8)
+    }
     fn under_pressure(&self) -> Result<bool> {
         assert!(M, "fixed-residency backend was polled");
         Ok(self.pressure)
@@ -206,6 +209,42 @@ fn options(decode: DecodeMode) -> Options {
         decode,
         ..Options::default()
     }
+}
+
+#[test]
+fn active_jobs_fit_private_state_and_one_kv_page() {
+    let limits = Limits {
+        requests: 512,
+        active: 256,
+        snapshots: 64,
+    };
+    // Synthetic budgets in MiB: 21 GiB loaded, 1 GiB headroom, 512 MiB PLE.
+    let slots = |gib: usize, extra: usize| {
+        let available = ((gib - 22) * 1024 - 512).saturating_sub(extra);
+        limits.active_for_budget(available, 76, 56)
+    };
+    assert_eq!(slots(96, 0), 256);
+    assert_eq!(slots(32, 0), 73);
+    assert_eq!(slots(32, 1024), 65);
+    assert_eq!(slots(32, 10 * 1024), 1);
+    assert_eq!(limits.active_for_budget(100, 0, 0), 256);
+    assert_eq!(limits.active_for_budget(100, usize::MAX, 1), 1);
+}
+
+#[test]
+fn worker_uses_cache_budget_only_when_backend_opts_in() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_tokenizer(dir.path())?;
+    let mut config = options(DecodeMode::Plain);
+    // 8 private bytes plus one 16-byte page per session, with a static cap of 2.
+    for (available, expected) in [(48, 2), (47, 1), (0, 1)] {
+        config.ple_cache_bytes = 4096 - available;
+        let runtime = Runtime::load_with::<Counter<false>>(dir.path(), config.clone())?;
+        assert_eq!(runtime.active_limit(), expected);
+    }
+    let fixed = Runtime::load_with::<Counter<true>>(dir.path(), config)?;
+    assert_eq!(fixed.active_limit(), 2);
+    Ok(())
 }
 
 async fn run(runtime: &Runtime, tokens: &[u32]) -> Result<(Metrics, usize)> {

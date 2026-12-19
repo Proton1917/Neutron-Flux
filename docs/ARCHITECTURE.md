@@ -26,7 +26,7 @@
 | --- | --- |
 | `Backend` | 绑定会话类型和并发上限，实现加载、创建会话、复制前缀、预填充和单步生成。通过草稿宽度、批量上限和视觉配置启用对应的扩展方法。 |
 | `SessionState` | 报告已提交的 token 数和会话独占的内存字节数。分叉后各会话可以独立追加 token。 |
-| `MemoryPolicy` | 报告内存预算、已用量和可用余量。需要动态调节权重驻留时，启用 `MANAGES_RESIDENCY` 并实现压力检测与回收方法。 |
+| `MemoryPolicy` | 报告内存预算、已用量和可用余量。实现 `session_base_bytes()` 可按加载后的内存预算下调活跃任务上限，默认采用 `Backend::LIMITS.active`。需要动态调节权重驻留时，启用 `MANAGES_RESIDENCY` 并实现压力检测与回收方法。 |
 
 实现 `Backend::load` 时，先调用 `BACKEND.prepare(root, options)?`，再按解析后的架构和选项创建设备资源。`Runtime::load_with` 调用后端的加载器，模型通过 `options()` 返回最终配置。固定驻留后端默认跳过解码期间的压力轮询。具体上限与回收策略见[模型与会话内存](MEMORY.md)。
 

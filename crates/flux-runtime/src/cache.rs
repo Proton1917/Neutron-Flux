@@ -197,6 +197,15 @@ impl<B: Backend> PrefixCache<B> {
         prompt
     }
 
+    /// Estimate one private session and one writable KV page per active job.
+    /// Admission still accounts for the actual prompt and planned output.
+    pub(crate) fn active_limit(&self, model: &RefCell<B>) -> Result<usize> {
+        let Some(base) = model.borrow().session_base_bytes() else {
+            return Ok(B::LIMITS.active);
+        };
+        Ok(B::LIMITS.active_for_budget(self.available(model)?, base, self.page_bytes))
+    }
+
     fn available(&self, model: &RefCell<B>) -> Result<usize> {
         let model = model.borrow();
         let allocated = model.allocated_bytes();

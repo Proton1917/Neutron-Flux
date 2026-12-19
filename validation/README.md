@@ -17,6 +17,25 @@ cargo test -p flux-runtime --no-default-features --locked
 | macOS Metal | [Qwen4 逐层参考](#qwen4-文本前向参考计算)、[图文输入](#图文输入)、[稠密 Llama](#稠密-llama) |
 | 已启动的 Qwen4 服务 | [双协议、共享前缀和长文档](#实际服务与长文档) |
 
+## CUDA 调度对照
+
+在仓库根目录用 C++17 编译器检查[调度阈值](cuda_dispatch.cpp)。这一步可在没有 GPU 和 CUDA SDK 的机器上运行。测试覆盖 188 SM 的基线、模拟的 170 SM 配置、未知参数回退、BF16 写回、条带对齐和容量边界。
+
+```sh
+mkdir -p .work
+c++ -std=c++17 -O2 validation/cuda_dispatch.cpp -o .work/dispatch-test
+.work/dispatch-test
+```
+
+在目标 GPU 上按 [CUDA 指南](../docs/CUDA.md#validation-on-a-cuda-host)先用真实权重检查数值、路由和会话状态。将 `MODEL` 指向同一检查点，`CORPUS` 指向足够长的[基准语料](../docs/BENCHMARKS.md)，固定同一块空闲 GPU。构建 release 后分别测试普通解码和检查点支持的 MTP。
+
+```sh
+python -B validation/cuda_dispatch.py --model "$MODEL" --input-file "$CORPUS" \
+  --lengths 1024,4096 --decode plain --kv bf16 --repeats 5
+```
+
+[对照脚本](cuda_dispatch.py)分别以 `NFLUX_CUDA_DISPATCH=baseline` 和 `auto` 启动独立进程。每档长度预热一次，计时轮次取中位数。脚本核对设备、配置、空缓存状态及所有贪心输出 ID。若出现差异，脚本报告首个分歧位置并以非零状态退出。核对通过后输出首 token 延迟、预填充和生成吞吐。支持 MTP 的模型可改用 `--decode mtp` 重测。
+
 ## Qwen4 文本前向参考计算
 
 在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。

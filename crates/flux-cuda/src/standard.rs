@@ -150,6 +150,7 @@ impl StandardModel {
                 &ffi_cfg,
                 options.context_length,
                 options.chunk_size,
+                &device.caps,
             )
         })?;
         let model = Self {
@@ -259,6 +260,10 @@ impl StandardModel {
 
     pub fn page_tokens(&self) -> usize {
         unsafe { ffi::nf_std_page_tokens() }
+    }
+
+    pub(super) fn session_base_bytes(&self) -> usize {
+        unsafe { ffi::nf_std_session_base_bytes(self.handle) }
     }
 
     pub fn kv_page_bytes(&self) -> usize {

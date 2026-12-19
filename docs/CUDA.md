@@ -43,6 +43,16 @@ Omit `NFLUX_CUDA_ARCH` for native detection. The [build script](../crates/flux-c
 | Clients | [Chat Completions and Responses](API.md), streaming, reasoning effort, function calls, Pro |
 | Benchmarks | `--suite corpus`, `--suite prefix`, `--suite full` |
 
+## Device-aware dispatch
+
+`nflux inspect --model "$MODEL"` reports `cuda.sm_count`, `cuda.l2_bytes` and `cuda.dispatch`. `nflux backends` describes the binary and runs without a device. The CUDA worker reads the current device properties at startup and reuses them during graph capture and execution.
+
+The default `NFLUX_CUDA_DISPATCH=auto` scales the FP8 Split-K, Move-37 and packed matrix launch thresholds with the number of streaming multiprocessors (SMs). For example, with 176 thread blocks and at least 16 reduction groups, the FP32 accumulation path selects four splits at 188 SMs and two at 170 SMs. The BF16 output path always uses a single writer. The intermediate precision rule stays fixed across devices.
+
+For weights that need unpacking, the [host policy](../crates/flux-cuda/kernels/dispatch.h) targets half the L2 capacity per temporary strip, subject to scratch capacity and row alignment. Direct cuBLASLt weights bypass this step. Algorithm choices and shared memory setup are scoped to each engine.
+
+Use `NFLUX_CUDA_DISPATCH=baseline` to compare against the original 188-SM thresholds and scratch limits. Both modes use the same memory admission policy. After model loading, `nflux serve` prints `active_limit` based on available memory, initial per-session allocations and one writable KV page. Longer prompts, images and speculative state may reduce feasible concurrency further. See [the comparison procedure](../validation/README.md#cuda-调度对照) for correctness and timing checks.
+
 ## What a decode step does
 
 The following example uses the Qwen4 MoE checkpoint above. The [shared runtime](ARCHITECTURE.md) dispatches directly to the compiled CUDA model for prefill, decoding and verification.

@@ -23,6 +23,7 @@ pub struct Runtime {
     supports_images: bool,
     options: Options,
     load_seconds: f64,
+    active_limit: usize,
     sender: mpsc::UnboundedSender<Job>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -92,6 +93,8 @@ impl Runtime {
                             worker.tokenizer.clone(),
                             worker.options.clone(),
                             worker.model.borrow().vision_config().is_some(),
+                            // No jobs can acquire permits before the worker starts.
+                            worker.active.available_permits(),
                         );
                         if ready.send(Ok(info)).is_ok() {
                             scheduler
@@ -103,13 +106,14 @@ impl Runtime {
                     }
                 }
             })?;
-        let (tokenizer, options, supports_images) =
+        let (tokenizer, options, supports_images, active_limit) =
             loaded.recv().map_err(|_| EngineError::Unavailable)??;
         Ok(Self {
             tokenizer,
             supports_images,
             options,
             load_seconds: start.elapsed().as_secs_f64(),
+            active_limit,
             sender,
             slots: Arc::new(Semaphore::new(limits.requests)),
             shutdown,
@@ -123,6 +127,11 @@ impl Runtime {
 
     pub fn load_seconds(&self) -> f64 {
         self.load_seconds
+    }
+
+    /// Maximum active jobs selected at load time, including prefill.
+    pub fn active_limit(&self) -> usize {
+        self.active_limit
     }
 
     pub fn options(&self) -> &Options {
@@ -228,13 +237,15 @@ impl<B: Backend> Worker<B> {
             "后端返回的序列、分页或解码配置无效"
         );
         let cache = PrefixCache::new(&model, &options);
+        let model = Rc::new(RefCell::new(model));
+        let active_limit = cache.active_limit(&model)?;
         let worker = Self {
-            model: Rc::new(RefCell::new(model)),
+            model,
             batcher: Batcher::new(),
             tokenizer,
             options,
             cache,
-            active: Arc::new(Semaphore::new(B::LIMITS.active)),
+            active: Arc::new(Semaphore::new(active_limit)),
         };
         Ok((worker, scheduler))
     }

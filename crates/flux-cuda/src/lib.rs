@@ -51,25 +51,48 @@ pub struct DeviceInfo {
     pub allocated_bytes: usize,
 }
 
-pub struct Gpu(DeviceInfo);
+pub struct Gpu {
+    info: DeviceInfo,
+    caps: ffi::DeviceCaps,
+}
 
 impl Gpu {
     pub fn new() -> Result<Self> {
         let mut name = [0; 256];
-        ffi::check(unsafe { ffi::nf_device(name.as_mut_ptr(), name.len()) })?;
+        let mut caps = ffi::DeviceCaps::default();
+        ffi::check(unsafe { ffi::nf_device(name.as_mut_ptr(), name.len(), &mut caps) })?;
         let memory = Memory::read()?;
-        Ok(Self(DeviceInfo {
-            name: unsafe { CStr::from_ptr(name.as_ptr()) }
-                .to_str()?
-                .to_owned(),
-            recommended_bytes: memory.total.saturating_sub(1 << 30) as u64,
-            max_buffer_bytes: memory.total,
-            allocated_bytes: 0,
-        }))
+        Ok(Self {
+            caps,
+            info: DeviceInfo {
+                name: unsafe { CStr::from_ptr(name.as_ptr()) }
+                    .to_str()?
+                    .to_owned(),
+                recommended_bytes: memory.total.saturating_sub(1 << 30) as u64,
+                max_buffer_bytes: memory.total,
+                allocated_bytes: 0,
+            },
+        })
     }
 
     pub fn info(&self) -> &DeviceInfo {
-        &self.0
+        &self.info
+    }
+
+    pub fn sm_count(&self) -> i32 {
+        self.caps.sm_count
+    }
+
+    pub fn l2_bytes(&self) -> i32 {
+        self.caps.l2_bytes
+    }
+
+    pub fn dispatch_mode(&self) -> &'static str {
+        if self.caps.baseline != 0 {
+            "baseline"
+        } else {
+            "auto"
+        }
     }
 }
 
@@ -143,7 +166,13 @@ impl Qwen4Model {
         let device = Gpu::new()?;
         let mut handle = ptr::null_mut();
         ffi::check(unsafe {
-            ffi::nf_create(&mut handle, options.context_length, options.chunk_size, mtp)
+            ffi::nf_create(
+                &mut handle,
+                options.context_length,
+                options.chunk_size,
+                mtp,
+                &device.caps,
+            )
         })?;
         let mut model = Self {
             handle,
@@ -819,6 +848,14 @@ impl Model {
         match self {
             Self::Qwen4(m) => m.max_batch(),
             Self::Standard(m) => m.max_batch(),
+        }
+    }
+
+    /// Device allocation for an empty session, before KV pages or lazy verification buffers.
+    pub fn session_base_bytes(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => unsafe { ffi::nf_session_base_bytes(m.handle) },
+            Self::Standard(m) => m.session_base_bytes(),
         }
     }
 

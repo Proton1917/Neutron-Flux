@@ -32,6 +32,11 @@ impl MemoryPolicy for Model {
         Ok(Memory::read()?.headroom())
     }
 
+    #[cfg(target_os = "linux")]
+    fn session_base_bytes(&self) -> Option<usize> {
+        Some(Model::session_base_bytes(self))
+    }
+
     #[cfg(target_os = "macos")]
     const MANAGES_RESIDENCY: bool = true;
 

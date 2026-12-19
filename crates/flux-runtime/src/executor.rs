@@ -14,9 +14,20 @@ use flux_models::{
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub requests: usize,
+    /// Maximum active jobs. A backend may opt into a lower limit at load time.
     pub active: usize,
     /// Maximum cached prefixes. Zero disables storing snapshots.
     pub snapshots: usize,
+}
+
+impl Limits {
+    pub(crate) fn active_for_budget(self, available: usize, base: usize, page: usize) -> usize {
+        // Allow one request to reach normal admission and its detailed memory error.
+        available
+            .checked_div(base.saturating_add(page))
+            .unwrap_or(self.active)
+            .clamp(1, self.active)
+    }
 }
 
 /// Length counts committed tokens. Shared KV pages are excluded from private bytes.
@@ -36,6 +47,12 @@ pub trait MemoryPolicy {
     fn recommended_bytes(&self) -> usize;
     fn allocated_bytes(&self) -> usize;
     fn headroom(&self) -> Result<usize>;
+
+    /// Fixed device bytes per fresh session, excluding KV pages. Reporting this
+    /// opts into sizing the worker once after load. None keeps the static limit.
+    fn session_base_bytes(&self) -> Option<usize> {
+        None
+    }
 
     /// Headroom for KV growth may need to account for mapped, nonresident weights.
     fn kv_headroom(&self, _allocated: usize) -> Result<usize> {

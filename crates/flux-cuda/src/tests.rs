@@ -399,6 +399,7 @@ fn batch_decode_matches_single_steps() -> Result<()> {
     let short_len = 64usize;
     let long_len = model.page_tokens() + 32;
     let mut short_base = model.new_session()?;
+    assert_eq!(short_base.private_bytes(), model.session_base_bytes());
     model.prefill(&mut short_base, &ids, short_len, Output::None)?;
     let mut long_base = model.new_session()?;
     while long_base.len() < long_len {
@@ -643,6 +644,7 @@ fn standard_model_batch_and_reference() -> Result<()> {
             .as_str(),
     )?;
     let mut base = model.new_session()?;
+    assert_eq!(base.private_bytes(), model.session_base_bytes());
     model.prefill(&mut base, &ids, 32, Output::None)?;
     let batch_size = 10usize;
     let mut batched = Vec::with_capacity(batch_size);
