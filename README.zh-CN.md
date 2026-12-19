@@ -37,6 +37,8 @@ export PATH="$PWD/target/release:$PATH"
 nflux backends
 ```
 
+开发和性能分析用 `release`，保留源码行号。发布时运行 `cargo build --profile dist --locked`，使用 `target/dist/nflux`。两套配置的优化选项相同，发布版在链接时剥离符号。
+
 `nflux backends` 无需打开权重或初始化 GPU，以 JSON 输出当前构建的[能力表](#后端支持)。先按模型架构查看可用的 KV 缓存格式和解码器，再用 `nflux inspect --model "$MODEL"` 检查本机权重、分词器和设备。
 
 将 `MODEL` 指向本机模型目录。权重分片、索引、配置与分词器放在一起。引擎从 `config.json` 读取模型架构，推理时无需安装 Python 或 MLX。

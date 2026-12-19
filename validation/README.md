@@ -1,5 +1,20 @@
 # 推理验证
 
+## 构建产物
+
+在同一工具链和目标架构下构建两个版本。以下命令比较主程序大小和后端能力，运行时需要相应的动态库，检查过程无需加载权重。
+
+```sh
+cargo build --release --locked
+cargo build --profile dist --locked
+wc -c target/release/nflux target/dist/nflux
+target/release/nflux backends > target/release/backends.json
+target/dist/nflux backends > target/dist/backends.json
+cmp target/release/backends.json target/dist/backends.json
+```
+
+两份能力表应一致，发布版主程序应更小。Linux 上可用 `readelf -SW` 检查两个文件，确认 `release` 保留 `.debug_line`，`dist` 已去除主程序的调试段和静态符号表。
+
 ## 共享运行时
 
 在仓库根目录分别执行以下命令。第一条检查模型与后端选项的组合，第二条关掉 `flux-runtime` 的默认 `native` 特性，用确定性测试后端运行请求。两条命令均可在没有 CUDA 或 Metal SDK 的环境中单独运行。
