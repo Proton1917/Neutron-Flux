@@ -1,7 +1,7 @@
 use std::path::Path;
 
 use anyhow::{Result, bail, ensure};
-use flux_models::{Architecture, ModelInfo, ple::PleStats};
+use flux_models::{Architecture, ple::PleStats};
 use objc2::rc::autoreleasepool;
 
 use crate::{DeviceInfo, DraftPlan, Forward, Gpu, Memory, Options, Output, Proposal, llama, qwen4};
@@ -60,15 +60,14 @@ impl Model {
     }
 
     pub fn load(root: &Path, options: Options) -> Result<Self> {
-        let info = ModelInfo::open(root)?;
-        let options = options.resolve(root, &info)?;
+        let (architecture, options) = crate::BACKEND.prepare(root, options)?;
         ensure!(
             Memory::pressure_level()? == 1,
             "系统内存压力较高，已暂停加载模型"
         );
         autoreleasepool(|_| {
             let gpu = Gpu::new()?;
-            let model = match info.architecture {
+            let model = match architecture {
                 Architecture::Llama => {
                     Self::Llama(Box::new(llama::Llama::load(root, gpu, options)?))
                 }

@@ -8,6 +8,7 @@ mod model;
 mod qwen4;
 
 pub use device::{DeviceInfo, Gpu};
+pub use flux_models::backend::METAL as BACKEND;
 pub use flux_models::execution::{
     DecodeMode, DraftPlan, Forward, KvFormat, Options, Output, Proposal, RankedToken,
 };

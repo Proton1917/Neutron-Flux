@@ -6,11 +6,12 @@ use std::{
 };
 
 use anyhow::Result;
+use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
 use flux_models::{ModelInfo, ple::PleMode, text::Tokenizer};
 use flux_runtime::Runtime;
-use flux_runtime::backend::{DecodeMode, Gpu, KvFormat, Options};
+use flux_runtime::backend::{BACKEND, DecodeMode, Gpu, KvFormat, Options};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -27,6 +28,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 列出当前构建的后端与模型选项，无需加载权重或初始化设备
+    Backends,
     /// 检查分片、模型配置、分词器和 GPU
     Inspect {
         #[arg(long)]
@@ -80,27 +83,96 @@ enum Command {
     },
 }
 
+fn kv_name(kv: KvFormat) -> &'static str {
+    match kv {
+        KvFormat::Bf16 => "bf16",
+        KvFormat::Int8 => "int8",
+        KvFormat::Fp8 => "fp8",
+    }
+}
+
+fn ple_name(mode: PleMode) -> &'static str {
+    match mode {
+        PleMode::Direct => "direct",
+        PleMode::Mmap => "mmap",
+    }
+}
+
+fn decode_name(mode: DecodeMode) -> &'static str {
+    match mode {
+        DecodeMode::Plain => "plain",
+        DecodeMode::Mtp => "mtp",
+        DecodeMode::Dflash2 => "dflash2",
+        DecodeMode::Auto => "auto",
+    }
+}
+
+fn choices<T: Copy + Send + Sync + 'static>(
+    values: impl IntoIterator<Item = T>,
+    name: fn(T) -> &'static str,
+) -> impl TypedValueParser<Value = T> {
+    let values: Vec<_> = values.into_iter().collect();
+    PossibleValuesParser::new(values.iter().copied().map(name)).map(move |arg| {
+        *values
+            .iter()
+            .find(|&&value| name(value) == arg)
+            .expect("validated choice")
+    })
+}
+
+fn kv_parser() -> impl TypedValueParser<Value = KvFormat> {
+    choices(
+        [KvFormat::Bf16, KvFormat::Int8, KvFormat::Fp8]
+            .into_iter()
+            .filter(|&kv| BACKEND.supports_kv(kv)),
+        kv_name,
+    )
+}
+
+fn decode_parser() -> impl TypedValueParser<Value = DecodeMode> {
+    choices(
+        [
+            DecodeMode::Plain,
+            DecodeMode::Dflash2,
+            DecodeMode::Mtp,
+            DecodeMode::Auto,
+        ]
+        .into_iter()
+        .filter(|&mode| mode == DecodeMode::Auto || BACKEND.supports_decoder(mode)),
+        decode_name,
+    )
+}
+
+fn backends() -> Value {
+    let models: Vec<_> = BACKEND.models.iter().map(|model| json!({
+        "architectures": model.architectures.iter().map(|arch| format!("{arch:?}")).collect::<Vec<_>>(),
+        "kv": model.kv_formats.iter().copied().map(kv_name).collect::<Vec<_>>(),
+        "decoders": model.decoders.iter().copied().map(decode_name).collect::<Vec<_>>(),
+    })).collect();
+    json!([{
+        "name": BACKEND.name,
+        "ple": BACKEND.ple_modes.iter().copied().map(ple_name).collect::<Vec<_>>(),
+        "models": models,
+    }])
+}
+
 #[derive(Args)]
 struct Config {
     #[arg(long)]
     model: PathBuf,
-    #[cfg_attr(target_os="macos", arg(long,default_value="metal", value_parser=["metal"]))]
-    #[cfg_attr(target_os="linux", arg(long,default_value="cuda", value_parser=["cuda"]))]
-    backend: String,
+    #[arg(long = "backend", default_value = BACKEND.name, value_parser = [BACKEND.name])]
+    _backend: String,
     #[arg(long, value_parser=clap::value_parser!(u32).range(2..))]
     context_length: Option<u32>,
     #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
-    #[cfg_attr(target_os="macos",arg(long,default_value="bf16", value_parser=["bf16","int8"]))]
-    #[cfg_attr(target_os="linux",arg(long,default_value="bf16", value_parser=["bf16","fp8"]))]
-    kv: String,
-    #[cfg_attr(target_os="macos",arg(long,default_value="direct",value_parser=["direct","mmap"]))]
-    #[cfg_attr(target_os="linux",arg(long,default_value="mmap",value_parser=["mmap"]))]
-    ple: String,
+    #[arg(long, default_value = "bf16", value_parser = kv_parser())]
+    kv: KvFormat,
+    #[arg(long, default_value = ple_name(BACKEND.ple_modes[0]), value_parser = choices(BACKEND.ple_modes.iter().copied(), ple_name))]
+    ple: PleMode,
     /// 默认自动选择。完整基准未指定此项时依次测量所有可用方式
-    #[cfg_attr(target_os="macos",arg(long,value_parser=["plain","dflash2","mtp","auto"]))]
-    #[cfg_attr(target_os="linux",arg(long,value_parser=["plain","mtp","auto"]))]
-    decode: Option<String>,
+    #[arg(long, value_parser = decode_parser())]
+    decode: Option<DecodeMode>,
     #[cfg_attr(target_os = "macos", arg(long))]
     #[cfg_attr(target_os = "linux", arg(skip))]
     draft: Option<PathBuf>,
@@ -111,22 +183,9 @@ impl Config {
         Options {
             context_length: self.context_length.unwrap_or(0) as usize,
             chunk_size: self.chunk_size,
-            kv: match self.kv.as_str() {
-                "int8" => KvFormat::Int8,
-                "fp8" => KvFormat::Fp8,
-                _ => KvFormat::Bf16,
-            },
-            ple_mode: if self.ple == "direct" {
-                PleMode::Direct
-            } else {
-                PleMode::Mmap
-            },
-            decode: match self.decode.as_deref().unwrap_or("auto") {
-                "dflash2" => DecodeMode::Dflash2,
-                "auto" => DecodeMode::Auto,
-                "mtp" => DecodeMode::Mtp,
-                _ => DecodeMode::Plain,
-            },
+            kv: self.kv,
+            ple_mode: self.ple,
+            decode: self.decode.unwrap_or(DecodeMode::Auto),
             draft: self.draft.clone(),
             ..Options::default()
         }
@@ -166,7 +225,7 @@ fn inspect(root: &Path) -> Result<()> {
             "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
             "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
             "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
-            "dflash2": (cfg!(target_os="macos") && metadata.supports_dflash2() && draft.join("model.safetensors").is_file()).then_some(draft),
+            "dflash2": (BACKEND.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
             "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
             "inspect_ms": start.elapsed().as_secs_f64() * 1e3
         }))?
@@ -227,6 +286,10 @@ async fn turn(
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Backends => {
+            println!("{}", serde_json::to_string_pretty(&backends())?);
+            Ok(())
+        }
         Command::Inspect { model } => inspect(&model),
         Command::Run {
             config,
@@ -359,11 +422,10 @@ async fn main() -> Result<()> {
                         options.decode
                     }];
                     if config.decode.is_none() {
-                        if metadata.supports_mtp() {
+                        if BACKEND.can_decode(&metadata, DecodeMode::Mtp) {
                             modes.push(DecodeMode::Mtp);
                         }
-                        #[cfg(target_os = "macos")]
-                        if metadata.supports_dflash2()
+                        if BACKEND.can_decode(&metadata, DecodeMode::Dflash2)
                             && options.draft_path(model)?.join("config.json").is_file()
                         {
                             modes.push(DecodeMode::Dflash2);
@@ -388,7 +450,7 @@ async fn main() -> Result<()> {
                         report["memory"] = mode_monitor.finish()?;
                         reports.push(report);
                     }
-                    json!({"model":metadata.id, "kv":config.kv, "chunk_size":options.chunk_size, "modes":reports})
+                    json!({"model":metadata.id, "kv":kv_name(config.kv), "chunk_size":options.chunk_size, "modes":reports})
                 }
                 Suite::Prefix => {
                     let runtime = Runtime::load(model, config.options())?;
@@ -428,5 +490,54 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_accepts_only_the_compiled_backend() {
+        assert!(matches!(
+            Cli::try_parse_from(["nflux", "backends"]).unwrap().command,
+            Command::Backends
+        ));
+        let report = backends();
+        assert_eq!(report[0]["name"], BACKEND.name);
+        for command in ["run", "serve", "bench"] {
+            let parse =
+                |name| Cli::try_parse_from(["nflux", command, "--model", ".", "--backend", name]);
+            assert!(parse(BACKEND.name).is_ok());
+            assert!(parse("unavailable").is_err());
+        }
+    }
+
+    #[test]
+    fn cli_preserves_defaults_and_filters_values() {
+        let parse = |args: &[&str]| {
+            Cli::try_parse_from(
+                ["nflux", "run", "--model", "."]
+                    .into_iter()
+                    .chain(args.iter().copied()),
+            )
+        };
+        let Command::Run { config, .. } = parse(&[]).unwrap().command else {
+            unreachable!()
+        };
+        let defaults = config.options();
+        assert_eq!(defaults.ple_mode, BACKEND.ple_modes[0]);
+        assert_eq!(defaults.kv, KvFormat::Bf16);
+        assert_eq!(defaults.decode, DecodeMode::Auto);
+        for kv in [KvFormat::Int8, KvFormat::Fp8] {
+            assert_eq!(
+                parse(&["--kv", kv_name(kv)]).is_ok(),
+                BACKEND.supports_kv(kv)
+            );
+        }
+        assert_eq!(
+            parse(&["--decode", "dflash2"]).is_ok(),
+            BACKEND.supports_decoder(DecodeMode::Dflash2)
+        );
     }
 }
