@@ -2,6 +2,10 @@
 
 Apple Silicon 使用统一内存。单个分片的映射和缓冲区分别管理，计算管线在生成前建立。针对单 token 解码、分块 Prefill 和多 token 验证分别统计读取量、计算时间与同步成本。
 
+macOS 构建的 `nflux backends` 报告 `metal`。[Qwen4 MoE](QWEN4.md) 可用普通解码、原生 MTP 和外部 DFlash2，PLE 默认用 `direct`，也可选 `mmap`。[稠密 Llama](LLAMA.md) 使用普通解码。两者均支持 BF16 和 INT8 KV。
+
+共享运行时可交错推进多个活跃任务。Metal 的 `max_batch()` 为 1，每次解码调用处理一个会话。单个会话仍可在一轮中验证多个候选。权重驻留和前缀快照受[内存预算](MEMORY.md)约束。以下介绍 Qwen4 的计算路径。
+
 ## 投影和专家
 
 单行投影以 SIMD 组归约。短批次投影重用量化字，保持每个输出通道的输入分区和归约顺序与单步解码一致。较窄的输出矩阵沿输入轴分段计算，再合并各段的结果。大词表输出层用 SIMD 组矩阵指令同时计算多个位置。
@@ -22,4 +26,4 @@ Gated DeltaNet 以值头、值维、键维存储递归状态。长批次中，�
 
 ## 测量
 
-`nflux bench --model "$MODEL" --suite profile` 在运算阶段之间插入同步，用 Metal 的开始和结束时间定位热点。额外同步会改变运行时调度。端到端延迟和吞吐量采用[完整生成测量](BENCHMARKS.md)。
+对 Qwen4 运行 `nflux bench --model "$MODEL" --suite profile` 会在运算阶段之间插入同步，用 Metal 的开始和结束时间定位热点。额外同步会改变运行时调度。端到端延迟和吞吐量采用[完整生成测量](BENCHMARKS.md#命令)。

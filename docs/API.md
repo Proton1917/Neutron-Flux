@@ -2,6 +2,14 @@
 
 服务默认地址为 `http://127.0.0.1:8080`，模型名取自模型配置或目录，可通过 `--served-model-name` 指定。健康检查与模型查询分别使用 `GET /healthz` 和 `GET /v1/models`。
 
+| 查询 | 适用场景 |
+| --- | --- |
+| `nflux backends` | 启动前查看当前构建的[模型架构、KV 格式和解码器](../README.zh-CN.md#后端支持)，无需初始化 GPU |
+| `nflux inspect --model "$MODEL"` | 打开本地检查点和分词器，初始化 GPU 并报告设备信息 |
+| `GET /v1/models` | 服务启动后查看已加载模型的 ID、上下文长度、输入类型和推理档位 |
+
+服务启动时选定解码器和 KV 格式。普通请求占满[运行时名额](MEMORY.md#请求与前缀缓存)时，新请求会收到 HTTP 429。下文的工具、思考和图文示例使用具备相应能力的 Qwen4 检查点。
+
 Chat Completions 使用 `POST /v1/chat/completions`，Responses 使用 `POST /v1/responses`。协作推理通过顶层 `pro` 指定路线和步数。客户端工具由调用方执行，内部协作工具由 Pro 引擎处理。
 
 ```python

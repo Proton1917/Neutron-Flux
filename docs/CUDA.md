@@ -1,6 +1,18 @@
 # Neutron Flux on NVIDIA GPUs
 
-The Linux backend runs the quantized language model and vision encoder in CUDA. Rust handles model inspection, tokenization, sparse embedding reads, session scheduling, sampling and HTTP. CUDA Graphs replay short decode and verification blocks. The same `nflux` binary provides the CLI and the loopback server.
+On Linux, `nflux` uses CUDA for language model inference and the Qwen4 vision encoder. Rust handles model inspection, tokenization, sparse embedding reads, session scheduling, sampling and HTTP. CUDA Graphs replay short decode and verification blocks. The same `nflux` binary provides the CLI and the loopback server.
+
+## Backend profile
+
+Run `nflux backends` to read the compiled profile without loading weights or initializing the GPU. The Linux build accepts `--backend cuda` and uses `mmap` for PLE. Check the `models` entry for your architecture before selecting a KV format or decoder.
+
+| Architecture in the profile | KV formats | Decoders | Maximum prefill chunk |
+| --- | --- | --- | ---: |
+| `Qwen4Moe` | `bf16` | `plain`, `mtp` | 2,048 |
+| `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` | 4,096 |
+| `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` | 4,096 |
+
+The loader checks the architecture and requested settings before opening the device. The standard model path handles the last two rows and uses 256-position KV pages. The Qwen4 path requires MLX affine weights and uses 2,048-position pages. Both paths default to 1,024-token prefill chunks. With `--decode auto`, native MTP requires support in both the profile and the checkpoint metadata.
 
 ## Build and run
 
@@ -12,6 +24,7 @@ export LD_LIBRARY_PATH="$CUDA_HOME/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export NFLUX_CUDA_ARCH=sm_120
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
+nflux backends
 export MODEL=/path/to/your/checkpoint
 nflux inspect --model "$MODEL"
 nflux run --model "$MODEL" --backend cuda --decode mtp --stats \
@@ -19,18 +32,20 @@ nflux run --model "$MODEL" --backend cuda --decode mtp --stats \
 nflux serve --model "$MODEL" --backend cuda --context-length 262144 --port 8080
 ```
 
-Omit `NFLUX_CUDA_ARCH` to compile for the GPU visible to `nvcc`. The tested checkpoint is [Qwen4-35B-A3B-Unbound by nokeep, MLX 4-bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef). Use a complete local snapshot, including `model-mtp.safetensors` for MTP and the image processor configuration for vision. The model ID comes from the checkpoint or directory and can be set with `--served-model-name`. Weights retain their original license and [attribution](../THIRD_PARTY.md).
+Omit `NFLUX_CUDA_ARCH` for native detection. The [build script](../crates/flux-cuda/build.rs) selects `sm_120a` for `sm_120` or a detected compute capability of 12.0. The tested checkpoint is [Qwen4-35B-A3B-Unbound by nokeep, MLX 4-bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef). Use a complete local snapshot, including `model-mtp.safetensors` for MTP and the image processor configuration for vision. The model ID comes from the checkpoint or directory and can be set with `--served-model-name`. Weights retain their original license and [attribution](../THIRD_PARTY.md).
 
-| Linux CUDA support | Current implementation |
+| Qwen4 MoE on CUDA | Current implementation |
 | --- | --- |
 | Weights | Qwen4 MoE, MLX affine 4-bit routed experts, checkpoint-specific 4-bit and 8-bit projections |
 | Decode | `auto`, `plain`, `mtp` |
-| Context | Paged BF16 KV, sparse indexing, copy-on-write branches, at most 1,024 prompt tokens per GPU block |
+| Context | Paged BF16 KV, sparse indexing, copy-on-write branches |
 | Modalities | Text and inline images, with vision weights loaded on the first image request |
 | Clients | [Chat Completions and Responses](API.md), streaming, reasoning effort, function calls, Pro |
 | Benchmarks | `--suite corpus`, `--suite prefix`, `--suite full` |
 
 ## What a decode step does
+
+The following example uses the Qwen4 MoE checkpoint above. The [shared runtime](ARCHITECTURE.md) dispatches directly to the compiled CUDA model for prefill, decoding and verification.
 
 During prefill the GPU groups tokens by routed expert. Up to eight slots share each unpacked weight. Dense prompt projections use FP32 cuBLAS matrices expanded once from the checkpoint. Small blocks read packed weights directly and keep the same floating-point reduction order in verification and single-token decoding.
 
@@ -50,7 +65,7 @@ The [G4 results](BENCHMARKS.md#nvidia-g4) separate greedy code continuation from
 
 ## Validation on a CUDA host
 
-Set `MODEL` and `CUDA_HOME` as above. The CPU reference scripts use PyTorch, Safetensors and Pillow. The test below takes one real input from the checkpoint and a local image. Set `IMAGE` to its path. The text checker accepts multiple trace paths separated by a colon on Linux.
+Set `MODEL` and `CUDA_HOME` as above. The CPU reference scripts use PyTorch, Safetensors and Pillow. The test below takes one real input from the checkpoint and a local image. Set `IMAGE` to its path. The CUDA text checker accepts multiple trace paths separated by a colon on Linux. The runtime sampling tests read a single trace file.
 
 ```sh
 mkdir -p .work
@@ -62,11 +77,18 @@ python -B validation/qwen4_reference.py --model "$MODEL" --tokens 248045 \
     --kv bf16 --out "$NEUTRON_FLUX_TRACE"
 python -B validation/vision_reference.py --model "$MODEL" --image "$IMAGE" \
     --width 640 --height 352 --out "$NEUTRON_FLUX_VISION_REFERENCE"
-cargo test --release --locked -p flux-cuda --lib -- --ignored --nocapture --test-threads=1
+cargo test --release --locked -p flux-cuda --lib -- --ignored --nocapture --test-threads=1 --skip standard_model_batch_and_reference
 cargo test --release --locked -p flux-runtime --lib -- --ignored
 ```
 
 The GPU checks compare router sets, logits and vision embeddings against CPU traces. They also compare two-to-eight-row verification across the first KV page boundary with single steps and check partial commits. The sampling check compares GPU Top-1, Top-20 and Top-64 against stable full-vocabulary sorting with two masked tokens. With the server running, use `python -B validation/openai_sdk.py` for the two protocols, cancellation, tools and Pro.
+
+For a standard model, set `STANDARD_MODEL` to its checkpoint and run the separate batch test. Set `NEUTRON_FLUX_STD_REFERENCE` only when you have a matching reference file containing `input_ids` and `logits`. Repeat with `NEUTRON_FLUX_KV=fp8` to exercise FP8 KV.
+
+```sh
+NEUTRON_FLUX_MODEL="$STANDARD_MODEL" NEUTRON_FLUX_KV=bf16 \
+  cargo test --release --locked -p flux-cuda --lib standard_model_batch_and_reference -- --ignored --nocapture
+```
 
 To measure ordinary sampling, save each OpenAI `messages` array in a separate JSON file. The example interleaves the files, runs two warmups then seven measured passes, and records actual output IDs, accepted draft counts, cached tokens and timing. It uses temperature 1.0, top-p 0.95, top-k 20 and 128 output positions. Run the two commands separately from the server so they have exclusive use of the GPU.
 

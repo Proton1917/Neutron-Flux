@@ -5,6 +5,7 @@
 <p align="center">
   <strong>English</strong> · <a href="README.zh-CN.md">简体中文</a>
   &nbsp; / &nbsp; <a href="#quick-start">Quick start</a>
+  &nbsp; / &nbsp; <a href="#backend-support">Backends</a>
   &nbsp; / &nbsp; <a href="docs/API.md">API</a>
   &nbsp; / &nbsp; <a href="#inside-the-engine">Architecture</a>
   &nbsp; / &nbsp; <a href="#on-the-bench">Measurements</a>
@@ -13,7 +14,7 @@
 
 # Neutron Flux
 
-**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. Choose Metal on Apple Silicon or [CUDA on Linux](docs/CUDA.md) with an NVIDIA GPU. Both backends read quantized checkpoints directly.
+**Neutron Flux is a local LLM inference engine written in Rust.** One executable, `nflux`, runs a terminal chat or serves the OpenAI Chat Completions and Responses APIs. The macOS build uses Metal on Apple Silicon. The [Linux build](docs/CUDA.md) uses CUDA on NVIDIA GPUs. Both backends read quantized checkpoints directly.
 
 On an RTX PRO 6000 Blackwell, a single stream decoded **1,102.4 tok/s** at 4K in a repeated C++ passage (prefill **5,101 tok/s**; 1K prefill **6,428 tok/s**). A Chinese image critique with temperature 1.0 reached **457.9 tok/s** at 3,428 input tokens (short Chinese chat **472.3 tok/s**). All numbers are medians of seven runs. [See the full measurements](docs/BENCHMARKS.md#nvidia-g4).
 
@@ -21,7 +22,7 @@ Both the G4 and a 48 GiB M4 Pro processed **262,016 input tokens and generated 1
 
 ## Quick start
 
-Use Rust 1.90 or newer. Cargo selects the backend for the host.
+Use Rust 1.90 or newer. Cargo builds one native backend into `nflux` for the target platform.
 
 * **Apple Silicon** requires an Xcode installation that supports Metal 3.2. If `xcrun metal --version` reports a missing component, run `xcodebuild -downloadComponent MetalToolchain`.
 * **Linux with NVIDIA** requires the CUDA toolkit, cuBLAS and a supported C++17 host compiler. We tested CUDA 13 on an RTX PRO 6000 Blackwell Server Edition. Set `CUDA_HOME` if the toolkit lives outside `/usr/local/cuda`. When building without a visible GPU, set `NFLUX_CUDA_ARCH` to the target architecture, such as `sm_120`.
@@ -31,7 +32,10 @@ git clone https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
+nflux backends
 ```
+
+`nflux backends` prints the [backend profile](#backend-support) as JSON without opening a checkpoint or initializing a GPU. Check the KV formats and decoders for your architecture, then use `nflux inspect --model "$MODEL"` to check the local weights, tokenizer and device.
 
 Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuration and tokenizer together. The architecture comes from `config.json`. Inference runs without Python or the MLX runtime.
 
@@ -96,19 +100,37 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 | --- | --- |
 | `--decode auto` | Default. Use an available native MTP head first. On Metal, an explicit `--draft` selects adaptive DFlash2. |
 | `--decode plain` | The target model generates one token per step. |
-| `--decode mtp` | The checkpoint's MTP head proposes up to seven tokens. Confidence controls how far it looks ahead. |
+| `--decode mtp` | Use the checkpoint's native MTP head. Qwen4 proposes up to seven tokens per round. |
 | `--decode dflash2` · Metal | A [separate draft](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2) proposes seven tokens at once. Pass its directory with `--draft` or place it in `Dflash2/` beside the target directory. |
 
 ## Inside the engine
+
+`flux-runtime` schedules requests, batches work, reuses prefixes and controls decoding. Rust compiles this shared logic for each concrete backend using static dispatch. The backend owns device memory, session state and fused kernels.
 
 | Component | What it does |
 | --- | --- |
 | **Model loading** | Reads the checkpoint configuration and Safetensors index. Model-specific code interprets tensor layouts, tokenization and attention rules. |
 | **Metal execution** | Uses SIMD reductions for single-token projections and matrix instructions for prompt blocks. Weights keep their original precision. |
 | **CUDA execution** | Replays short blocks with CUDA Graphs, groups prompt tokens by expert, and shares paged KV between branches. The target model scores the full vocabulary when verifying draft tokens. |
-| **Memory** | Maps dense weights into shared Metal buffers. I/O workers fetch sparse embedding rows from SSD while the GPU computes the preceding layer. |
+| **Metal memory** | Maps dense weights into shared Metal buffers. I/O workers fetch sparse embedding rows from SSD while the GPU computes the preceding layer. |
 | **Generation** | Separates the target model from draft proposals. The target decides which tokens become part of the session. |
 | **Serving** | Connects Chat Completions, Responses and [Pro-API](https://github.com/Proton1917/Pro-API) to a shared inference scheduler. |
+
+### Backend support
+
+`nflux backends` returns a JSON array. The `name` field gives the value this build accepts for `--backend`. The `ple` field lists sparse embedding read modes. Each entry in `models` maps architectures to valid `--kv` and `--decode` choices.
+
+| Platform and backend | Architecture | KV cache | Decoders |
+| --- | --- | --- | --- |
+| macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
+| macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
+| Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
+| Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+`Qwen35` covers the `qwen3_5` family of model types. On Linux, `--kv fp8` is available for this family. Qwen4 MoE requires `--kv bf16`. At load time, `--decode auto` selects a path using the backend profile, checkpoint and draft settings.
+
+To add a backend, implement the [execution traits](crates/flux-runtime/src/executor.rs) in a separate crate and select it at compile time with `Runtime::load_with::<MyModel>`. Native Windows CUDA, AMD ROCm and Huawei Ascend still require platform support. See the [backend integration guide](docs/ARCHITECTURE.md#接入新的计算后端) and [validation instructions](validation/README.md).
 
 ### Shared prefixes
 
@@ -118,7 +140,7 @@ In a [long-document test](validation/long_context.py), a first request with 258,
   <img src="docs/assets/shared-prefix.svg" width="100%" alt="Two queries shared 258,551 tokens. The Rust edition query took 0.376 seconds and the page size query took 0.424 seconds.">
 </p>
 
-These are complete client timings for two short answers, nine and five tokens respectively. The run used [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), INT8 KV and MTP. To reuse a prefix, put the shared material first and the question last. Changes to the system message or tool list can change the encoded prefix. [API examples and cache accounting](docs/API.md)
+These are complete client timings for two short answers, nine and five tokens respectively. The Metal run used [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), INT8 KV and MTP. To reuse a prefix, put the shared material first and the question last. Changes to the system message or tool list can change the encoded prefix. [API examples and cache accounting](docs/API.md)
 
 ## On the bench
 

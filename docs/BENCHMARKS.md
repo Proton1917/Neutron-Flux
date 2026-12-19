@@ -2,6 +2,8 @@
 
 各组测量按设备、模型、KV 精度、语料和采样条件分别记录。图表中的 tok/s 按实际输入或最终输出计数。
 
+复现前运行 `nflux backends` 核对当前构建和模型架构，再用 `nflux bench --help` 查看[可用套件](#命令)。比较运行时改动时固定设备、工具链、检查点、输入、KV 精度、解码与缓存状态，分别记录首 token 延迟、预填充和生成吞吐。内核二进制和主机调用路径的对照单独记录。
+
 ## NVIDIA G4
 
 Colab G4，单块 RTX PRO 6000 Blackwell Server Edition，驱动 580.82.07，CUDA 13.0.88，Rust 1.96。模型是 [Qwen4-35B-A3B-Unbound by nokeep，MLX 4bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)，原生 MTP、BF16 KV、1,024 行分块、262,144 个上下文位置。所有速率均为单路。CUDA 运行时和构建方法见 [CUDA](CUDA.md)。
@@ -129,7 +131,8 @@ Qwen4 长上下文预填充实测（Code (Mixed)，空缓存，`chunk = 2048`，
 | `Qwen/Qwen2.5-3B-Instruct-GPTQ-Int4`（4-bit） | BF16 | 13/13（`0.0231`，含 QKV Bias） | **249.8** | 1,955.3 | 7,363.7 | 12,947.0 | **18,123.5** | **20,521** / **9,183** | **3.08** → **5.32 GiB** |
 
 ```sh
-# 复现高并发与预填充基准（MODEL 可替换为上述任意目录或 .gguf 单文件，--kv 支持 bf16 / fp8）
+# 以下命令针对表中的 CUDA 标准模型，MODEL 可指向模型目录或 .gguf 单文件
+cargo build --release --locked -p flux-bench --example concurrent_bench
 NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
   --mode engine --batches 1,8,32,64,128,256 --prompt 256 --steps 64 --kv bf16 --corpus "$CORPUS"
 NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
@@ -176,9 +179,11 @@ NEUTRON_FLUX_MODEL="$MODEL" ./target/release/examples/concurrent_bench \
 另实测 `MXFP4` 开启 `--kv fp8` 时的超长上下文预填充（`chunk = 2048`）：16K 达 **7,288 tok/s**（21.49 GiB）、65K 达 **3,505 tok/s**（23.11 GiB）、131K 达 **1,924 tok/s**（仅 **25.27 GiB**）。相对初版未优化 `Qwen3.8-27B-MXFP4` 基线（Plain 65.5 tok/s、`B=128` 1,495 tok/s、4K/16K/65K 预填充 3,881 / 3,313 / 1,924 tok/s），Wave 1–3 端到端优化将单流解码提升 **+28%**、`B=128` 并发提升 **+2.80×**、4K/16K/65K 预填充分别提升 **+3.34× / +3.42× / +3.85×**；`FP8` 相对 Wave 2D 将 `B=256` 提升 **+92%**、4K MTP 提升 **+183%**、4K/16K 预填充提升 **+121% / +113%**。
 
 ```sh
-# 复现 Qwen3.8-27B 数值对照、MTP 单流、高并发与 131K 预填充基准（build.rs 自动启用 sm_120a）
+# 在 Blackwell 上复现 Qwen3.8-27B 的数值对照、MTP 单流、高并发与 131K 预填充基准
+cargo build --release --locked -p flux-bench --example concurrent_bench
+# REF 指向与当前检查点匹配的 CPU 参考文件。仅检查批处理一致性时省略 NEUTRON_FLUX_STD_REFERENCE 赋值。
 NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_STD_REFERENCE="$REF" \
-  cargo test --release --locked -p flux-cuda -- --ignored --nocapture standard_model_batch_and_reference
+  cargo test --release --locked -p flux-cuda --lib standard_model_batch_and_reference -- --ignored --nocapture
 ./target/release/nflux bench --backend cuda --model "$MODEL" --suite corpus --input-file "$CORPUS" \
   --decode mtp --kv bf16 --context-length 32768 --chunk-size 2048 \
   --benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b --lengths 1024,4096 --output-tokens 128
@@ -285,6 +290,8 @@ nflux bench --model "$MODEL" --suite corpus --input-file "$CORPUS" \
 
 ## 首次发布的 MLX 4bit 续写结果
 
+本节的 BF16 与 INT8 KV 结果均来自 Metal。复现时使用同一后端与权重版本。
+
 首轮测试使用 [b53b97a](https://github.com/Proton1917/Neutron-Flux/tree/b53b97a058a72bd4d49669d4fdce54df8a324f0c)、[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) v1.4、检查点自带的 MTP、512 行分块和按需读取的 PLE。草稿和主模型共享输出权重。每个长度关闭前缀复用，采用贪心解码。语料中的控制符按分词器定义编码，生成期间保留 EOS，达到 128 个 token 后停止。每行是一次完整请求。
 
 | 输入 | KV | Prefill | Decode | 验证轮数 | Metal 分配量 |
@@ -368,12 +375,22 @@ nflux bench --model "$MODEL" --suite full --input-file "$CORPUS" \
 
 ## 命令
 
+Linux CUDA 默认运行 `corpus`，macOS Metal 默认运行 `hardware`。跨设备对照时显式指定相同的套件。Qwen4 在两端都可使用 `--kv bf16`，本文的 INT8 KV 实测数据来自 Metal。CUDA 的 FP8 KV 适用于[标准模型](CUDA.md#backend-profile)。
+
+### Metal 与 CUDA 通用
+
+- `--suite corpus` 对各档输入长度分别测量预填充和续写。使用相同的 `--input-file` 与 `--benchmark-id` 固定语料及测试前缀。
+- `--suite prefix` 在一个进程内依次执行首次输入、完整前缀命中和跳过前缀缓存的重新计算。
+- `--suite full` 省略 `--decode` 时，先测普通解码，再按后端和检查点元数据追加 MTP。Metal 上支持 DFlash2 且草稿目录存在 `config.json` 时还会加入 DFlash2。显式传入 `--decode auto` 只测自动选择的一种配置。
+
+`full` 可用 `--lengths` 和 `--output-tokens` 缩小范围。外部文件须覆盖最长输入。省略文件时使用工作区源码，长输入会循环使用整份源码，结果中标明 `corpus_repeated`。
+
+### Metal 上的 Qwen4 专项
+
 - `--suite hardware` 用真实权重测 GPU 连续读取、投影、命令编码、提交与同步。
 - `--suite ple` 比较 F_NOCACHE 与 mmap 的空缓存、重复访问和热点缓存。报告逻辑读取量、进程磁盘读数和系统文件页。
-- `--suite prefix` 在一个进程内依次执行首次输入、完整前缀命中和跳过前缀缓存的重新计算。
 - `--suite trace` 根据[参考记录](../validation/README.md)导出整层计算结果。
 - `--suite profile` 采集分阶段 GPU 时间，包含诊断用同步。
-- `--suite full` 依次加载可用的普通解码、MTP、DFlash2，指定 `--decode` 可单独测一个解码器。`--lengths` 和 `--output-tokens` 可缩小范围。使用外部文件时须覆盖最长输入。省略文件时使用工作区源码，长输入会循环使用整份源码，结果中标明 `corpus_repeated`。
 
 ## M4 Pro 对照与验收目标
 

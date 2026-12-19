@@ -5,6 +5,7 @@
 <p align="center">
   <a href="README.md">English</a> · <strong>简体中文</strong>
   &nbsp; / &nbsp; <a href="#快速开始">快速开始</a>
+  &nbsp; / &nbsp; <a href="#后端支持">后端支持</a>
   &nbsp; / &nbsp; <a href="docs/API.md">API</a>
   &nbsp; / &nbsp; <a href="#引擎设计">引擎设计</a>
   &nbsp; / &nbsp; <a href="#真机测量">真机测量</a>
@@ -21,7 +22,7 @@ G4 和配备 48 GiB 统一内存的 M4 Pro 均已在一次请求内处理 **262,
 
 ## 快速开始
 
-使用 Rust 1.90 或更高版本，Cargo 按系统选择计算后端。
+使用 Rust 1.90 或更高版本。Cargo 按编译目标为 `nflux` 选择一个原生后端。
 
 * **Apple Silicon** 使用支持 Metal 3.2 的 Xcode。运行 `xcrun metal --version` 时如提示缺少组件，可执行 `xcodebuild -downloadComponent MetalToolchain`。
 * **Linux 与 NVIDIA GPU** 使用 CUDA Toolkit、cuBLAS 和支持 C++17 的宿主编译器。实测环境为 CUDA 13 和 RTX PRO 6000 Blackwell Server Edition。工具链安装在其他目录时设置 `CUDA_HOME`，默认目录为 `/usr/local/cuda`。跨设备构建可用 `NFLUX_CUDA_ARCH` 指定目标架构，例如 `sm_120`。
@@ -31,7 +32,10 @@ git clone https://github.com/Proton1917/Neutron-Flux.git
 cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
+nflux backends
 ```
+
+`nflux backends` 无需打开权重或初始化 GPU，以 JSON 输出当前构建的[能力表](#后端支持)。先按模型架构查看可用的 KV 缓存格式和解码器，再用 `nflux inspect --model "$MODEL"` 检查本机权重、分词器和设备。
 
 将 `MODEL` 指向本机模型目录。权重分片、索引、配置与分词器放在一起。引擎从 `config.json` 读取模型架构，推理时无需安装 Python 或 MLX。
 
@@ -96,19 +100,37 @@ print(answer.output_text)
 | --- | --- |
 | `--decode auto` | 默认优先使用模型自带的 MTP。Metal 后端显式指定 `--draft` 时采用自适应 DFlash2。 |
 | `--decode plain` | 主模型每步生成一个 token。 |
-| `--decode mtp` | 使用随模型提供的 MTP 预测头，根据置信度决定预测长度，每轮最多提出七个候选。 |
+| `--decode mtp` | 使用检查点自带的 MTP 预测头。Qwen4 每轮最多提出七个候选。 |
 | `--decode dflash2` · Metal | [草稿模型](https://huggingface.co/RadixArk/Qwen4-35B-A3B-Dflash2)同时预测七个候选。通过 `--draft` 指定目录，或将草稿放在主模型目录旁的 `Dflash2/` 中。 |
 
 ## 引擎设计
+
+`flux-runtime` 统一调度请求、组织批处理、复用前缀并控制解码。Rust 通过静态分派为每个后端编译这套共享逻辑。每个后端自行管理设备内存、会话状态和融合算子。
 
 | 组件 | 工作方式 |
 | --- | --- |
 | **模型加载** | 读取模型配置和 Safetensors 索引。各模型实现分别处理权重布局、分词协议与注意力规则。 |
 | **Metal 计算** | 单 token 投影使用 SIMD 归约，提示词分块使用矩阵指令。权重保留原始精度。 |
 | **CUDA 计算** | 用 CUDA Graphs 重放短块，预填充时按专家为输入分组。各分支共享分页 KV，主模型始终用完整词表验证草稿。 |
-| **内存管理** | 将稠密权重映射到 Metal 共享缓冲区。GPU 计算前一层时，独立 I/O 线程提前读取稀疏嵌入行。 |
+| **Metal 内存管理** | 将稠密权重映射到 Metal 共享缓冲区。GPU 计算前一层时，独立 I/O 线程提前读取稀疏嵌入行。 |
 | **文本生成** | 草稿模型提出候选，主模型决定接受哪些 token，并把对应状态写入会话。 |
 | **推理服务** | Chat Completions、Responses 和 [Pro-API](https://github.com/Proton1917/Pro-API) 协作推理共用一个调度器。 |
+
+### 后端支持
+
+`nflux backends` 返回一个 JSON 数组。`name` 是当前构建接受的 `--backend` 值，`ple` 列出稀疏嵌入的读取方式。每条 `models` 记录把模型架构与可用的 `--kv` 和 `--decode` 选项对应起来。
+
+| 平台与后端 | 模型架构 | KV 缓存 | 解码器 |
+| --- | --- | --- | --- |
+| macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
+| macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
+| Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
+| Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+`Qwen35` 对应 `qwen3_5` 系列模型类型。Linux 上这个系列可选 `--kv fp8`，Qwen4 MoE 则使用 `--kv bf16`。`--decode auto` 在加载时根据后端能力、检查点和草稿配置选择解码路径。
+
+新后端可在独立 crate 中实现[执行接口](crates/flux-runtime/src/executor.rs)，通过 `Runtime::load_with::<MyModel>` 在编译期接入。Windows 原生 CUDA、AMD ROCm 和华为昇腾目前均需另行适配。详见[后端接入指南](docs/ARCHITECTURE.md#接入新的计算后端)和[验证方法](validation/README.md)。
 
 ### 共享前缀
 
@@ -118,7 +140,7 @@ print(answer.output_text)
   <img src="docs/assets/shared-prefix.svg" width="100%" alt="两个请求各复用 258,551 个 token。查询 Rust 版本年份耗时 0.376 秒，查询页大小耗时 0.424 秒。">
 </p>
 
-图中时间从客户端发出请求一直计到接收完回复。两次回答分别输出 9 和 5 个 token，测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai)、INT8 KV 和 MTP。要复用缓存，请把共用文档放在前面，把不同的问题放在末尾。系统消息或工具列表变化时，编码后的前缀也可能变化。[查看 API 示例和缓存统计](docs/API.md)。
+图中时间从客户端发出请求一直计到接收完回复。两次回答分别输出 9 和 5 个 token，Metal 测试使用 [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai)、INT8 KV 和 MTP。要复用缓存，请把共用文档放在前面，把不同的问题放在末尾。系统消息或工具列表变化时，编码后的前缀也可能变化。[查看 API 示例和缓存统计](docs/API.md)。
 
 ## 真机测量
 
@@ -179,7 +201,7 @@ GPU 数据取自 Metal 时间戳，预热两次后测七次，取中位数。查
 
 引擎直接读取两种 Qwen4 权重。上面的 AutoRound 权重保留了大部分 BF16 稠密投影。[Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) 采用 [MLX 4bit 仿射量化](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)，附带独立的 MTP 预测头。Unbound 调整了原模型的回答行为，使用时请参阅[署名条款](THIRD_PARTY.md)。两套权重使用同一套原生 Metal 后端。
 
-两套 Qwen4 权重分别用 34 个真实输入 token、BF16 KV [对照独立 CPU 参考计算](validation/README.md)。各自的 1,360 组专家选择、340 组稀疏注意力选择以及 34 个位置的最高分 token 全部一致。SmolLM2 的英文问答和 Python 代码续写与 Transformers 独立计算的文本一致。开发验证程序使用 Python，推理运行时使用 Rust 和 Metal。
+两套 Qwen4 权重分别用 34 个真实输入 token、BF16 KV [对照独立 CPU 参考计算](validation/README.md)。各自的 1,360 组专家选择、340 组稀疏注意力选择以及 34 个位置的最高分 token 全部一致。SmolLM2 的英文问答和 Python 代码续写与 Transformers 独立计算的文本一致。开发验证程序使用 Python，推理运行时使用 Rust 和原生设备后端。
 
 [基准测试](docs/BENCHMARKS.md)记录生成速度、前缀缓存和内存压力。[开发进度](docs/ROADMAP.md)列出当前支持范围与长上下文验收目标。
 
