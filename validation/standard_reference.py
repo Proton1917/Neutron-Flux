@@ -310,6 +310,7 @@ def main():
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--prompt", default="Explain why Blackwell Tensor Cores accelerate LLM inference.")
+    parser.add_argument("--prefix-tokens", type=int, help="use exactly this many tokens from --prompt")
     parser.add_argument("--device", default="cuda")
     args = parser.parse_args()
 
@@ -317,6 +318,10 @@ def main():
     has_quant = bool(raw_cfg.get("quantization") or raw_cfg.get("quantization_config"))
     tokenizer = AutoTokenizer.from_pretrained(args.model, local_files_only=True)
     ids = tokenizer.encode(args.prompt, add_special_tokens=True)
+    if args.prefix_tokens is not None:
+        if not 1 <= args.prefix_tokens <= len(ids):
+            parser.error(f"--prefix-tokens must be between 1 and {len(ids)} for this prompt")
+        ids = ids[:args.prefix_tokens]
 
     mtype = str(raw_cfg.get("text_config", raw_cfg).get("model_type", ""))
     if mtype in ("qwen3_5", "qwen3_5_text"):

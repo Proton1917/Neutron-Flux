@@ -35,6 +35,8 @@ struct StdConfig {
     int lin_head_dim;
     int lin_conv_kernel;
     int has_mtp;
+    int nvfp4_lt_tune;
+    int fixed_greedy_mtp;
     int quant_kind; // 0=Dense, 1=MLX, 2=AWQ, 3=GPTQ, 4=FP8, 5=NVFP4, 6=GGUF, 7=MXFP4
     int quant_group;
     int quant_sym;
@@ -4497,6 +4499,7 @@ struct StdEngine {
     Weights weights;
     StdWork work;
     StdPinned *pin = nullptr;
+    bool reported_fixed_mtp = false;
     Matrix words{}, head{};
     const bf16 *final_norm = nullptr;
     std::vector<StdLayer> layers;
@@ -4513,6 +4516,7 @@ struct StdEngine {
     StdEngine(const StdConfig &c, size_t limit, size_t chunk, DeviceCaps caps)
         : cfg(c), context(int(limit)), batch(std::max(int(chunk), MaxBatch)), gpu(caps), work(c, batch),
           seen_stamp(c.vocab, 0) {
+        gpu.nvfp4_lt_tune = cfg.nvfp4_lt_tune != 0;
         check(cudaHostAlloc(&pin, sizeof(StdPinned), cudaHostAllocDefault));
     }
     ~StdEngine() {
@@ -5366,7 +5370,11 @@ struct StdEngine {
             pin->draft_state.vocab = cfg.vocab;
             pin->draft_state.error = 0;
             pin->draft_state.confidence = 1.f;
-            if (cfg.num_experts == 0) {
+            if (cfg.fixed_greedy_mtp) {
+                // The host has already bounded the chain by the request budget.
+                pin->draft_state.keep_thresh = 0.f;
+                pin->draft_state.extend_thresh = 0.f;
+            } else if (cfg.num_experts == 0) {
                 // 稠密模型 verify(n=2..8) 受权重带宽约束近似恒定，解除 0.99 死亡螺旋、按边际吞吐最优阈值充分草拟。
                 pin->draft_state.keep_thresh = high ? 0.10f : 0.15f;
                 pin->draft_state.extend_thresh = high ? 0.22f : 0.35f;
@@ -5400,6 +5408,10 @@ struct StdEngine {
             gpu.read(&pin->draft_state, work.draft_state, sizeof(StdDraftState));
             double elapsed = gpu.finish();
             require(!pin->draft_state.error, "Standard MTP 贪心草拟输出无效");
+            if (cfg.fixed_greedy_mtp && !reported_fixed_mtp && pin->draft_state.count == 5) {
+                std::fprintf(stderr, "nflux:nvfp4-mtp fixed5\n");
+                reported_fixed_mtp = true;
+            }
             *count = size_t(pin->draft_state.count);
             for (int i = 0; i < pin->draft_state.count; ++i) {
                 ids[i] = pin->draft_state.out_ids[i];

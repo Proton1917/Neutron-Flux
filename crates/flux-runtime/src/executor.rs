@@ -121,6 +121,11 @@ pub trait Backend: MemoryPolicy + Sized + 'static {
     fn draft_width(&self) -> usize {
         1
     }
+    /// Optional fixed draft count for single-stream greedy MTP. The runtime
+    /// still bounds it by the verification width and remaining token budget.
+    fn fixed_greedy_mtp_depth(&self) -> Option<usize> {
+        None
+    }
     fn propose(
         &mut self,
         _session: &mut Self::Session,

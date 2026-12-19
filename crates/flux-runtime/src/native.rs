@@ -134,6 +134,13 @@ impl Backend for Model {
     fn draft_width(&self) -> usize {
         Model::draft_width(self)
     }
+    #[cfg(target_os = "linux")]
+    fn fixed_greedy_mtp_depth(&self) -> Option<usize> {
+        match self {
+            Model::Standard(model) => model.fixed_greedy_mtp_depth(),
+            Model::Qwen4(_) => None,
+        }
+    }
     fn propose(
         &mut self,
         session: &mut Session,

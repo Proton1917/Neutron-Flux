@@ -55,6 +55,13 @@ For weights that need unpacking, the [host policy](../crates/flux-cuda/kernels/d
 
 Use `NFLUX_CUDA_DISPATCH=baseline` to compare against the original 188-SM thresholds and scratch limits. Both modes use the same memory admission policy. After model loading, `nflux serve` prints `active_limit` based on available memory, initial per-session allocations and one writable KV page. Longer prompts, images and speculative state may reduce feasible concurrency further. See [the comparison procedure](../validation/README.md#cuda-调度对照) for correctness and timing checks.
 
+## NVFP4 experiments
+
+Both switches default to `0`. Set one to `1` before loading the model. The [A/B procedure](../validation/README.md#nvfp4-实验) holds device dispatch at `auto` and checks the generated token IDs.
+
+* `NFLUX_NVFP4_LT_TUNE` times up to six cuBLASLt algorithms on the first eligible direct NVFP4 projection for each shape and output type. This requires at least 512 input rows, the usual FP4 alignment and a 256-byte aligned output. The engine never benchmarks during CUDA Graph capture. It keeps the original algorithm unless a candidate reduces the median GPU time by more than 3% over three timed launches after warmup. This adds first-use latency. Selection is local to the engine.
+* `NFLUX_NVFP4_MTP_FIXED5` requests five draft tokens on each single-stream greedy MTP round of a dense NVFP4 model, subject to the remaining output budget and context checks. It bypasses adaptive shortening and confidence cutoffs. Target verification, rejection and state commit use the normal path. Positive-temperature sampling keeps the adaptive policy.
+
 ## What a decode step does
 
 The following example uses the Qwen4 MoE checkpoint above. The [shared runtime](ARCHITECTURE.md) dispatches directly to the compiled CUDA model for prefill, decoding and verification.

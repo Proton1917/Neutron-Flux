@@ -732,6 +732,11 @@ fn standard_model_batch_and_reference() -> Result<()> {
                 high_acceptance: true,
             };
             let prop = model.propose(&mut s_mtp, anchor, &sampling, &[0.5; 7], plan)?;
+            if let Model::Standard(m) = &model
+                && m.fixed_greedy_mtp_depth().is_some()
+            {
+                assert_eq!(prop.tokens.len(), plan.depth);
+            }
             let cnt = prop.tokens.len().min(remain);
             drafted_total += cnt;
             rounds += 1;
