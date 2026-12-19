@@ -25,11 +25,22 @@ pub struct Gpu {
     device: Handle<dyn MTLDevice>,
     queue: Handle<dyn MTLCommandQueue>,
     pipelines: FxHashMap<String, Handle<dyn MTLComputePipelineState>>,
+    pub(crate) fused_prefill: bool,
     pub(crate) timings: Option<RefCell<BTreeMap<&'static str, f64>>>,
 }
 
 impl Gpu {
     pub fn new() -> Result<Self> {
+        let fused = match std::env::var_os("NFLUX_METAL_PREFILL").as_deref() {
+            None => false,
+            Some(mode) if mode == "baseline" => false,
+            Some(mode) if mode == "fused" => true,
+            _ => anyhow::bail!("NFLUX_METAL_PREFILL 仅支持 baseline 或 fused"),
+        };
+        Self::with_fused_prefill(fused)
+    }
+
+    pub(crate) fn with_fused_prefill(fused_prefill: bool) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("系统找不到 Metal 设备")?;
         ensure!(device.hasUnifiedMemory(), "当前后端需要统一内存");
         let queue = device
@@ -44,6 +55,11 @@ impl Gpu {
             .map_err(|e| anyhow!("{e}"))?;
         let mut pipelines = FxHashMap::default();
         for name in library.functionNames().iter() {
+            let key = name.to_string();
+            let prefill = key.starts_with("sparse_prefill_");
+            if prefill && !fused_prefill {
+                continue;
+            }
             let function = library
                 .newFunctionWithName(&name)
                 .with_context(|| format!("缺少 Metal 函数 {name}"))?;
@@ -54,12 +70,24 @@ impl Gpu {
                 state.threadExecutionWidth() == 32,
                 "{name} 需要宽度为 32 的 SIMD 组"
             );
-            pipelines.insert(name.to_string(), state);
+            if prefill {
+                ensure!(
+                    state.maxTotalThreadsPerThreadgroup() >= 128,
+                    "{name} 需要至少 128 个线程"
+                );
+            }
+            pipelines.insert(key, state);
+        }
+        if fused_prefill {
+            for name in ["sparse_prefill_bf16", "sparse_prefill_int8"] {
+                ensure!(pipelines.contains_key(name), "缺少 Metal 函数 {name}");
+            }
         }
         Ok(Self {
             device,
             queue,
             pipelines,
+            fused_prefill,
             timings: None,
         })
     }
