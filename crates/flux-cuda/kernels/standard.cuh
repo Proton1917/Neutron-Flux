@@ -113,9 +113,13 @@ struct StdSession {
     int pending_pos = 0;
     int pending_len = 0;
 
+    static size_t table_bytes(size_t limit) {
+        return ((limit + StdPageTokens - 1) / StdPageTokens) * sizeof(bf16 *);
+    }
+
     StdSession(size_t limit, const StdConfig &cfg, int gdn_mode, const StdSession *source)
         : context(limit), page_bytes(cfg.kv_page_bytes()), has_mtp(cfg.has_mtp != 0),
-          table(((limit + StdPageTokens - 1) / StdPageTokens) * sizeof(bf16 *)),
+          table(table_bytes(limit)),
           recurrent(cfg.lin_recurrent_bytes(gdn_mode)), conv(cfg.lin_conv_bytes()),
           mtp_prev(cfg.mtp_prev_bytes()) {
         if (source) {
@@ -1575,11 +1579,10 @@ inline void launch_std_attn_dim(Device &gpu, const StdParams *p, int layer, int 
     if constexpr (!BatchMode) {
         if (n >= 64) {
             if constexpr (HeadDim == 256) {
-                static bool fa2_smem_init = false;
-                if (!fa2_smem_init) {
-                    cudaFuncSetAttribute(std_attn_prefill_fa2_d256<Fp8Kv>,
-                                         cudaFuncAttributeMaxDynamicSharedMemorySize, 65536);
-                    fa2_smem_init = true;
+                if (!gpu.fa2_smem_ready[Fp8Kv]) {
+                    check(cudaFuncSetAttribute(std_attn_prefill_fa2_d256<Fp8Kv>,
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+                    gpu.fa2_smem_ready[Fp8Kv] = true;
                 }
                 int gqa = q_heads / kv_heads;
                 bool pair_gqa = ((gqa & 1) == 0);
@@ -4507,8 +4510,8 @@ struct StdEngine {
     std::vector<u32> seen_stamp;
     u32 stamp = 0;
 
-    StdEngine(const StdConfig &c, size_t limit, size_t chunk)
-        : cfg(c), context(int(limit)), batch(std::max(int(chunk), MaxBatch)), work(c, batch),
+    StdEngine(const StdConfig &c, size_t limit, size_t chunk, DeviceCaps caps)
+        : cfg(c), context(int(limit)), batch(std::max(int(chunk), MaxBatch)), gpu(caps), work(c, batch),
           seen_stamp(c.vocab, 0) {
         check(cudaHostAlloc(&pin, sizeof(StdPinned), cudaHostAllocDefault));
     }
@@ -4865,7 +4868,9 @@ struct StdEngine {
         size_t total = size_t(n) * cfg.intermediate;
         bool d_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.down, n);
         bool d_fp4 = linear_uses_fp4_lt(gpu, l.down, n) && total <= Device::ScratchX16Elems;
-        bool gate_bf16_ok = (g_lt || g_lt8 || (g_blk8 && ((l.gate.rows >> 6) * ((n + 63) / 64) >= 188)));
+        // Keep the validated intermediate precision independent of the GPU's SM count.
+        bool gate_bf16_ok = g_lt || g_lt8 ||
+                            (g_blk8 && (l.gate.rows >> 6) * ((n + 63) / 64) >= Dispatch::ReferenceSMs);
         bool bf16_mid = (n >= 128) && up_same && gate_bf16_ok && (d_blk8 || d_fp4);
         bf16 *gate_b = bf16_mid ? reinterpret_cast<bf16 *>(work.mlp_gate) : nullptr;
         bf16 *up_b = bf16_mid ? reinterpret_cast<bf16 *>(work.mlp_up) : nullptr;

@@ -9,7 +9,7 @@
 ## 后端边界
 
 - 新硬件在独立 crate 中实现。设备初始化、权重布局、融合算子和内存策略归后端。平台选择集中在构建配置、后端导出和原生适配层。
-- 共享调度、前缀缓存、批处理和解码通过 [执行接口](crates/flux-runtime/src/executor.rs) 使用后端。按具体类型静态分派，保留原生融合路径。并发与快照上限取自 `Backend::LIMITS`，内存压力处理取自 `MemoryPolicy`。
+- 共享调度、前缀缓存、批处理和解码通过 [执行接口](crates/flux-runtime/src/executor.rs) 使用后端。按具体类型静态分派，保留原生融合路径。请求、活跃任务和快照的上限取自 `Backend::LIMITS`。通过 `MemoryPolicy` 提供会话固定开销和内存余量，供运行时估算并发、处理内存压力。
 - 用 `BackendProfile` 和 `ModelSupport` 声明已实现的模型、KV 格式和解码路径。加载器在设备初始化前调用 `BACKEND.prepare(root, options)?`。CLI 和基准从同一份配置读取选项。
 - 调整支持范围时，核对 `nflux backends`、有效与无效的参数组合，同步中英文 README、[架构说明](docs/ARCHITECTURE.md)及相关平台示例。区分编译能力、预留接口与真机验收结果。
 

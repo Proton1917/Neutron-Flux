@@ -73,9 +73,9 @@ struct Engine {
     std::vector<u32> seen_stamp;
     u32 stamp = 0;
 
-    Engine(size_t limit, size_t chunk, bool mtp)
+    Engine(size_t limit, size_t chunk, bool mtp, DeviceCaps caps)
         : context(int(limit)), batch(std::max(int(chunk), DraftWidth)), full(mtp ? 11 : 10),
-          work(batch, context), seen_stamp(Vocab, 0) {
+          gpu(caps), work(batch, context), seen_stamp(Vocab, 0) {
         check(cudaHostAlloc(&pin, sizeof(PinnedStaging), cudaHostAllocDefault));
         check(cudaHostAlloc(&pin_batch, sizeof(PinnedBatch), cudaHostAllocDefault));
     }
@@ -1050,18 +1050,22 @@ extern "C" {
 const char *nf_memory(size_t *free, size_t *total) {
     return protect([&] { check(cudaMemGetInfo(free, total)); });
 }
-const char *nf_device(char *name, size_t size) {
+const char *nf_device(char *name, size_t size, DeviceCaps *caps) {
     return protect([&] {
         int id;
         cudaDeviceProp prop;
         check(cudaGetDevice(&id));
         check(cudaGetDeviceProperties(&prop, id));
         require(prop.major >= 8, "CUDA 后端需要计算能力 8.0 或更高的 GPU");
+        const char *mode = std::getenv("NFLUX_CUDA_DISPATCH");
+        bool baseline = mode && string(mode) == "baseline";
+        require(!mode || baseline || string(mode) == "auto", "NFLUX_CUDA_DISPATCH 仅支持 auto 或 baseline");
+        *caps = {prop.major, prop.multiProcessorCount, prop.l2CacheSize, int(baseline)};
         std::snprintf(name, size, "%s", prop.name);
     });
 }
-const char *nf_create(Engine **out, size_t context, size_t chunk, bool mtp) {
-    return protect([&] { *out = new Engine(context, chunk, mtp); });
+const char *nf_create(Engine **out, size_t context, size_t chunk, bool mtp, const DeviceCaps *caps) {
+    return protect([&] { *out = new Engine(context, chunk, mtp, *caps); });
 }
 const char *nf_weight(Engine *e, const char *key, const uint8_t *data, size_t bytes, size_t element,
                       const size_t *dims, size_t rank) {
@@ -1197,13 +1201,17 @@ size_t nf_page_tokens() {
 size_t nf_page_bytes(Engine *e) {
     return sizeof(KvPage) * e->full;
 }
+size_t nf_session_base_bytes(const Engine *e) {
+    return sizeof(State) + Session::table_bytes(e->context);
+}
 size_t nf_private_bytes(Session *s) {
     return s->state.bytes + s->table.bytes;
 }
 
 // Standard Transformer (Llama / Qwen2 / Qwen3 / Qwen3-MoE) 通用 Blackwell 引擎 FFI。
-const char *nf_std_create(StdEngine **out, const StdConfig *cfg, size_t context, size_t chunk) {
-    return protect([&] { *out = new StdEngine(*cfg, context, chunk); });
+const char *nf_std_create(StdEngine **out, const StdConfig *cfg, size_t context, size_t chunk,
+                          const DeviceCaps *caps) {
+    return protect([&] { *out = new StdEngine(*cfg, context, chunk, *caps); });
 }
 const char *nf_std_weight(StdEngine *e, const char *key, const uint8_t *data, size_t bytes, size_t element,
                           const size_t *dims, size_t rank) {
@@ -1255,6 +1263,10 @@ size_t nf_std_page_tokens() {
 }
 size_t nf_std_page_bytes(StdEngine *e) {
     return e->cfg.kv_page_bytes();
+}
+size_t nf_std_session_base_bytes(const StdEngine *e) {
+    return StdSession::table_bytes(e->context) + e->cfg.lin_recurrent_bytes(e->gpu.gdn_state_mode) +
+           e->cfg.lin_conv_bytes() + e->cfg.mtp_prev_bytes();
 }
 size_t nf_std_private_bytes(StdSession *s) {
     return s->private_bytes();

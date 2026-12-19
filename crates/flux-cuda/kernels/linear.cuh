@@ -4252,25 +4252,6 @@ __global__ void quantize_x_bf16_to_fp8_lt(const bf16 * __restrict__ x, uint8_t *
     reinterpret_cast<u32 *>(dst_x8)[i] = u32(lo) | (u32(hi) << 16);
 }
 
-struct LtAlgoKey {
-    int kind, m, n, k, ldc, out_bf16;
-    bool operator==(const LtAlgoKey &o) const {
-        return kind == o.kind && m == o.m && n == o.n && k == o.k && ldc == o.ldc &&
-               out_bf16 == o.out_bf16;
-    }
-};
-struct LtAlgoKeyHash {
-    size_t operator()(const LtAlgoKey &x) const {
-        size_t h = size_t(x.kind);
-        h = h * 1315423911ull ^ size_t(x.m);
-        h = h * 1315423911ull ^ size_t(x.n);
-        h = h * 1315423911ull ^ size_t(x.k);
-        h = h * 1315423911ull ^ size_t(x.ldc);
-        h = h * 1315423911ull ^ size_t(x.out_bf16);
-        return h;
-    }
-};
-
 inline bool linear_uses_fp4_lt(const Device &gpu, const Matrix &w, int count) {
     if (gpu.fp4_lt_min_count <= 0 || (!w.pw && !w.lt_w) || (w.bits != 5 && w.bits != 10))
         return false;
@@ -4322,7 +4303,7 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         lt_update_alpha_only<<<1, 1, 0, gpu.stream>>>(lt_sc, w_scale2);
     }
 
-    static std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> algo_cache;
+    auto &algo_cache = gpu.lt_algorithms;
     auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int r0, int strip) {
         cublasLtMatmulDesc_t desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -4374,8 +4355,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     }
     uint8_t *w4 = gpu.scratch_w4.as<uint8_t>();
     uint8_t *sw4 = gpu.scratch_sw4.as<uint8_t>();
-    int max_strip_w = int((Device::ScratchW4Bytes / size_t(w.cols >> 1)) & ~size_t(127));
-    int max_strip_s = int((Device::ScratchSW4Bytes / size_t(w.cols >> 4)) & ~size_t(127));
+    int max_strip_w = gpu.dispatch.strip_rows(w.cols >> 1, gpu.scratch_w4.bytes, 128);
+    int max_strip_s = gpu.dispatch.strip_rows(w.cols >> 4, gpu.scratch_sw4.bytes, 128);
     int max_strip = std::min(max_strip_w, max_strip_s);
     for (int r0 = 0; r0 < w.rows; r0 += max_strip) {
         int strip = std::min(max_strip, w.rows - r0);
@@ -4413,7 +4394,7 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         lt_update_alpha_only<<<1, 1, 0, gpu.stream>>>(lt_sc, w.fp8_w_scale);
     }
 
-    static std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> algo_cache;
+    auto &algo_cache = gpu.lt_algorithms;
     auto run_matmul = [&](const uint8_t *a_ptr, int r0, int strip) {
         cublasLtMatmulDesc_t desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
@@ -4488,7 +4469,7 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         return;
     }
     uint8_t *w8 = gpu.scratch_w4.as<uint8_t>();
-    int max_strip = int((Device::ScratchW4Bytes / size_t(w.cols)) & ~size_t(15));
+    int max_strip = gpu.dispatch.strip_rows(w.cols, gpu.scratch_w4.bytes, 16);
     for (int r0 = 0; r0 < w.rows; r0 += max_strip) {
         int strip = std::min(max_strip, w.rows - r0);
         dim3 ugrid((strip + 15) / 16, (k_groups + 3) / 4);
@@ -4933,19 +4914,18 @@ inline void linear_fp8_blk128_w8a8(Device &gpu, const Matrix &w, const float *x,
     }
     int m128 = w.rows >> 7;
     int n128 = (count + 127) >> 7;
-    if (count >= 128 && m128 * n128 >= 160) {
+    if (count >= 128 && m128 * n128 >= gpu.dispatch.m37_ctas) {
         constexpr int SmemBytes = 3 * 256 * 64 + 1024;
-        static bool smem_init = false;
-        if (!smem_init) {
-            cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<false, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes);
-            cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<false, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes);
-            cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<true, true>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes);
-            cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<true, false>,
-                                 cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes);
-            smem_init = true;
+        if (!gpu.m37_smem_ready) {
+            check(cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<false, true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes));
+            check(cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<false, false>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes));
+            check(cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<true, true>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes));
+            check(cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<true, false>,
+                                       cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes));
+            gpu.m37_smem_ready = true;
         }
         bool full_n = ((count & 127) == 0);
         if (out_bf16) {
@@ -4969,10 +4949,8 @@ inline void linear_fp8_blk128_w8a8(Device &gpu, const Matrix &w, const float *x,
     if (count > 64) {
         int nb = (count + 63) / 64;
         int base_ctas = m64 * nb;
-        int sp = (out_bf16 && base_ctas >= 188)
-                     ? 1
-                     : ((base_ctas < 188 && s_cols >= 16) ? 4 : ((base_ctas < 360 && s_cols >= 8) ? 2 : 1));
-        if (sp == 1 && out_bf16) {
+        int sp = gpu.dispatch.fp8_splits(base_ctas, s_cols, out_bf16 != nullptr);
+        if (out_bf16) {
             gemm_fp8_blk128_w8a8_splitk<64, true><<<dim3(base_ctas, 1, 1), 128, 0, gpu.stream>>>(
                 w, x8, sx, out_bf16, count);
             return;
@@ -4984,10 +4962,8 @@ inline void linear_fp8_blk128_w8a8(Device &gpu, const Matrix &w, const float *x,
     } else {
         int nb = (count + 31) / 32;
         int base_ctas = m64 * nb;
-        int sp = (out_bf16 && base_ctas >= 188)
-                     ? 1
-                     : ((base_ctas < 188 && s_cols >= 16) ? 4 : ((base_ctas < 360 && s_cols >= 8) ? 2 : 1));
-        if (sp == 1 && out_bf16) {
+        int sp = gpu.dispatch.fp8_splits(base_ctas, s_cols, out_bf16 != nullptr);
+        if (out_bf16) {
             gemm_fp8_blk128_w8a8_splitk<32, true><<<dim3(base_ctas, 1, 1), 64, 0, gpu.stream>>>(
                 w, x8, sx, out_bf16, count);
             return;
@@ -6647,7 +6623,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
             f32_to_f16_vec<<<(total + 1023) / 1024, 256, 0, gpu.stream>>>(x, x16, total);
         }
         int k_groups = w.cols >> 6;
-        int max_strip = int((Device::ScratchW16Elems / size_t(w.cols)) & ~size_t(15));
+        int max_strip = gpu.dispatch.strip_rows(size_t(w.cols) * sizeof(__half), gpu.scratch_w16.bytes, 16);
         const float alpha = 1.f, beta = 0.f;
         for (int r0 = 0; r0 < w.rows; r0 += max_strip) {
             int strip = std::min(max_strip, w.rows - r0);
@@ -6700,18 +6676,19 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
     if (count > DraftWidth && w.pw && xp && gsum) {
         int nb = (count + 7) / 8;
         int tiles = (w.rows + 15) / 16;
+        int width = gpu.dispatch.packed_width(tiles, nb);
         if (w.bits == 9) {
             float *xsc = reinterpret_cast<float *>(gsum);
             if (!x_ready)
                 prepare_x_fp8_k32_batch<<<dim3(w.cols / 64, nb), 32, 0, gpu.stream>>>(x, xp, xsc, w.cols,
                                                                                       count);
-            if (tiles * ((nb + 3) / 4) >= 188) {
+            if (width == 4) {
                 dim3 grid(tiles, (nb + 3) / 4);
                 if (stream_w)
                     gemm_fp8_w8a8_k32<4, 4, true><<<grid, 128, 0, gpu.stream>>>(w, xp, xsc, out, count);
                 else
                     gemm_fp8_w8a8_k32<4, 4, false><<<grid, 128, 0, gpu.stream>>>(w, xp, xsc, out, count);
-            } else if (tiles * ((nb + 1) / 2) >= 128) {
+            } else if (width == 2) {
                 dim3 grid(tiles, (nb + 1) / 2);
                 gemm_fp8_w8a8_k32<4, 2, false><<<grid, 128, 0, gpu.stream>>>(w, xp, xsc, out, count);
             } else {
@@ -6725,14 +6702,14 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
         if (w.bits == 5 || w.bits == 10 || w.bits == 6 || w.bits == 7) {
             if (w.bits == 5 || w.bits == 10) {
                 bool mx = (w.bits == 10);
-                if (tiles * ((nb + 3) / 4) >= 188) {
+                if (width == 4) {
                     if (mx)
                         gemm_fp4_batch<4, 4, true, false><<<dim3(tiles, (nb + 3) / 4), 128, 0, gpu.stream>>>(
                             w, xp, out, count);
                     else
                         gemm_fp4_batch<4, 4, false, false><<<dim3(tiles, (nb + 3) / 4), 128, 0, gpu.stream>>>(
                             w, xp, out, count);
-                } else if (tiles * ((nb + 1) / 2) >= 128) {
+                } else if (width == 2) {
                     if (mx)
                         gemm_fp4_batch<4, 2, true, false><<<dim3(tiles, (nb + 1) / 2), 128, 0, gpu.stream>>>(
                             w, xp, out, count);
@@ -6750,14 +6727,14 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
                 return;
             }
             bool b4 = (w.bits == 6);
-            if (tiles * ((nb + 3) / 4) >= 188) {
+            if (width == 4) {
                 if (b4)
                     gemm_g32_batch<4, true, 4, false><<<dim3(tiles, (nb + 3) / 4), 128, 0, gpu.stream>>>(
                         w, xp, gsum, out, count);
                 else
                     gemm_g32_batch<4, false, 4, false><<<dim3(tiles, (nb + 3) / 4), 128, 0, gpu.stream>>>(
                         w, xp, gsum, out, count);
-            } else if (tiles * ((nb + 1) / 2) >= 128) {
+            } else if (width == 2) {
                 if (b4)
                     gemm_g32_batch<4, true, 2, false><<<dim3(tiles, (nb + 1) / 2), 128, 0, gpu.stream>>>(
                         w, xp, gsum, out, count);
@@ -6793,7 +6770,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
             }
             return;
         }
-        if (tiles * ((nb + 3) / 4) >= 188) {
+        if (width == 4) {
             dim3 grid(tiles, (nb + 3) / 4);
             if (w.bits == 4) {
                 if (stream_w)
@@ -6803,7 +6780,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
             } else {
                 gemm_k16_batch<4, 8, 4, false><<<grid, 128, 0, gpu.stream>>>(w, xp, gsum, out, count);
             }
-        } else if (tiles * ((nb + 1) / 2) >= 128) {
+        } else if (width == 2) {
             dim3 grid(tiles, (nb + 1) / 2);
             if (w.bits == 4) {
                 if (stream_w)

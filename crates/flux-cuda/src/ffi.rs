@@ -5,6 +5,16 @@ use std::ffi::{CStr, c_char, c_void};
 type Error = *const c_char;
 type Handle = *mut c_void;
 
+// Shared with kernels/dispatch.h. Filled once by nf_device on the inference thread.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct DeviceCaps {
+    pub major: i32,
+    pub sm_count: i32,
+    pub l2_bytes: i32,
+    pub baseline: i32,
+}
+
 #[repr(C)]
 pub(super) struct StdConfigFfi {
     pub hidden: i32,
@@ -58,8 +68,14 @@ pub(super) fn check(error: Error) -> Result<()> {
 
 unsafe extern "C" {
     pub(super) fn nf_memory(free: *mut usize, total: *mut usize) -> Error;
-    pub(super) fn nf_device(name: *mut c_char, len: usize) -> Error;
-    pub(super) fn nf_create(out: *mut Handle, context: usize, chunk: usize, mtp: bool) -> Error;
+    pub(super) fn nf_device(name: *mut c_char, len: usize, caps: *mut DeviceCaps) -> Error;
+    pub(super) fn nf_create(
+        out: *mut Handle,
+        context: usize,
+        chunk: usize,
+        mtp: bool,
+        caps: *const DeviceCaps,
+    ) -> Error;
     pub(super) fn nf_weight(
         model: Handle,
         key: *const c_char,
@@ -212,6 +228,7 @@ unsafe extern "C" {
     pub(super) fn nf_allocated_bytes() -> usize;
     pub(super) fn nf_page_tokens() -> usize;
     pub(super) fn nf_page_bytes(model: Handle) -> usize;
+    pub(super) fn nf_session_base_bytes(model: Handle) -> usize;
     pub(super) fn nf_private_bytes(state: Handle) -> usize;
 
     pub(super) fn nf_std_create(
@@ -219,6 +236,7 @@ unsafe extern "C" {
         cfg: *const StdConfigFfi,
         context: usize,
         chunk: usize,
+        caps: *const DeviceCaps,
     ) -> Error;
     pub(super) fn nf_std_weight(
         model: Handle,
@@ -290,5 +308,6 @@ unsafe extern "C" {
     pub(super) fn nf_std_free_session(state: Handle);
     pub(super) fn nf_std_page_tokens() -> usize;
     pub(super) fn nf_std_page_bytes(model: Handle) -> usize;
+    pub(super) fn nf_std_session_base_bytes(model: Handle) -> usize;
     pub(super) fn nf_std_private_bytes(state: Handle) -> usize;
 }

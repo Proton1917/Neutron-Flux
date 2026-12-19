@@ -1,6 +1,6 @@
 [package]
 name = "neutron-flux"
-description = "Neutron Flux, a native LLM inference engine for Apple Silicon and NVIDIA GPUs"
+description = "Neutron Flux is an LLM inference engine written in Rust."
 license.workspace = true
 repository.workspace = true
 version.workspace = true

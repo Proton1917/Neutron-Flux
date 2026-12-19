@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 #[command(
     name = "nflux",
     version,
-    about = "Neutron Flux · Native LLM inference on Apple Silicon and NVIDIA GPUs"
+    about = "Neutron Flux · An LLM inference engine written in Rust"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -216,20 +216,26 @@ fn inspect(root: &Path) -> Result<()> {
     let gpu = Gpu::new()?;
     let info = gpu.info();
     let draft = Options::default().draft_path(root)?;
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json!({
-            "model": metadata.id, "directory": root, "architecture": metadata.text.model_type,
-            "safetensors_files": shards, "tensor_count": stats.tensors,
-            "safetensors_bytes": stats.files,
-            "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
-            "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
-            "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
-            "dflash2": (BACKEND.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
-            "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
-            "inspect_ms": start.elapsed().as_secs_f64() * 1e3
-        }))?
-    );
+    let report = json!({
+        "model": metadata.id, "directory": root, "architecture": metadata.text.model_type,
+        "safetensors_files": shards, "tensor_count": stats.tensors,
+        "safetensors_bytes": stats.files,
+        "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
+        "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
+        "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
+        "dflash2": (BACKEND.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
+        "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
+        "inspect_ms": start.elapsed().as_secs_f64() * 1e3
+    });
+    #[cfg(target_os = "linux")]
+    let report = {
+        let mut report = report;
+        report["cuda"] = json!({
+            "sm_count": gpu.sm_count(), "l2_bytes": gpu.l2_bytes(), "dispatch": gpu.dispatch_mode()
+        });
+        report
+    };
+    println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
 
@@ -368,11 +374,12 @@ async fn main() -> Result<()> {
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
             let runtime = Runtime::load(&config.model, config.options())?;
             eprintln!(
-                "{id} · http://{} · {:.3} s · {:?} · {:?} KV",
+                "{id} · http://{} · {:.3} s · {:?} · {:?} KV · active_limit={}",
                 listener.local_addr()?,
                 runtime.load_seconds(),
                 runtime.options().decode,
-                runtime.options().kv
+                runtime.options().kv,
+                runtime.active_limit()
             );
             flux_server::serve(
                 listener,

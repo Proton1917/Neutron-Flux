@@ -14,7 +14,9 @@
 
 # Neutron Flux（中子流）
 
-**Neutron Flux 是用 Rust 编写的本地大模型推理引擎。** 用同一个 `nflux` 程序就能在终端对话，或启动兼容 OpenAI Chat Completions 和 Responses 的服务。Apple Silicon 使用 Metal，Linux 上的 NVIDIA GPU 使用 [CUDA](docs/CUDA.md)。两个后端都直接读取量化权重。
+**Neutron Flux 是用 Rust 编写的大模型推理引擎。** 用同一个 `nflux` 程序就能在终端对话，或启动兼容 OpenAI Chat Completions 和 Responses 的服务。
+
+Apple Silicon 使用 Metal，Linux 上的 NVIDIA GPU 使用 [CUDA](docs/CUDA.md)。两个后端都直接读取量化权重。
 
 在 RTX PRO 6000 Blackwell 上，4K 输入的重复 C++ 代码续写达到 **1,102.4 tok/s**（预填充 **5,101 tok/s**；1K 预填充 **6,428 tok/s**）。同一块 GPU 用温度 1.0 对 3,428 个 token 的图文输入写中文短评达到 **457.9 tok/s**（短文本中文对话 **472.3 tok/s**）。各项均为单路七次测量的中位数。[查看完整测量结果](docs/BENCHMARKS.md#nvidia-g4)
 
@@ -129,6 +131,8 @@ print(answer.output_text)
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
 
 `Qwen35` 对应 `qwen3_5` 系列模型类型。Linux 上这个系列可选 `--kv fp8`，Qwen4 MoE 则使用 `--kv bf16`。`--decode auto` 在加载时根据后端能力、检查点和草稿配置选择解码路径。
+
+在 CUDA 上，`nflux inspect --model "$MODEL"` 会显示 GPU 的 SM 数量、L2 容量和[调度策略](docs/CUDA.md#device-aware-dispatch)。`nflux serve` 在模型加载后报告[活跃任务上限](docs/MEMORY.md#请求与前缀缓存)。运行时还会按每条请求的实际长度检查内存余量。
 
 新后端可在独立 crate 中实现[执行接口](crates/flux-runtime/src/executor.rs)，通过 `Runtime::load_with::<MyModel>` 在编译期接入。Windows 原生 CUDA、AMD ROCm 和华为昇腾目前均需另行适配。详见[后端接入指南](docs/ARCHITECTURE.md#接入新的计算后端)和[验证方法](validation/README.md)。
 

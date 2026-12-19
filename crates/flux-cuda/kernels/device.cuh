@@ -1,5 +1,6 @@
 #pragma once
 
+#include "dispatch.h"
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -72,7 +73,8 @@ struct Buffer {
 
 struct Stream {
     cudaStream_t value;
-    Stream() { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
+    bool pdl;
+    explicit Stream(bool pdl) : pdl(pdl) { check(cudaStreamCreateWithFlags(&value, cudaStreamNonBlocking)); }
     ~Stream() { cudaStreamDestroy(value); }
     operator cudaStream_t() const { return value; }
 };
@@ -95,8 +97,31 @@ struct Event {
     ~Event() { cudaEventDestroy(value); }
 };
 
+struct LtAlgoKey {
+    int kind, m, n, k, ldc, out_bf16;
+    bool operator==(const LtAlgoKey &o) const {
+        return kind == o.kind && m == o.m && n == o.n && k == o.k && ldc == o.ldc &&
+               out_bf16 == o.out_bf16;
+    }
+};
+struct LtAlgoKeyHash {
+    size_t operator()(const LtAlgoKey &x) const {
+        size_t h = size_t(x.kind);
+        h = h * 1315423911ull ^ size_t(x.m);
+        h = h * 1315423911ull ^ size_t(x.n);
+        h = h * 1315423911ull ^ size_t(x.k);
+        h = h * 1315423911ull ^ size_t(x.ldc);
+        h = h * 1315423911ull ^ size_t(x.out_bf16);
+        return h;
+    }
+};
+
 struct Device {
-    static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16，常驻 Blackwell 128 MiB L2
+    const Dispatch dispatch;
+    std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> lt_algorithms;
+    bool m37_smem_ready = false;
+    bool fa2_smem_ready[2] = {};
+    static constexpr size_t ScratchW16Elems = 16 * 1024 * 1024; // 32 MiB FP16 暂存区
     static constexpr size_t ScratchX16Elems = 72 * 1024 * 1024; // 144 MiB FP16/BF16，单遍覆盖 4096x17408 (Qwen3.8-27B) 预填充激活与全 BF16 Chunk64 缓冲
     static constexpr size_t ScratchW4Bytes = 64 * 1024 * 1024;  // 64 MiB L2 常驻 FP4/FP8 权重条带（单遍覆盖 17408x5120 FP4 与 12288x5120 FP8）
     static constexpr size_t ScratchSW4Bytes = 8 * 1024 * 1024;  // 8 MiB 128x4 块缩放条带
@@ -115,8 +140,9 @@ struct Device {
     int gdn_state_mode; // 0=FP32, 1=BF16, 2=INT8(默认，实测 1K/4K 128/128 逐 token 一致且省近半显存)
     bool fp8_blk_w8a8;
 
-    Device()
-        : blas_ws(64 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
+    explicit Device(DeviceCaps caps)
+        : dispatch(caps), stream(caps.major >= 9), aux(caps.major >= 9),
+          blas_ws(64 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
           scratch_x16(ScratchX16Elems * sizeof(uint16_t)), scratch_w4(ScratchW4Bytes),
           scratch_sw4(ScratchSW4Bytes), scratch_x4(ScratchX4Bytes), scratch_sx4(ScratchSX4Bytes),
           lt_scales(64), cublas_min_count(65), fp8_cublas_min_count(16), fp4_lt_min_count(16),
@@ -337,9 +363,13 @@ struct Session {
     int grid_end = 0, delta = 0;
     std::vector<VisualRange> images;
 
+    static size_t table_bytes(size_t limit) {
+        return ((limit + PageTokens - 1) / PageTokens) * sizeof(KvPage *);
+    }
+
     Session(size_t limit, int layers, const Session *source)
         : context(limit), full(layers), state(sizeof(State)),
-          table(((limit + PageTokens - 1) / PageTokens) * sizeof(KvPage *)) {
+          table(table_bytes(limit)) {
         if (source) {
             require(source->context == context && source->full == full, "CUDA 会话的上下文或层数有误");
             pages = source->pages;
@@ -424,24 +454,14 @@ __device__ __forceinline__ void pdl_signal() {
 #endif
 }
 
-inline bool pdl_supported() {
-    static bool ok = [] {
-        int id = 0;
-        cudaDeviceProp prop{};
-        return cudaGetDevice(&id) == cudaSuccess && cudaGetDeviceProperties(&prop, id) == cudaSuccess &&
-               prop.major >= 9;
-    }();
-    return ok;
-}
-
 template <typename... Args>
-inline void launch_pdl(dim3 grid, dim3 block, cudaStream_t stream, void (*fn)(Args...), Args... args) {
+inline void launch_pdl(dim3 grid, dim3 block, const Stream &stream, void (*fn)(Args...), Args... args) {
     cudaLaunchConfig_t cfg{};
     cfg.gridDim = grid;
     cfg.blockDim = block;
     cfg.stream = stream;
     cudaLaunchAttribute attr{};
-    if (pdl_supported()) {
+    if (stream.pdl) {
         attr.id = cudaLaunchAttributeProgrammaticStreamSerialization;
         attr.val.programmaticStreamSerializationAllowed = 1;
         cfg.attrs = &attr;
