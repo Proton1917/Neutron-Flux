@@ -32,6 +32,8 @@ nflux run --model "$MODEL" --backend cuda --decode mtp --stats \
 nflux serve --model "$MODEL" --backend cuda --context-length 262144 --port 8080
 ```
 
+For a smaller distribution binary, build with `cargo build --profile dist --locked` under the same CUDA environment and run `target/dist/nflux`. The host linker strips symbols. Both binaries require the CUDA runtime, cuBLAS and cuBLASLt shared libraries on the target host.
+
 Omit `NFLUX_CUDA_ARCH` for native detection. The [build script](../crates/flux-cuda/build.rs) selects `sm_120a` for `sm_120` or a detected compute capability of 12.0. The tested checkpoint is [Qwen4-35B-A3B-Unbound by nokeep, MLX 4-bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef). Use a complete local snapshot, including `model-mtp.safetensors` for MTP and the image processor configuration for vision. The model ID comes from the checkpoint or directory and can be set with `--served-model-name`. Weights retain their original license and [attribution](../THIRD_PARTY.md).
 
 | Qwen4 MoE on CUDA | Current implementation |

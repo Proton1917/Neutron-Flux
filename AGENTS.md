@@ -4,6 +4,8 @@
 
 在工作区根目录运行 `cargo build --release --locked`、`cargo test --workspace --locked` 和 `cargo fmt --all --check`。Metal 编译使用当前 Xcode 的 macOS SDK。Pro 模式通过 Git 固定引用 `pro-api`，更新其公共接口时一并验证独立网关。
 
+开发和性能分析用 `release`。发布用 `dist`，继承 `release` 的优化选项并剥离符号。修改构建配置时，按[构建产物验证](validation/README.md#构建产物)对照两套产物。
+
 修改共享运行时或接入新后端时，单独运行 `cargo test -p flux-runtime --no-default-features --locked`。这条命令用测试后端验证共享逻辑。新后端另测自己的配置校验、会话分叉和解码结果，并在目标设备上验证所声明的能力。步骤见 [验证指南](validation/README.md)。
 
 ## 后端边界

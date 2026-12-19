@@ -37,6 +37,8 @@ export PATH="$PWD/target/release:$PATH"
 nflux backends
 ```
 
+Use `release` for profiling with source line information. For distribution, run `cargo build --profile dist --locked` and use `target/dist/nflux`. Both profiles use the same optimizations. The linker strips symbols from the distribution binary.
+
 `nflux backends` prints the [backend profile](#backend-support) as JSON without opening a checkpoint or initializing a GPU. Check the KV formats and decoders for your architecture, then use `nflux inspect --model "$MODEL"` to check the local weights, tokenizer and device.
 
 Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuration and tokenizer together. The architecture comes from `config.json`. Inference runs without Python or the MLX runtime.
