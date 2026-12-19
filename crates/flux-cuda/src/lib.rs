@@ -13,13 +13,14 @@ use std::ptr;
 use anyhow::{Context, Result, bail, ensure};
 use flux_models::execution::RankedToken;
 use flux_models::{
-    Architecture, ModelInfo,
-    ple::{BYTES_PER_TOKEN, PleMode, PleStats, PleStore},
+    Architecture,
+    ple::{BYTES_PER_TOKEN, PleStats, PleStore},
     qwen4::{LAYERS, Model as Checkpoint, TOP_K, VOCAB},
     vision::VisionConfig,
 };
 use safetensors::Dtype;
 
+pub use flux_models::backend::CUDA as BACKEND;
 pub use flux_models::execution::{
     DecodeMode, DraftPlan, Forward, KvFormat, Options, Output, Proposal,
 };
@@ -133,14 +134,6 @@ impl Drop for Qwen4Model {
 
 impl Qwen4Model {
     fn load(root: &Path, mut options: Options) -> Result<Self> {
-        ensure!(
-            options.decode == DecodeMode::Mtp || options.decode == DecodeMode::Plain,
-            "CUDA 后端支持 plain 和内置 MTP"
-        );
-        ensure!(
-            options.ple_mode == PleMode::Mmap && options.kv == KvFormat::Bf16,
-            "CUDA 后端使用 mmap PLE 和 BF16 KV"
-        );
         // 每批的 QSA 分数矩阵按上下文容量分配。
         options.chunk_size = options.chunk_size.min(2048);
         let mtp = options.decode == DecodeMode::Mtp;
@@ -767,9 +760,8 @@ pub enum Model {
 
 impl Model {
     pub fn load(root: &Path, options: Options) -> Result<Self> {
-        let info = ModelInfo::open(root)?;
-        let options = options.resolve(root, &info)?;
-        match info.architecture {
+        let (architecture, options) = crate::BACKEND.prepare(root, options)?;
+        match architecture {
             Architecture::Qwen4Moe => Ok(Self::Qwen4(Box::new(Qwen4Model::load(root, options)?))),
             Architecture::Llama
             | Architecture::Qwen2

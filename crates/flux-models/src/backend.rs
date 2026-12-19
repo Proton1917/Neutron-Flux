@@ -1,5 +1,103 @@
-use crate::Architecture;
-use crate::execution::KvFormat;
+use std::path::Path;
+
+use anyhow::Result;
+
+use crate::execution::{DecodeMode, KvFormat, Options};
+use crate::ple::PleMode;
+use crate::{Architecture, ModelInfo};
+
+/// A compiled executor's contract. The first PLE mode is its default.
+/// Hardware-specific limits (memory, batch size, etc.) belong to the device.
+#[derive(Debug)]
+pub struct BackendProfile {
+    pub name: &'static str,
+    pub ple_modes: &'static [PleMode],
+    pub models: &'static [ModelSupport],
+}
+
+#[derive(Debug)]
+pub struct ModelSupport {
+    pub architectures: &'static [Architecture],
+    pub kv_formats: &'static [KvFormat],
+    /// Concrete decoding paths. Auto selects among these at load time.
+    pub decoders: &'static [DecodeMode],
+}
+
+impl BackendProfile {
+    /// Validate model options before a backend opens device resources.
+    pub fn prepare(&self, root: &Path, options: Options) -> Result<(Architecture, Options)> {
+        let info = ModelInfo::open(root)?;
+        Ok((info.architecture, options.resolve_for(root, &info, self)?))
+    }
+
+    pub fn model(&self, arch: Architecture) -> Option<&ModelSupport> {
+        self.models.iter().find(|m| m.architectures.contains(&arch))
+    }
+
+    /// Intersect the executor's concrete paths with the checkpoint metadata.
+    pub fn can_decode(&self, info: &ModelInfo, mode: DecodeMode) -> bool {
+        self.model(info.architecture)
+            .is_some_and(|m| m.decoders.contains(&mode))
+            && match mode {
+                DecodeMode::Plain => true,
+                DecodeMode::Mtp => info.supports_mtp(),
+                DecodeMode::Dflash2 => info.supports_dflash2(),
+                DecodeMode::Auto => false,
+            }
+    }
+
+    pub fn supports_decoder(&self, mode: DecodeMode) -> bool {
+        self.models.iter().any(|m| m.decoders.contains(&mode))
+    }
+
+    pub fn supports_kv(&self, kv: KvFormat) -> bool {
+        self.models.iter().any(|m| m.kv_formats.contains(&kv))
+    }
+}
+
+pub const METAL: BackendProfile = BackendProfile {
+    name: "metal",
+    ple_modes: &[PleMode::Direct, PleMode::Mmap],
+    models: &[
+        ModelSupport {
+            architectures: &[Architecture::Qwen4Moe],
+            kv_formats: &[KvFormat::Bf16, KvFormat::Int8],
+            decoders: &[DecodeMode::Plain, DecodeMode::Mtp, DecodeMode::Dflash2],
+        },
+        ModelSupport {
+            architectures: &[Architecture::Llama],
+            kv_formats: &[KvFormat::Bf16, KvFormat::Int8],
+            decoders: &[DecodeMode::Plain],
+        },
+    ],
+};
+
+pub const CUDA: BackendProfile = BackendProfile {
+    name: "cuda",
+    ple_modes: &[PleMode::Mmap],
+    models: &[
+        ModelSupport {
+            architectures: &[Architecture::Qwen4Moe],
+            kv_formats: &[KvFormat::Bf16],
+            decoders: &[DecodeMode::Plain, DecodeMode::Mtp],
+        },
+        ModelSupport {
+            architectures: &[Architecture::Qwen35],
+            kv_formats: &[KvFormat::Bf16, KvFormat::Fp8],
+            decoders: &[DecodeMode::Plain, DecodeMode::Mtp],
+        },
+        ModelSupport {
+            architectures: &[
+                Architecture::Llama,
+                Architecture::Qwen2,
+                Architecture::Qwen3,
+                Architecture::Qwen3Moe,
+            ],
+            kv_formats: &[KvFormat::Bf16, KvFormat::Fp8],
+            decoders: &[DecodeMode::Plain],
+        },
+    ],
+};
 
 /// 跨硬件后端标识：面向 Apple Silicon (Metal)、NVIDIA Blackwell (CUDA) 及未来华为昇腾 (Ascend 950PR / CANN)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -34,7 +132,7 @@ impl ParallelConfig {
     }
 }
 
-/// 各硬件后端统一能力描述，供调度层（连续批处理、RadixAttention、KV 量化、投机解码）按能力自适应启用。
+/// 硬件能力上限。具体模型的加载选项由执行器的 BackendProfile 校验。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendCapabilities {
     pub kind: BackendKind,
@@ -83,24 +181,27 @@ impl BackendCapabilities {
         }
     }
 
-    /// 预留华为昇腾 950PR (CANN / AscendC) 后端能力规格，共享同一套 flux-models 与 flux-runtime 调度器。
+    /// 预留华为昇腾 950PR (CANN / AscendC) 设备标识。接入执行器并验证前保持关闭。
     pub const fn for_ascend_950pr(max_batch: usize) -> Self {
         Self {
             kind: BackendKind::Ascend,
             max_batch,
-            supports_fp8_kv: true,
-            supports_int8_kv: true,
-            supports_batched_mtp: true,
-            supports_gguf: true,
-            supports_nvfp4: true,
-            supports_mxfp4: true,
-            supports_fp8_w8a8: true,
-            supports_hybrid_gdn: true,
+            supports_fp8_kv: false,
+            supports_int8_kv: false,
+            supports_batched_mtp: false,
+            supports_gguf: false,
+            supports_nvfp4: false,
+            supports_mxfp4: false,
+            supports_fp8_w8a8: false,
+            supports_hybrid_gdn: false,
             parallel: ParallelConfig::single_device(),
         }
     }
 
     pub const fn supports_kv(&self, kv: KvFormat) -> bool {
+        if matches!(self.kind, BackendKind::Ascend) {
+            return false;
+        }
         match kv {
             KvFormat::Bf16 => true,
             KvFormat::Int8 => self.supports_int8_kv,
@@ -111,7 +212,8 @@ impl BackendCapabilities {
     pub const fn supports_architecture(&self, arch: Architecture) -> bool {
         match self.kind {
             BackendKind::Metal => matches!(arch, Architecture::Qwen4Moe | Architecture::Llama),
-            BackendKind::Cuda | BackendKind::Ascend => true,
+            BackendKind::Cuda => true,
+            BackendKind::Ascend => false,
         }
     }
 }

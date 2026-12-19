@@ -1,8 +1,9 @@
 use crate::{
     ModelInfo,
+    backend::{BackendProfile, CUDA, METAL},
     ple::{DEFAULT_PLE_CACHE_BYTES, PleMode},
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,17 +32,21 @@ pub struct Options {
     pub draft: Option<PathBuf>,
 }
 
+fn default_backend() -> &'static BackendProfile {
+    if cfg!(target_os = "macos") {
+        &METAL
+    } else {
+        &CUDA
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             context_length: 0,
             chunk_size: 1024,
             kv: KvFormat::Bf16,
-            ple_mode: if cfg!(target_os = "macos") {
-                PleMode::Direct
-            } else {
-                PleMode::Mmap
-            },
+            ple_mode: default_backend().ple_modes[0],
             ple_cache_bytes: DEFAULT_PLE_CACHE_BYTES,
             decode: DecodeMode::Plain,
             draft: None,
@@ -57,7 +62,34 @@ impl Options {
         }
     }
 
-    pub fn resolve(mut self, root: &Path, info: &ModelInfo) -> Result<Self> {
+    /// Compatibility entry point for callers using the platform default.
+    pub fn resolve(self, root: &Path, info: &ModelInfo) -> Result<Self> {
+        self.resolve_for(root, info, default_backend())
+    }
+
+    pub fn resolve_for(
+        mut self,
+        root: &Path,
+        info: &ModelInfo,
+        backend: &BackendProfile,
+    ) -> Result<Self> {
+        let arch = info.architecture;
+        let name = backend.name;
+        let model = backend
+            .model(arch)
+            .with_context(|| format!("{name} 后端不支持 {arch:?}"))?;
+        ensure!(
+            model.kv_formats.contains(&self.kv),
+            "{name} 后端的 {arch:?} 不支持 {:?} KV，可选 {:?}",
+            self.kv,
+            model.kv_formats
+        );
+        ensure!(
+            backend.ple_modes.contains(&self.ple_mode),
+            "{name} 后端不支持 {:?} PLE，可选 {:?}",
+            self.ple_mode,
+            backend.ple_modes
+        );
         let max = info.text.max_position_embeddings;
         if self.context_length == 0 {
             self.context_length = max.min(256 * 1024);
@@ -71,41 +103,39 @@ impl Options {
             "分块长度须在 1 到 4096 之间"
         );
         self.chunk_size = self.chunk_size.min(self.context_length);
-        if info.architecture.is_standard() {
-            if info.supports_mtp() && cfg!(target_os = "linux") {
-                ensure!(
-                    matches!(
-                        self.decode,
-                        DecodeMode::Auto | DecodeMode::Plain | DecodeMode::Mtp
-                    ) && self.draft.is_none(),
-                    "此架构支持 plain 或内置 MTP 解码"
-                );
-                if self.decode == DecodeMode::Auto {
-                    self.decode = DecodeMode::Mtp;
-                }
-            } else {
-                ensure!(
-                    matches!(self.decode, DecodeMode::Auto | DecodeMode::Plain)
-                        && self.draft.is_none(),
-                    "此标准 Transformer 后端只支持普通解码"
-                );
-                self.decode = DecodeMode::Plain;
-            }
+        if arch.is_standard() {
             self.ple_cache_bytes = 0;
-            return Ok(self);
         }
-        if self.decode == DecodeMode::Auto && self.draft.is_none() && info.supports_mtp() {
-            self.decode = DecodeMode::Mtp;
-        } else if matches!(self.decode, DecodeMode::Auto | DecodeMode::Dflash2) {
-            let path = self.draft_path(root)?;
-            if self.decode == DecodeMode::Auto
-                && self.draft.is_none()
-                && !path.join("config.json").is_file()
-            {
+        let mtp = backend.can_decode(info, DecodeMode::Mtp);
+        let dflash = backend.can_decode(info, DecodeMode::Dflash2);
+        // Full benchmarks share the draft path across plain, MTP and DFlash2 runs.
+        ensure!(
+            self.draft.is_none() || dflash,
+            "{name} 后端的 {arch:?} 不支持外部草稿"
+        );
+        if self.decode == DecodeMode::Auto && self.draft.is_none() {
+            if mtp {
+                self.decode = DecodeMode::Mtp;
+            } else if !dflash || !self.draft_path(root)?.join("config.json").is_file() {
                 self.decode = DecodeMode::Plain;
-            } else {
-                self.draft = Some(path);
             }
+        }
+        // Metal keeps Auto for adaptive depth with an external draft.
+        match self.decode {
+            DecodeMode::Auto | DecodeMode::Dflash2 => {
+                ensure!(dflash, "{name} 后端的 {arch:?} 不支持 DFlash2");
+                self.draft = Some(self.draft_path(root)?);
+            }
+            // Qwen4 can have an MTP head in its weight index even when the config omits the count.
+            DecodeMode::Mtp => ensure!(
+                mtp || (arch == crate::Architecture::Qwen4Moe
+                    && model.decoders.contains(&DecodeMode::Mtp)),
+                "{name} 后端或 {arch:?} 模型缺少 MTP 支持"
+            ),
+            DecodeMode::Plain => ensure!(
+                model.decoders.contains(&DecodeMode::Plain),
+                "{name} 后端的 {arch:?} 不支持普通解码"
+            ),
         }
         Ok(self)
     }
@@ -156,5 +186,139 @@ impl From<usize> for DraftPlan {
             depth,
             high_acceptance: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Architecture,
+        backend::{BackendCapabilities, ModelSupport},
+        config::TextConfig,
+    };
+
+    fn info(architecture: Architecture) -> ModelInfo {
+        ModelInfo {
+            id: "test".into(),
+            architecture,
+            text: TextConfig {
+                model_type: "test".into(),
+                hidden_size: 64,
+                num_hidden_layers: 2,
+                vocab_size: 16,
+                max_position_embeddings: 8192,
+                eos_token_id: 0.into(),
+                mtp_num_hidden_layers: 1,
+            },
+        }
+    }
+
+    fn options() -> Options {
+        Options {
+            ple_mode: PleMode::Mmap,
+            decode: DecodeMode::Auto,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn kv_depends_on_executor_and_architecture() {
+        for (backend, arch, kv, supported) in [
+            (&CUDA, Architecture::Qwen4Moe, KvFormat::Bf16, true),
+            (&CUDA, Architecture::Qwen4Moe, KvFormat::Fp8, false),
+            (&CUDA, Architecture::Qwen35, KvFormat::Fp8, true),
+            (&CUDA, Architecture::Llama, KvFormat::Int8, false),
+            (&METAL, Architecture::Llama, KvFormat::Int8, true),
+            (&METAL, Architecture::Llama, KvFormat::Fp8, false),
+            (&METAL, Architecture::Qwen4Moe, KvFormat::Fp8, false),
+            (&METAL, Architecture::Qwen35, KvFormat::Bf16, false),
+        ] {
+            let result =
+                Options { kv, ..options() }.resolve_for(Path::new("."), &info(arch), backend);
+            assert_eq!(
+                result.is_ok(),
+                supported,
+                "{} {arch:?} {kv:?}",
+                backend.name
+            );
+        }
+    }
+
+    #[test]
+    fn auto_intersects_checkpoint_and_backend_support() {
+        let mut model = info(Architecture::Qwen35);
+        let resolve = |model: &ModelInfo| {
+            options()
+                .resolve_for(Path::new("."), model, &CUDA)
+                .unwrap()
+                .decode
+        };
+        assert_eq!(resolve(&model), DecodeMode::Mtp);
+        model.text.mtp_num_hidden_layers = 0;
+        assert_eq!(resolve(&model), DecodeMode::Plain);
+        let mtp = Options {
+            decode: DecodeMode::Mtp,
+            ..options()
+        };
+        assert!(
+            mtp.clone()
+                .resolve_for(Path::new("."), &model, &CUDA)
+                .is_err()
+        );
+        model.architecture = Architecture::Qwen4Moe;
+        assert_eq!(resolve(&model), DecodeMode::Plain);
+        assert!(mtp.resolve_for(Path::new("."), &model, &CUDA).is_ok());
+    }
+
+    #[test]
+    fn external_draft_keeps_adaptive_metal_decode() {
+        let model = info(Architecture::Qwen4Moe);
+        let draft = Options {
+            draft: Some("draft".into()),
+            ..options()
+        };
+        let auto = draft
+            .clone()
+            .resolve_for(Path::new("."), &model, &METAL)
+            .unwrap();
+        assert_eq!(auto.decode, DecodeMode::Auto);
+        assert_eq!(auto.draft, draft.draft);
+        assert!(draft.resolve_for(Path::new("."), &model, &CUDA).is_err());
+        let direct = Options {
+            ple_mode: PleMode::Direct,
+            ..options()
+        };
+        assert!(direct.resolve_for(Path::new("."), &model, &CUDA).is_err());
+    }
+
+    #[test]
+    fn third_party_profile_needs_no_host_or_vendor_switch() {
+        let backend = BackendProfile {
+            name: "test-accelerator",
+            ple_modes: &[PleMode::Mmap],
+            models: &[ModelSupport {
+                architectures: &[Architecture::Qwen4Moe],
+                kv_formats: &[KvFormat::Bf16],
+                decoders: &[DecodeMode::Plain],
+            }],
+        };
+        let model = info(Architecture::Qwen4Moe);
+        let resolved = options()
+            .resolve_for(Path::new("missing"), &model, &backend)
+            .unwrap();
+        assert_eq!(resolved.decode, DecodeMode::Plain);
+        let mtp = Options {
+            decode: DecodeMode::Mtp,
+            ..options()
+        };
+        assert!(mtp.resolve_for(Path::new("."), &model, &backend).is_err());
+    }
+
+    #[test]
+    fn reserved_hardware_does_not_advertise_inference() {
+        let reserved = BackendCapabilities::for_ascend_950pr(1);
+        assert!(!reserved.supports_architecture(Architecture::Qwen4Moe));
+        assert!(!reserved.supports_kv(KvFormat::Bf16));
     }
 }
