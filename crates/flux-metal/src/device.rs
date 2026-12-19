@@ -72,8 +72,8 @@ impl Gpu {
             );
             if prefill {
                 ensure!(
-                    state.maxTotalThreadsPerThreadgroup() >= 128,
-                    "{name} 需要至少 128 个线程"
+                    state.maxTotalThreadsPerThreadgroup() >= 256,
+                    "{name} 需要至少 256 个线程"
                 );
             }
             pipelines.insert(key, state);

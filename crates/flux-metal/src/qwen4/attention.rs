@@ -60,7 +60,7 @@ pub(crate) struct AttentionState {
 pub(crate) struct AttentionScratch {
     rows: usize,
     group_capacity: usize,
-    fused_prefill: bool,
+    pub(super) fused_prefill: bool,
     reported_prefill: Cell<bool>,
     query: Buffer,
     index_query: Buffer,
@@ -87,10 +87,17 @@ impl AttentionScratch {
         };
         // 短批次始终保留分片归约空间。基线预填充还要暂存一块注意力分数。
         let split = rows.min(SPLIT_ROWS) * MAX_SPLITS * PARTIAL_STRIDE;
-        let partial = if fused_prefill {
-            split
+        // 融合路径先完成全部选组，打分和短批次归约可依次使用同一段内存。
+        let (partial, scores) = if fused_prefill {
+            let shared =
+                gpu.alloc((split * ATTENTION_HEADS).max(score_elements) * size_of::<u32>())?;
+            (shared.clone(), shared)
         } else {
-            split.max(score_rows * ATTENTION_PITCH)
+            let partial = split.max(score_rows * ATTENTION_PITCH) * ATTENTION_HEADS;
+            (
+                gpu.alloc(partial * size_of::<f32>())?,
+                gpu.alloc(score_elements * size_of::<u32>())?,
+            )
         };
         Ok(Self {
             rows,
@@ -99,9 +106,9 @@ impl AttentionScratch {
             group_capacity,
             query: gpu.alloc(rows * ATTENTION_HEADS * HEAD_DIM * size_of::<f32>())?,
             index_query: gpu.alloc(padded * INDEX_HEADS * INDEX_DIM * size_of::<f32>())?,
-            scores: gpu.alloc(score_elements * size_of::<u32>())?,
+            scores,
             selected: gpu.alloc(rows * GROUP_BUDGET * size_of::<u32>())?,
-            partial: gpu.alloc(partial * ATTENTION_HEADS * size_of::<f32>())?,
+            partial,
         })
     }
 
@@ -278,8 +285,15 @@ impl AttentionState {
 
         let Some(output) = output else { return };
         let fused = scratch.fused_prefill && count > SPLIT_ROWS;
-        for first_row in (0..count).step_by(SCORE_TILE_ROWS) {
-            let rows = (count - first_row).min(SCORE_TILE_ROWS);
+        let max_groups = self.len / GROUP_TOKENS;
+        let tile_rows = if fused && max_groups > GROUP_BUDGET {
+            // attention_index_qk 按四行写入，尾块需要有对齐空间。
+            (scratch.scores.len() / size_of::<u32>() / max_groups) / 4 * 4
+        } else {
+            SCORE_TILE_ROWS
+        };
+        for first_row in (0..count).step_by(tile_rows) {
+            let rows = (count - first_row).min(tile_rows);
             let visible = pos + first_row + rows;
             let groups = visible / GROUP_TOKENS;
             let attended = groups.min(GROUP_BUDGET) * GROUP_TOKENS + visible % GROUP_TOKENS;
@@ -419,7 +433,7 @@ impl AttentionState {
                 ],
                 &[pos as u32],
                 [KV_HEADS, count, 1],
-                128,
+                TILE_THREADS,
             );
             if !scratch.reported_prefill.replace(true) {
                 eprintln!("nflux:metal-prefill fused");

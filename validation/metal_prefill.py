@@ -55,7 +55,7 @@ def measure(args, mode, expected_tokens):
         reference = expected_tokens.setdefault(length, tokens)
         if tokens != reference:
             i = next(i for i, token in enumerate(tokens) if token != reference[i])
-            raise ValueError(f"{label}: token_ids[{i}]={tokens[i]}, baseline={reference[i]}")
+            raise ValueError(f"{label}: token_ids[{i}]={tokens[i]}, first pass={reference[i]}")
         for key in METRICS:
             value = row[key]
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
@@ -79,6 +79,7 @@ def main():
     parser.add_argument("--decode", choices=("plain", "mtp"), default="plain")
     parser.add_argument("--kv", choices=("bf16", "int8"), default="bf16")
     parser.add_argument("--repeats", type=int, default=5, help="measured passes after one warmup")
+    parser.add_argument("--reverse", action="store_true", help="start with fused to check for run-order effects")
     args = parser.parse_args()
     args.lengths = [int(n) for n in args.lengths.split(",")]
     if min(args.lengths) <= 8 or len(set(args.lengths)) != len(args.lengths):
@@ -94,7 +95,8 @@ def main():
 
     tokens, warmup, medians = {}, {}, {}
     device = None
-    for mode in ("baseline", "fused"):
+    order = ("fused", "baseline") if args.reverse else ("baseline", "fused")
+    for mode in order:
         info = run(mode, [args.nflux, "inspect", "--model", args.model])
         current = {key: info[key] for key in ("device", "model", "architecture")}
         if current["architecture"] not in ("qwen4_moe", "qwen4_moe_text"):

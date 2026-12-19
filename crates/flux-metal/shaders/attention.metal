@@ -470,9 +470,9 @@ inline float2 value_pair(device const uchar *row, uint head, uint d, float scale
 constant uint AttnPitch = GroupBudget * GroupTokens + 32;
 
 // 一个 SIMD 组计算 8 个查询头与 32 个键的点积。两条路径共用相同的读法和累加顺序。
-template<bool Int8, typename Output>
+template<bool Int8, uint QueryPitch, typename Query, typename Output>
 inline void score_block(
-    device const float *q, device const ulong *pages, device const uint *groups,
+    Query q, device const ulong *pages, device const uint *groups,
     uint head, uint first, uint count, uint complete, uint lane, Output dest, uint pitch
 ) {
     uint r = matrix_row(lane);
@@ -489,7 +489,7 @@ inline void score_block(
     #pragma unroll
     for (uint d = 0; d < HeadDim; d += 8) {
         simdgroup_float8x8 qt;
-        simdgroup_load(qt, q + d, HeadDim, ulong2(0), true);
+        simdgroup_load(qt, q + d, QueryPitch, ulong2(0), true);
         for (uint i = 0; i < 4; ++i) {
             float2 pair = value_pair<Int8>(keys[i], head, d + c, scales[i]);
             simdgroup_float8x8 k;
@@ -521,7 +521,7 @@ kernel void sparse_score(
     if (first >= count) return;
     device const float *q = query + (row * AttentionHeads + head * 8) * HeadDim;
     device float *dest = out + (block.z * AttentionHeads + head * 8) * AttnPitch + first;
-    score_block<Int8>(q, pages, selection + row * GroupBudget, head, first, count, complete, lane, dest, AttnPitch);
+    score_block<Int8, HeadDim>(q, pages, selection + row * GroupBudget, head, first, count, complete, lane, dest, AttnPitch);
 }
 
 kernel void sparse_softmax(
@@ -599,8 +599,8 @@ kernel void sparse_value(
 SPARSE_GQA("bf16", false)
 SPARSE_GQA("int8", true)
 
-// 一个线程组负责一行的一个 KV 头。四个 SIMD 组在打分时分摊键，
-// 归一化时分摊查询头，加权时分摊输出通道。所有组都参加尾块同步。
+// 一个线程组负责一行的一个 KV 头。每个 SIMD 组先计算一段键的分数，
+// 再按查询头接收分数，使相邻 32 个位置仍由同一个 SIMD 组归约。
 template<bool Int8>
 kernel void sparse_prefill(
     device const float *query [[buffer(0)]],
@@ -613,7 +613,9 @@ kernel void sparse_prefill(
     uint sg [[simdgroup_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]]
 ) {
-    constexpr uint Span = 128;
+    constexpr uint Span = TileThreads;
+    // 错开相邻查询头在组内存中的起点，减少转置读取时的冲突。
+    constexpr uint QueryPitch = HeadDim + 24;
     uint row = block.y;
     uint head = block.x;
     uint visible = position + row + 1;
@@ -621,79 +623,80 @@ kernel void sparse_prefill(
     uint count = min(complete, GroupBudget) * GroupTokens + visible % GroupTokens;
     device const uint *groups = selection + row * GroupBudget;
     device const float *q = query + (row * AttentionHeads + head * 8) * HeadDim;
-    uint r = matrix_row(lane);
-    uint c = matrix_col(lane) + sg * 64;
+    threadgroup float shared_q[8 * QueryPitch];
+    for (uint i = sg * SimdWidth + lane; i < 8 * HeadDim / 4; i += TileThreads) {
+        uint dst = i + (i / (HeadDim / 4)) * ((QueryPitch - HeadDim) / 4);
+        reinterpret_cast<threadgroup float4 *>(shared_q)[dst] = reinterpret_cast<device const float4 *>(q)[i];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
     threadgroup float tile[8 * Span];
-    threadgroup float prior[8];
-    threadgroup float normalizer[8];
-    float peak[2] = {-INFINITY, -INFINITY};
-    float total[2] = {0.0f, 0.0f};
-    simdgroup_float8x8 accum[8];
-    for (uint i = 0; i < 8; ++i)
+    threadgroup float *line = tile + sg * Span;
+    float scores[AttnPitch / 32];
+    float peak = -INFINITY;
+    for (uint base = 0; base < count; base += Span) {
+        uint first = base + sg * 32;
+        if (first < count)
+            score_block<Int8, QueryPitch>(shared_q, pages, groups, head, first, count, complete,
+                                          lane, tile + sg * 32, Span);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (uint j = lane; j < min(Span, count - base); j += 32) {
+            float x = line[j];
+            scores[(base + j) / 32] = x;
+            peak = max(peak, x);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    peak = simd_max(peak);
+    // 先按基线顺序求和，再归一化各项。避免在线缩放改变后续的专家选择。
+    float total = 0.0f;
+    for (uint j = lane; j < count; j += 32) {
+        float w = exp2((scores[j / 32] - peak) * (Log2E / 16.0f));
+        scores[j / 32] = w;
+        total += w;
+    }
+    total = simd_sum(total);
+    uint r = matrix_row(lane);
+    // V 的输出列彼此独立。每条通道连续读取 8 个值，按相同的排列写回门控结果。
+    uint c = matrix_col(lane) * 4 + sg * 32;
+    simdgroup_float8x8 accum[4];
+    for (uint i = 0; i < 4; ++i)
         accum[i] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
-
     for (uint base = 0; base < count; base += Span) {
         uint span = min(Span, count - base);
-        uint first = sg * 32;
-        if (first < span)
-            score_block<Int8>(q, pages, groups, head, base + first, count, complete, lane, tile + first, Span);
+        for (uint j = lane; j < (span + 7) / 8 * 8; j += 32)
+            line[j] = j < span ? scores[(base + j) / 32] / total : 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 每次更新最大值时，分母和已累加的分子都要按相同的比例缩放。
-        #pragma unroll
-        for (uint i = 0; i < 2; ++i) {
-            uint h = sg * 2 + i;
-            threadgroup float *line = tile + h * Span;
-            float next = peak[i];
-            for (uint j = lane; j < span; j += 32)
-                next = max(next, line[j]);
-            next = simd_max(next);
-            float factor = base == 0 ? 0.0f : exp2((peak[i] - next) * (Log2E / 16.0f));
-            float sum = 0.0f;
-            for (uint j = lane; j < Span; j += 32) {
-                float w = j < span ? exp2((line[j] - next) * (Log2E / 16.0f)) : 0.0f;
-                line[j] = w;
-                sum += w;
-            }
-            total[i] = fma(total[i], factor, simd_sum(sum));
-            peak[i] = next;
-            if (lane == 0) {
-                prior[h] = factor;
-                normalizer[h] = total[i];
-            }
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        float factor = prior[r];
-        #pragma unroll
-        for (uint i = 0; i < 8; ++i) {
-            accum[i].thread_elements()[0] *= factor;
-            accum[i].thread_elements()[1] *= factor;
-        }
         for (uint entry = 0; entry < span; entry += 8) {
             uint token = sparse_position(min(base + entry + r, count - 1), complete, groups);
             device const uchar *v = kv_row(pages, token, Int8);
             float scale = head_scale<Int8>(v, KvHeads + head);
             simdgroup_float8x8 a;
             simdgroup_load(a, tile + entry, Span);
+            uint offset = ((KvHeads + head) * HeadDim + c) / 4;
             #pragma unroll
-            for (uint i = 0; i < 8; ++i) {
-                float2 pair = value_pair<Int8>(v, KvHeads + head, i * 8 + c, scale);
-                simdgroup_float8x8 b;
-                b.thread_elements()[0] = pair.x;
-                b.thread_elements()[1] = pair.y;
-                simdgroup_multiply_accumulate(accum[i], a, b, accum[i]);
+            for (uint half_tile = 0; half_tile < 2; ++half_tile) {
+                float4 values;
+                if constexpr (Int8)
+                    values = float4(reinterpret_cast<device const char4 *>(v)[offset + half_tile]) * scale;
+                else
+                    values = float4(reinterpret_cast<device const BFloat4 *>(v)[offset + half_tile]);
+                #pragma unroll
+                for (uint j = 0; j < 2; ++j) {
+                    uint i = half_tile * 2 + j;
+                    simdgroup_float8x8 b;
+                    b.thread_elements()[0] = values[2 * j];
+                    b.thread_elements()[1] = values[2 * j + 1];
+                    simdgroup_multiply_accumulate(accum[i], a, b, accum[i]);
+                }
             }
         }
-        // 等待每组读完当前权重，再用同一块线程组内存写下一批分数。
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     uint at = row * AttentionHeads + head * 8 + r;
-    float inv = 1.0f / normalizer[r];
-    for (uint i = 0; i < 8; ++i) {
-        float2 a = float2(accum[i].thread_elements()[0], accum[i].thread_elements()[1]) * inv;
-        float2 gate = query_and_gate[(2 * at + 1) * HeadDim / 2 + i * 4 + c / 2];
-        output[at * HeadDim / 2 + i * 4 + c / 2] = a / (1.0f + exp(-gate));
+    for (uint i = 0; i < 4; ++i) {
+        float2 a = float2(accum[i].thread_elements()[0], accum[i].thread_elements()[1]);
+        float2 gate = query_and_gate[(2 * at + 1) * HeadDim / 2 + i + c / 2];
+        output[at * HeadDim / 2 + i + c / 2] = a / (1.0f + exp(-gate));
     }
 }
 

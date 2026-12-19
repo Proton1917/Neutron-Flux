@@ -32,6 +32,52 @@ cargo test -p flux-runtime --no-default-features --locked
 | macOS Metal | [预填充对照](#metal-预填充对照)、[Qwen4 逐层参考](#qwen4-文本前向参考计算)、[图文输入](#图文输入)、[稠密 Llama](#稠密-llama) |
 | 已启动的 Qwen4 服务 | [双协议、共享前缀和长文档](#实际服务与长文档) |
 
+## Metal 预填充对照
+
+在 Apple Silicon Mac 上用同一套 Xcode 和 Metal 工具链构建。先运行[融合预填充](../docs/METAL.md#融合预填充实验)的独立算子测试。测试使用合成输入和独立的分页缓存，覆盖 BF16、INT8、8 与 9 行的分派、SIMD 尾块、跨页、稀疏选组、索引分块以及 16K 可见位置下的短尾块。要求选组相同、输出有限且每个元素与基线相等。
+
+```sh
+cargo build --release --locked
+cargo test --release --locked -p flux-metal --lib fused_prefill_matches_baseline -- --ignored --nocapture
+```
+
+将 `MODEL` 指向同一份 Qwen4 MLX MoE 权重。用[参考计算](#qwen4-文本前向参考计算)生成 9 至 64 个 token 的输入，再用两条原生路径导出逐层记录。两种 KV 格式分别对比，核对有限值、隐藏状态与 KV 误差、QSA 选组、专家路由和 logits 的逐行 Top-1。比较脚本以统计值报告数值差异，须检查报告内容。
+
+```sh
+mkdir -p .work/metal
+python -B validation/qwen4_reference.py --model "$MODEL" --kv bf16 \
+  --tokens 101 102 103 104 105 106 107 108 109 --out .work/metal/input.safetensors
+for kv in bf16 int8; do
+  for mode in baseline fused; do
+    NFLUX_METAL_PREFILL="$mode" target/release/nflux bench --backend metal \
+      --model "$MODEL" --suite trace --kv "$kv" --input-file .work/metal/input.safetensors \
+      --trace-output ".work/metal/$kv-$mode.safetensors"
+  done
+  python -B validation/compare_qwen4_traces.py \
+    ".work/metal/$kv-baseline.safetensors" ".work/metal/$kv-fused.safetensors"
+done
+```
+
+将 `CORPUS` 指向超过 16,384 个 token 的[基准语料](../docs/BENCHMARKS.md)。第一个测试用同一份权重建立两个独立会话，在 BF16 和 INT8 KV 下逐块对比完整词表的分数。每块 1,024 个 token，交替执行基线与融合路径。填满 16,384 个位置后再写入下一个语料 token，核对续写分数。
+
+第二个测试需要原生 MTP，分别用普通解码和 MTP 处理 16,384 个位置。中间分块只写入缓存，最后一块返回分数。每组执行两轮，每轮重新创建会话，第二轮反转分块执行顺序。报告两轮合计的预填充 GPU 时间和融合路径耗时较短的分块数。对照分数和续写结果必须一致。计时不含模型加载、分词和后续解码。
+
+```sh
+NFLUX_METAL_PREFILL=fused NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_CORPUS="$CORPUS" \
+  cargo test --release --locked -p flux-metal --lib fused_prefill_preserves_logits_across_pages -- --ignored --nocapture
+NFLUX_METAL_PREFILL=fused NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_CORPUS="$CORPUS" \
+  cargo test --release --locked -p flux-metal --lib paired_prefill_gpu_times -- --ignored --nocapture
+```
+
+带 MTP 预测头的权重还需在 `NFLUX_METAL_PREFILL=fused` 下运行[分块验证与部分提交测试](#qwen4-文本前向参考计算)，检查缓存续写与部分提交。数值通过后，固定设备、功耗模式和分块大小。2,113 个 token 会在 2,048 个位置后留下 65 行，覆盖首次稀疏选组和索引分块边界。
+
+```sh
+python -B validation/metal_prefill.py --model "$MODEL" --input-file "$CORPUS" \
+  --lengths 1024,2113,4096,16384 --chunk-size 1024 --kv bf16 --decode plain --repeats 5
+```
+
+[对照脚本](metal_prefill.py)分别启动基线和融合进程，检查融合调度标记、实际配置、空缓存和每次贪心续写的全部 token ID。基准内部先预热 32 个输入和 8 个输出 token，脚本另列各长度第一轮的首 token 延迟，后续轮次取首 token 延迟、预填充吞吐和生成吞吐的中位数。默认先运行基线，可加 `--reverse` 先测融合路径，检查后台负载或温度随时间变化的影响。用 `--kv int8` 复测，带预测头的模型再用 `--decode mtp` 分别复测。记录设备、系统及工具链版本、模型和语料标识、配置和完整输出。
+
 ## CUDA 调度对照
 
 在仓库根目录用 C++17 编译器检查[调度阈值](cuda_dispatch.cpp)。这一步可在没有 GPU 和 CUDA SDK 的机器上运行。测试覆盖 188 SM 的基线、模拟的 170 SM 配置、未知参数回退、BF16 写回、条带对齐和容量边界。
@@ -50,41 +96,6 @@ python -B validation/cuda_dispatch.py --model "$MODEL" --input-file "$CORPUS" \
 ```
 
 [对照脚本](cuda_dispatch.py)分别以 `NFLUX_CUDA_DISPATCH=baseline` 和 `auto` 启动独立进程。每档长度预热一次，计时轮次取中位数。脚本核对设备、配置、空缓存状态及所有贪心输出 ID。若出现差异，脚本报告首个分歧位置并以非零状态退出。核对通过后输出首 token 延迟、预填充和生成吞吐。支持 MTP 的模型可改用 `--decode mtp` 重测。
-
-## Metal 预填充对照
-
-在 Apple Silicon Mac 上用同一套 Xcode 和 Metal 工具链构建。先运行[融合预填充](../docs/METAL.md#融合预填充实验)的独立算子测试。测试使用合成输入和独立的分页缓存，覆盖 BF16、INT8、8 与 9 行的分派、128 个位置的尾块、跨页、稀疏选组和跨 64 行的索引块。要求选组相同、输出有限且每个元素的绝对误差至多为 0.0001。
-
-```sh
-cargo build --release --locked
-cargo test --release --locked -p flux-metal --lib fused_prefill_matches_baseline -- --ignored --nocapture
-```
-
-将 `MODEL` 指向同一份 Qwen4 MLX MoE 权重。用下面的[参考计算](#qwen4-文本前向参考计算)生成 9 至 64 个 token 的输入，再用两条原生路径导出逐层记录。两种 KV 格式分别对比，核对有限值、隐藏状态与 KV 误差、QSA 选组、专家路由和 logits 的逐行 Top-1。比较脚本以统计值报告数值差异，须检查报告内容。
-
-```sh
-mkdir -p .work/metal
-python -B validation/qwen4_reference.py --model "$MODEL" --kv bf16 \
-  --tokens 101 102 103 104 105 106 107 108 109 --out .work/metal/input.safetensors
-for kv in bf16 int8; do
-  for mode in baseline fused; do
-    NFLUX_METAL_PREFILL="$mode" target/release/nflux bench --backend metal \
-      --model "$MODEL" --suite trace --kv "$kv" --input-file .work/metal/input.safetensors \
-      --trace-output ".work/metal/$kv-$mode.safetensors"
-  done
-  python -B validation/compare_qwen4_traces.py \
-    ".work/metal/$kv-baseline.safetensors" ".work/metal/$kv-fused.safetensors"
-done
-```
-
-带 MTP 预测头的权重还需在 `NFLUX_METAL_PREFILL=fused` 下运行下节的 `verify` 测试，检查缓存续写与部分提交。数值通过后，将 `CORPUS` 指向足量语料，固定设备、功耗模式和分块大小。2,113 个 token 会在 2,048 个位置后留下 65 行，覆盖首次稀疏选组和索引分块边界。
-
-```sh
-python -B validation/metal_prefill.py --model "$MODEL" --input-file "$CORPUS" \
-  --lengths 1024,2113,4096,16384 --chunk-size 1024 --kv bf16 --decode plain --repeats 5
-```
-
-[对照脚本](metal_prefill.py)分别启动基线和融合进程，检查融合调度标记、实际配置、空缓存和每次贪心续写的全部 token ID。基准内部先预热 32 个输入和 8 个输出 token，脚本另列各长度第一轮的首 token 延迟，后续轮次取首 token 延迟、预填充吞吐和生成吞吐的中位数。用 `--kv int8` 复测，带预测头的模型再用 `--decode mtp` 分别复测。记录设备、系统及工具链版本、模型和语料标识、配置和完整输出。
 
 ## Qwen4 文本前向参考计算
 
