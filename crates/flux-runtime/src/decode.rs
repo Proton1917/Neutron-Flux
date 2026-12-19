@@ -2,9 +2,10 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Instant;
 
-use crate::backend::{DecodeMode, DraftPlan, Model, Options, Output as Head, Session};
+use crate::executor::{Backend, SessionState};
 use anyhow::{Context, Result, ensure};
 use flux_core::{Event, Usage};
+use flux_models::execution::{DecodeMode, DraftPlan, Forward, Options, Output as Head};
 use flux_models::text::Tokenizer;
 
 use crate::batch::Batcher;
@@ -64,7 +65,7 @@ impl Generation<'_> {
         self.accept(token)
     }
 
-    fn next_row(&mut self, result: &mut crate::backend::Forward, row: usize) -> Result<()> {
+    fn next_row(&mut self, result: &mut Forward, row: usize) -> Result<()> {
         if let Some(&id) = result.greedy.get(row) {
             return self.accept(id);
         }
@@ -76,10 +77,10 @@ impl Generation<'_> {
         self.next(result.logits.get_mut(row).context("解码缺少 logits")?)
     }
 
-    fn single_step(
+    fn single_step<B: Backend>(
         &mut self,
-        model: &mut Model,
-        session: &mut Session,
+        model: &mut B,
+        session: &mut B::Session,
         anchor: u32,
         metrics: &mut Metrics,
     ) -> Result<()> {
@@ -88,10 +89,10 @@ impl Generation<'_> {
         self.next_row(&mut result, 0)
     }
 
-    fn speculate(
+    fn speculate<B: Backend>(
         &mut self,
-        model: &mut Model,
-        session: &mut Session,
+        model: &mut B,
+        session: &mut B::Session,
         anchor: u32,
         plan: DraftPlan,
         metrics: &mut Metrics,
@@ -134,7 +135,7 @@ impl Generation<'_> {
                 self.job.check()?;
                 let action = match self.job.head {
                     Head::Greedy(_) => {
-                        let winner = result.greedy[index];
+                        let winner = *result.greedy.get(index).context("验证缺少贪心结果")?;
                         if winner == token {
                             Decision::Accept
                         } else {
@@ -142,17 +143,21 @@ impl Generation<'_> {
                         }
                     }
                     Head::TopK { .. } => {
-                        self.sampler.ranked(&result.ranked[index])?;
-                        self.sampler.decide(token, &proposal.distributions[index])?
+                        self.sampler
+                            .ranked(result.ranked.get(index).context("验证缺少 Top-K 结果")?)?;
+                        self.sampler.decide(
+                            token,
+                            proposal.distributions.get(index).context("缺少草稿分布")?,
+                        )?
                     }
                     _ => {
-                        let logits = &mut result.logits[index];
+                        let logits = result.logits.get_mut(index).context("验证缺少 logits")?;
                         let allowed = self.output.constrain(logits);
                         self.sampler.verify(
                             logits,
                             allowed,
                             token,
-                            &proposal.distributions[index],
+                            proposal.distributions.get(index).context("缺少草稿分布")?,
                         )?
                     }
                 };
@@ -186,10 +191,10 @@ impl Generation<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn speculate_tree(
+    fn speculate_tree<B: Backend>(
         &mut self,
-        model: &mut Model,
-        session: &mut Session,
+        model: &mut B,
+        session: &mut B::Session,
         anchor: u32,
         proposal: flux_models::execution::Proposal,
         available: usize,
@@ -270,7 +275,7 @@ impl Generation<'_> {
                 self.job.check()?;
                 let action = match self.job.head {
                     Head::Greedy(_) => {
-                        let winner = result.greedy[cur];
+                        let winner = *result.greedy.get(cur).context("验证缺少贪心结果")?;
                         if let Some(&(node, tok, _)) =
                             children.iter().find(|&&(_, tok, _)| tok == winner)
                         {
@@ -280,11 +285,12 @@ impl Generation<'_> {
                         }
                     }
                     Head::TopK { .. } => {
-                        self.sampler.ranked(&result.ranked[cur])?;
+                        self.sampler
+                            .ranked(result.ranked.get(cur).context("验证缺少 Top-K 结果")?)?;
                         self.sampler.decide_branch(&children)?
                     }
                     _ => {
-                        let logits = &mut result.logits[cur];
+                        let logits = result.logits.get_mut(cur).context("验证缺少 logits")?;
                         let allowed = self.output.constrain(logits);
                         self.sampler.verify_branch(logits, allowed, &children)?
                     }
@@ -320,13 +326,13 @@ impl Generation<'_> {
     }
 }
 
-pub(crate) async fn generate(
+pub(crate) async fn generate<B: Backend>(
     job: &Job,
     tokenizer: &Tokenizer,
-    model: &Rc<RefCell<Model>>,
-    batcher: &Batcher,
+    model: &Rc<RefCell<B>>,
+    batcher: &Batcher<B>,
     options: &Options,
-    mut active: Active<'_>,
+    mut active: Active<'_, B>,
     metrics: &mut Metrics,
 ) -> Result<Event> {
     let usage = Usage {
@@ -382,7 +388,7 @@ pub(crate) async fn generate(
                 - usize::from(!job.request.raw_completion && tokenizer.is_stop(anchor));
             if job.metrics.is_some() {
                 let model = model.borrow();
-                metrics.allocated_bytes = model.info().allocated_bytes;
+                metrics.allocated_bytes = model.allocated_bytes();
                 metrics.resident_expert_layers = model.resident_expert_layers();
                 metrics.ple = model.ple_stats();
             }
@@ -392,8 +398,7 @@ pub(crate) async fn generate(
             tokio::task::yield_now().await;
         }
         job.check()?;
-        #[cfg(target_os = "macos")]
-        if crate::backend::Memory::pressure_level()? != 1 {
+        if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
             active.relieve_pressure(model, job).await?;
         }
         if job.request.clamp_max_tokens {
@@ -442,9 +447,9 @@ pub(crate) async fn generate(
         let before = metrics.drafted;
         let start = Instant::now();
         let (committed, is_tree) = if depth > 0 {
-            generation.speculate(&mut model, session, anchor, plan, metrics)?
+            generation.speculate(&mut *model, session, anchor, plan, metrics)?
         } else {
-            generation.single_step(&mut model, session, anchor, metrics)?;
+            generation.single_step(&mut *model, session, anchor, metrics)?;
             metrics.plain_steps += 1;
             (1, false)
         };

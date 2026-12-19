@@ -1,4 +1,4 @@
-use crate::backend::DraftPlan;
+use flux_models::execution::DraftPlan;
 
 #[derive(Clone, Copy, Default)]
 struct Rate {
