@@ -2,14 +2,17 @@ mod batch;
 mod cache;
 mod decode;
 mod depth;
+pub mod executor;
+#[cfg(feature = "native")]
+mod native;
 mod output;
 mod radix;
 mod runtime;
 mod sampling;
 
-#[cfg(target_os = "linux")]
+#[cfg(all(feature = "native", target_os = "linux"))]
 pub use flux_cuda as backend;
-#[cfg(target_os = "macos")]
+#[cfg(all(feature = "native", target_os = "macos"))]
 pub use flux_metal as backend;
 
 use flux_models::ple::PleStats;
@@ -41,3 +44,6 @@ pub struct Metrics {
     pub resident_expert_layers: Option<usize>,
     pub ple: PleStats,
 }
+
+#[cfg(test)]
+mod tests;

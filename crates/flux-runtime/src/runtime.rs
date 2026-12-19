@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::backend::{Model, Options};
+use crate::executor::Backend;
 use anyhow::{Result, ensure};
 use flux_core::{Engine, EngineError, Event, GenerateRequest};
+use flux_models::execution::{Options, Output};
 use flux_models::text::Tokenizer;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::LocalSet;
@@ -15,14 +16,6 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{Metrics, batch::Batcher, cache::PrefixCache, decode, output};
 
-#[cfg(target_os = "linux")]
-const REQUEST_LIMIT: usize = 512;
-#[cfg(target_os = "linux")]
-const ACTIVE_LIMIT: usize = 256;
-#[cfg(not(target_os = "linux"))]
-const REQUEST_LIMIT: usize = 32;
-#[cfg(not(target_os = "linux"))]
-const ACTIVE_LIMIT: usize = 4;
 const EVENT_BUFFER: usize = 32;
 
 pub struct Runtime {
@@ -40,7 +33,7 @@ pub type Events = mpsc::Receiver<Result<Event>>;
 
 pub(crate) struct Job {
     pub(crate) request: GenerateRequest,
-    pub(crate) head: crate::backend::Output,
+    pub(crate) head: Output,
     pub(crate) start: Instant,
     pub(crate) cache: bool,
     pub(crate) metrics: Option<oneshot::Sender<Metrics>>,
@@ -69,7 +62,20 @@ impl Job {
 }
 
 impl Runtime {
+    #[cfg(feature = "native")]
     pub fn load(root: &Path, options: Options) -> Result<Self> {
+        Self::load_with::<crate::backend::Model>(root, options)
+    }
+
+    /// Select the executor at compile time. Only requests and events cross
+    /// threads, so the worker can own non-Send device handles and sessions.
+    pub fn load_with<B: Backend>(root: &Path, options: Options) -> Result<Self> {
+        let limits = B::LIMITS;
+        ensure!(
+            (1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
+                && (1..=limits.requests).contains(&limits.active),
+            "后端请求和活跃任务上限无效"
+        );
         let start = Instant::now();
         let root = root.to_owned();
         let (sender, receiver) = mpsc::unbounded_channel();
@@ -79,7 +85,7 @@ impl Runtime {
         let worker = thread::Builder::new()
             .name("flux-inference".into())
             .spawn(move || {
-                let result = Worker::load(&root, options);
+                let result = Worker::<B>::load(&root, options);
                 match result {
                     Ok((worker, scheduler)) => {
                         let info = (
@@ -105,7 +111,7 @@ impl Runtime {
             options,
             load_seconds: start.elapsed().as_secs_f64(),
             sender,
-            slots: Arc::new(Semaphore::new(REQUEST_LIMIT)),
+            slots: Arc::new(Semaphore::new(limits.requests)),
             shutdown,
             worker: Some(worker),
         })
@@ -195,24 +201,32 @@ impl Drop for Runtime {
     }
 }
 
-struct Worker {
-    model: Rc<RefCell<Model>>,
-    batcher: Batcher,
+struct Worker<B: Backend> {
+    model: Rc<RefCell<B>>,
+    batcher: Batcher<B>,
     tokenizer: Arc<Tokenizer>,
     options: Options,
-    cache: PrefixCache,
+    cache: PrefixCache<B>,
     active: Arc<Semaphore>,
 }
 
-impl Worker {
+impl<B: Backend> Worker<B> {
     fn load(root: &Path, options: Options) -> Result<(Self, tokio::runtime::Runtime)> {
         let scheduler = tokio::runtime::Builder::new_current_thread()
             .enable_time()
-            .max_blocking_threads(ACTIVE_LIMIT.min(16))
+            .max_blocking_threads(B::LIMITS.active.min(16))
             .build()?;
         let tokenizer = Arc::new(Tokenizer::open(root)?);
-        let model = Model::load(root, options)?;
+        let model = B::load(root, options)?;
         let options = model.options().clone();
+        ensure!(
+            options.chunk_size > 0
+                && options.context_length > 0
+                && model.page_tokens() > 0
+                && model.draft_width() > 0
+                && model.max_batch() > 0,
+            "后端返回的序列、分页或解码配置无效"
+        );
         let cache = PrefixCache::new(&model, &options);
         let worker = Self {
             model: Rc::new(RefCell::new(model)),
@@ -220,7 +234,7 @@ impl Worker {
             tokenizer,
             options,
             cache,
-            active: Arc::new(Semaphore::new(ACTIVE_LIMIT)),
+            active: Arc::new(Semaphore::new(B::LIMITS.active)),
         };
         Ok((worker, scheduler))
     }

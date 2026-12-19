@@ -6,15 +6,16 @@ use std::task::{Context, Poll, Waker};
 
 use anyhow::{Context as _, Result};
 
-use crate::backend::{Forward, Model, Output as Head, Session};
+use crate::executor::{Backend, SessionState};
+use flux_models::execution::{Forward, Output as Head};
 
 pub(crate) struct BatchOutcome {
     pub(crate) accepted_draft: Option<u32>,
     pub(crate) forward: Forward,
 }
 
-struct Ticket {
-    session: Option<Session>,
+struct Ticket<S> {
+    session: Option<S>,
     token: u32,
     head: Head,
     allow_spec: bool,
@@ -23,33 +24,40 @@ struct Ticket {
     waker: Option<Waker>,
 }
 
-struct State {
+struct State<S> {
     active_decoders: usize,
     flush_scheduled: bool,
-    pending: Vec<Rc<RefCell<Ticket>>>,
+    pending: Vec<Rc<RefCell<Ticket<S>>>>,
 }
 
-#[derive(Clone)]
-pub(crate) struct Batcher {
-    state: Rc<RefCell<State>>,
+pub(crate) struct Batcher<B: Backend> {
+    state: Rc<RefCell<State<B::Session>>>,
 }
 
-pub(crate) struct DecoderGuard {
-    batcher: Batcher,
+impl<B: Backend> Clone for Batcher<B> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Rc::clone(&self.state),
+        }
+    }
 }
 
-impl Drop for DecoderGuard {
+pub(crate) struct DecoderGuard<B: Backend> {
+    batcher: Batcher<B>,
+}
+
+impl<B: Backend> Drop for DecoderGuard<B> {
     fn drop(&mut self) {
         self.batcher.state.borrow_mut().active_decoders -= 1;
     }
 }
 
-struct StepFuture<'a> {
-    session_slot: &'a mut Option<Session>,
-    ticket: Rc<RefCell<Ticket>>,
+struct StepFuture<'a, S> {
+    session_slot: &'a mut Option<S>,
+    ticket: Rc<RefCell<Ticket<S>>>,
 }
 
-impl Future for StepFuture<'_> {
+impl<S> Future for StepFuture<'_, S> {
     type Output = Result<BatchOutcome>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
@@ -66,7 +74,7 @@ impl Future for StepFuture<'_> {
     }
 }
 
-impl Drop for StepFuture<'_> {
+impl<S> Drop for StepFuture<'_, S> {
     fn drop(&mut self) {
         let mut ticket = self.ticket.borrow_mut();
         ticket.cancelled = true;
@@ -77,7 +85,7 @@ impl Drop for StepFuture<'_> {
     }
 }
 
-impl Batcher {
+impl<B: Backend> Batcher<B> {
     pub(crate) fn new() -> Self {
         Self {
             state: Rc::new(RefCell::new(State {
@@ -88,7 +96,7 @@ impl Batcher {
         }
     }
 
-    pub(crate) fn enter(&self) -> DecoderGuard {
+    pub(crate) fn enter(&self) -> DecoderGuard<B> {
         self.state.borrow_mut().active_decoders += 1;
         DecoderGuard {
             batcher: self.clone(),
@@ -101,8 +109,8 @@ impl Batcher {
 
     pub(crate) async fn step(
         &self,
-        model: &Rc<RefCell<Model>>,
-        session_slot: &mut Option<Session>,
+        model: &Rc<RefCell<B>>,
+        session_slot: &mut Option<B::Session>,
         token: u32,
         head: Head,
         allow_spec: bool,
@@ -129,7 +137,7 @@ impl Batcher {
         .await
     }
 
-    fn schedule_flush(&self, model: Rc<RefCell<Model>>) {
+    fn schedule_flush(&self, model: Rc<RefCell<B>>) {
         let mut st = self.state.borrow_mut();
         if st.flush_scheduled {
             return;
@@ -142,7 +150,7 @@ impl Batcher {
         });
     }
 
-    async fn flush_loop(&self, model: Rc<RefCell<Model>>) {
+    async fn flush_loop(&self, model: Rc<RefCell<B>>) {
         loop {
             // 同批次刚就绪或刚释放前缀锁的同伴任务可能仍在当前 LocalSet 队列中，让出调度直至无新入队或达上限。
             let max_b = model.borrow().max_batch().max(1);
@@ -157,7 +165,7 @@ impl Batcher {
                     prev = cur;
                 }
             }
-            let batch: Vec<Rc<RefCell<Ticket>>> = {
+            let batch: Vec<_> = {
                 let mut st = self.state.borrow_mut();
                 st.pending.retain(|ticket| {
                     let t = ticket.borrow();
@@ -205,7 +213,7 @@ impl Batcher {
                         .iter()
                         .all(|s| !s.is_empty() && s.len() + 2 <= ctx_limit);
 
-                let outcomes: Vec<Result<BatchOutcome>> = if b == 1 {
+                let mut outcomes: Vec<Result<BatchOutcome>> = if b == 1 {
                     let res = model
                         .borrow_mut()
                         .forward(&mut sessions[0], &[tokens[0]], heads[0])
@@ -222,7 +230,7 @@ impl Batcher {
                             _ => [u32::MAX; 2],
                         })
                         .collect();
-                    let mut refs: Vec<&mut Session> = sessions.iter_mut().collect();
+                    let mut refs: Vec<&mut B::Session> = sessions.iter_mut().collect();
                     match model.borrow_mut().speculate_batch_greedy(
                         &mut refs,
                         &tokens,
@@ -244,7 +252,7 @@ impl Batcher {
                         }
                     }
                 } else {
-                    let mut refs: Vec<&mut Session> = sessions.iter_mut().collect();
+                    let mut refs: Vec<&mut B::Session> = sessions.iter_mut().collect();
                     match model.borrow_mut().forward_batch(&mut refs, &tokens, &heads) {
                         Ok((results, _secs)) => results
                             .into_iter()
@@ -262,6 +270,13 @@ impl Batcher {
                     }
                 };
 
+                // zip 遇到短结果会提前结束，剩余请求将一直等不到唤醒。
+                if outcomes.len() != b {
+                    let actual = outcomes.len();
+                    outcomes = (0..b)
+                        .map(|_| Err(anyhow::anyhow!("批解码返回 {actual} 个结果，预期 {b} 个")))
+                        .collect();
+                }
                 for ((ticket, session), outcome) in
                     active_tickets.into_iter().zip(sessions).zip(outcomes)
                 {

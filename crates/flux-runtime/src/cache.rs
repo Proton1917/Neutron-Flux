@@ -2,19 +2,15 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::backend::{Memory, Model, Options, Output, Session};
+use crate::executor::{Backend, SessionState};
 use crate::radix::RadixTree;
 use anyhow::{Context, Result};
+use flux_models::execution::{Options, Output};
 use flux_models::vision::{EncodedPrompt, Image};
 use tokio::sync::{Mutex, Notify};
 
 use crate::batch::Batcher;
 use crate::{Job, Metrics};
-
-#[cfg(target_os = "linux")]
-const SNAPSHOTS: usize = 64;
-#[cfg(not(target_os = "linux"))]
-const SNAPSHOTS: usize = 8;
 
 #[derive(Clone)]
 pub(crate) enum Scores {
@@ -23,13 +19,13 @@ pub(crate) enum Scores {
     Greedy(u32),
 }
 
-struct Snapshot {
+struct Snapshot<S> {
     images: Rc<[Image]>,
-    session: Session,
+    session: S,
     logits: Scores,
 }
 
-impl Snapshot {
+impl<S> Snapshot<S> {
     fn matches(&self, matched_len: usize, prompt: &Prompt, expected: Output) -> bool {
         // 继续追加时复用 KV。复用完整提示的末行时，候选数与屏蔽项也要匹配。
         if matched_len == prompt.tokens.len() {
@@ -67,8 +63,8 @@ impl Prompt {
     }
 }
 
-pub(crate) struct PrefixCache {
-    snapshots: Mutex<RadixTree<Snapshot>>,
+pub(crate) struct PrefixCache<B: Backend> {
+    snapshots: Mutex<RadixTree<Snapshot<B::Session>>>,
     pending: RefCell<Vec<Weak<Prompt>>>,
     chunk: usize,
     page_tokens: usize,
@@ -79,20 +75,20 @@ pub(crate) struct PrefixCache {
     released: Notify,
 }
 
-pub(crate) struct Active<'a> {
-    pub(crate) session: Option<Session>,
+pub(crate) struct Active<'a, B: Backend> {
+    pub(crate) session: Option<B::Session>,
     pub(crate) logits: Scores,
     pub(crate) cached: usize,
     reservation: usize,
-    owner: &'a PrefixCache,
+    owner: &'a PrefixCache<B>,
 }
 
-impl Active<'_> {
-    pub(crate) fn session(&self) -> &Session {
+impl<B: Backend> Active<'_, B> {
+    pub(crate) fn session(&self) -> &B::Session {
         self.session.as_ref().expect("会话由当前解码任务持有")
     }
 
-    pub(crate) fn session_mut(&mut self) -> &mut Session {
+    pub(crate) fn session_mut(&mut self) -> &mut B::Session {
         self.session.as_mut().expect("会话由当前解码任务持有")
     }
 
@@ -104,16 +100,11 @@ impl Active<'_> {
             self.owner.released.notify_waiters();
         }
     }
-    #[cfg(target_os = "macos")]
-    pub(crate) async fn relieve_pressure(&self, model: &RefCell<Model>, job: &Job) -> Result<()> {
+    pub(crate) async fn relieve_pressure(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
         self.owner.relieve_pressure(model, job).await
     }
 
-    pub(crate) async fn ensure_page_headroom(
-        &self,
-        model: &RefCell<Model>,
-        job: &Job,
-    ) -> Result<()> {
+    pub(crate) async fn ensure_page_headroom(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
         let needed = self.owner.page_bytes;
         let available = self.owner.available_or_recover(model, job).await?;
         if available < needed {
@@ -132,16 +123,15 @@ impl Active<'_> {
     }
 }
 
-impl Drop for Active<'_> {
+impl<B: Backend> Drop for Active<'_, B> {
     fn drop(&mut self) {
         self.owner.reserved.update(|bytes| bytes - self.reservation);
         self.owner.released.notify_waiters();
     }
 }
 
-impl PrefixCache {
-    pub(crate) fn new(model: &Model, options: &Options) -> Self {
-        let info = model.info();
+impl<B: Backend> PrefixCache<B> {
+    pub(crate) fn new(model: &B, options: &Options) -> Self {
         Self {
             snapshots: Mutex::new(RadixTree::new()),
             pending: RefCell::new(Vec::new()),
@@ -149,7 +139,9 @@ impl PrefixCache {
             page_tokens: model.page_tokens(),
             page_bytes: model.kv_page_bytes(),
             context_pages: options.context_length.div_ceil(model.page_tokens()),
-            limit: (info.recommended_bytes as usize).saturating_sub(options.ple_cache_bytes),
+            limit: model
+                .recommended_bytes()
+                .saturating_sub(options.ple_cache_bytes),
             reserved: Cell::new(0),
             released: Notify::new(),
         }
@@ -205,24 +197,18 @@ impl PrefixCache {
         prompt
     }
 
-    fn available(&self, model: &RefCell<Model>) -> Result<usize> {
-        let memory = Memory::read()?;
-        #[cfg(target_os = "macos")]
-        anyhow::ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
-        let allocated = model.borrow().info().allocated_bytes;
-        // 空闲时 Metal 会暂时归还已映射的文件页；重新计算时这些页会再次固定，先扣除估算的未固定权重。
-        let headroom = memory.headroom();
-        #[cfg(target_os = "macos")]
-        let headroom = headroom.saturating_sub(allocated.saturating_sub(memory.wired));
+    fn available(&self, model: &RefCell<B>) -> Result<usize> {
+        let model = model.borrow();
+        let allocated = model.allocated_bytes();
+        let headroom = model.kv_headroom(allocated)?;
         Ok(headroom.min(self.limit.saturating_sub(allocated)))
     }
 
-    #[cfg(target_os = "macos")]
-    async fn wait_pressure_green(model: &RefCell<Model>, job: &Job) -> Result<()> {
+    async fn wait_pressure_green(model: &RefCell<B>, job: &Job) -> Result<()> {
         model.borrow_mut().shed_under_pressure(4)?;
         for attempt in 0..10 {
             job.check()?;
-            if Memory::pressure_level()? == 1 {
+            if !model.borrow().under_pressure()? {
                 return Ok(());
             }
             if attempt == 5 {
@@ -231,39 +217,36 @@ impl PrefixCache {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
         anyhow::ensure!(
-            Memory::pressure_level()? == 1,
+            !model.borrow().under_pressure()?,
             "系统内存压力升高，当前生成已停止"
         );
         Ok(())
     }
 
-    async fn available_or_recover(&self, model: &RefCell<Model>, _job: &Job) -> Result<usize> {
-        #[cfg(target_os = "macos")]
-        if Memory::pressure_level()? != 1 {
-            self.relieve_pressure(model, _job).await?;
+    async fn available_or_recover(&self, model: &RefCell<B>, job: &Job) -> Result<usize> {
+        if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
+            self.relieve_pressure(model, job).await?;
         }
         self.available(model)
     }
 
-    #[cfg(target_os = "macos")]
-    async fn relieve_pressure(&self, model: &RefCell<Model>, job: &Job) -> Result<()> {
+    async fn relieve_pressure(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
         if let Ok(mut cache) = self.snapshots.try_lock() {
             cache.clear();
         }
         Self::wait_pressure_green(model, job).await
     }
 
-    async fn reclaim(&self, model: &RefCell<Model>, job: &Job, needed: usize) -> Result<usize> {
+    async fn reclaim(&self, model: &RefCell<B>, job: &Job, needed: usize) -> Result<usize> {
         // GPU 命令结束、Metal 释放缓冲区和系统归还固定页是三个时点。
         // 先等待上一批页面归还，再按实际缺口缩减常驻权重。
         let mut available = self.available_or_recover(model, job).await?;
-        for _attempt in 0..20 {
+        for attempt in 0..20 {
             if available >= needed {
                 break;
             }
             job.check()?;
-            #[cfg(target_os = "macos")]
-            if _attempt == 4 {
+            if B::MANAGES_RESIDENCY && attempt == 4 {
                 model
                     .borrow_mut()
                     .balance_memory(available, needed, false)?;
@@ -276,13 +259,13 @@ impl PrefixCache {
 
     pub(crate) async fn prefill(
         &self,
-        model: &Rc<RefCell<Model>>,
-        batcher: &Batcher,
+        model: &Rc<RefCell<B>>,
+        batcher: &Batcher<B>,
         job: &Job,
         input: EncodedPrompt,
         message_start: Option<u32>,
         metrics: &mut Metrics,
-    ) -> Result<Active<'_>> {
+    ) -> Result<Active<'_, B>> {
         let prompt = self.plan(input, message_start, job.cache);
         // 持锁至完整快照发布。解码在锁外执行，各路线独立持有递归与卷积状态。
         let mut cache = self.snapshots.lock().await;
@@ -324,8 +307,7 @@ impl PrefixCache {
                 None => (model.borrow().new_session()?, Scores::Dense(Vec::new())),
             };
             let additional = self.reserved.get() + pages * self.page_bytes;
-            #[cfg(target_os = "macos")]
-            if Memory::pressure_level()? != 1 {
+            if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
                 while cache.len() > usize::from(cached != 0) && cache.evict_lru(protected) {}
                 Self::wait_pressure_green(model, job).await?;
             }
@@ -425,8 +407,7 @@ impl PrefixCache {
             let remaining = (tokens.len() / self.page_tokens - offset / self.page_tokens)
                 * self.page_bytes
                 + self.reserved.get();
-            #[cfg(target_os = "macos")]
-            if Memory::pressure_level()? != 1 {
+            if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
                 cache.clear();
                 Self::wait_pressure_green(model, job).await?;
             }
@@ -434,8 +415,7 @@ impl PrefixCache {
             while !cache.is_empty() && available < remaining && cache.evict_lru(None) {
                 available = self.available(model)?;
             }
-            #[cfg(target_os = "macos")]
-            if offset > cached {
+            if B::MANAGES_RESIDENCY && offset > cached {
                 // 第一批真正提交后再评估常驻权重。路由表只在批次间切换。
                 model.borrow_mut().balance_memory(
                     available,
@@ -464,7 +444,6 @@ impl PrefixCache {
                     free >> 20
                 );
             }
-            #[cfg(target_os = "macos")]
             let first_chunk = offset == cached;
             let final_chunk = end == tokens.len();
             let output = if final_chunk || branch {
@@ -499,14 +478,17 @@ impl PrefixCache {
                             .context("预填充缺少末行 logits")?,
                     ),
                 };
-                if job.cache && (branch || cached == 0 || offset - cached > 1) {
+                if job.cache
+                    && B::LIMITS.snapshots > 0
+                    && (branch || cached == 0 || offset - cached > 1)
+                {
                     let future = (tokens.len() / self.page_tokens - offset / self.page_tokens)
                         * self.page_bytes;
                     let model = model.borrow();
-                    while cache.len() >= SNAPSHOTS && cache.evict_lru(None) {}
+                    while cache.len() >= B::LIMITS.snapshots && cache.evict_lru(None) {}
                     let needed = active.session().private_bytes() + future + self.reserved.get();
-                    if model.info().allocated_bytes + needed <= self.limit
-                        && needed <= Memory::read()?.headroom()
+                    if model.allocated_bytes() + needed <= self.limit
+                        && needed <= model.headroom()?
                     {
                         cache.insert(
                             &tokens[..offset],
@@ -522,8 +504,7 @@ impl PrefixCache {
             if !final_chunk {
                 tokio::task::yield_now().await;
             }
-            #[cfg(target_os = "macos")]
-            if final_chunk && first_chunk {
+            if B::MANAGES_RESIDENCY && final_chunk && first_chunk {
                 // 短提示在一个分块内完成，也要在权重实际驻留后按剩余 KV 预算调整专家层。
                 let available = self.available(model)?;
                 model

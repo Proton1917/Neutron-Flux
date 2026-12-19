@@ -14,4 +14,24 @@ Linux 使用 [`flux-cuda`](CUDA.md)。两个后端共用 `flux-models::execution
 
 `run`、`serve` 和 `bench` 从 `flux_runtime::backend::BACKEND` 读取命令行可选值。加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
-新增执行器时，在后端 crate 导出一个名为 `BACKEND` 的 `BackendProfile`，为每种支持的架构提供唯一的 `ModelSupport` 条目。第一个 PLE 模式为默认值。当前 CLI 以 BF16 KV 和普通解码作为基线。模型加载入口先调用 `BACKEND.prepare(root, options)?`，再进行设备初始化和权重加载。可用 `cargo test -p flux-models --locked` 独立验证选项解析。接入运行时还需要实现模型、会话和计算方法，并配置 Cargo 依赖及 `flux_runtime::backend` 的编译选择。
+## 接入新的计算后端
+
+`Runtime` 保留统一的请求队列和 `Engine` 接口。内置路径 `Runtime::load` 调用 `Runtime::load_with::<flux_runtime::backend::Model>`。工作线程内部的 `Worker<B>`、前缀缓存、批处理和解码循环按具体后端类型编译。模型和会话在工作线程内创建与销毁，因此可以持有仅在该线程有效的设备句柄。每个后端可以自行融合算子、重放计算图或管理显存。
+
+新后端可以在独立 crate 中依赖 `flux-runtime`，设置 `default-features = false` 以跳过内置 Metal 和 CUDA 依赖。应用通过 `Runtime::load_with::<MyModel>(root, options)?` 选择实现。Cargo 会合并同一次构建中对同一依赖启用的特性。独立测试后端时应只构建目标包。
+
+在 [executor.rs](../crates/flux-runtime/src/executor.rs) 中定义了三项契约。
+
+| 接口 | 后端职责 |
+| --- | --- |
+| `Backend` | 绑定会话类型和并发上限，实现加载、创建会话、复制前缀、预填充和单步生成。通过草稿宽度、批量上限和视觉配置启用对应的扩展方法。 |
+| `SessionState` | 报告已提交的 token 数和会话独占的内存字节数。分叉后各会话可以独立追加 token。 |
+| `MemoryPolicy` | 报告内存预算、已用量和可用余量。需要动态调节权重驻留时，启用 `MANAGES_RESIDENCY` 并实现压力检测与回收方法。 |
+
+模型加载时可用 `BackendProfile::prepare(root, options)` 按架构校验选项。固定驻留后端默认跳过解码期间的压力轮询。内置适配见 [native.rs](../crates/flux-runtime/src/native.rs)。将新后端加入官方 CLI 还需配置构建依赖、后端导出和命令行能力表。
+
+[测试后端](../crates/flux-runtime/src/tests.rs) 使用一个小型词表和确定性输出，覆盖请求、前缀复用、投机验证、内存压力恢复和批量返回。可以单独运行以下测试。
+
+```sh
+cargo test -p flux-runtime --no-default-features --locked
+```
