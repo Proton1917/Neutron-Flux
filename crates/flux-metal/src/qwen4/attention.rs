@@ -1,7 +1,10 @@
 use crate::KvFormat;
 use crate::device::{Buffer, Encoder, Gpu};
 use anyhow::{Result, ensure};
-use std::rc::Rc;
+use std::{cell::Cell, rc::Rc};
+
+#[cfg(test)]
+mod tests;
 
 const ATTENTION_HEADS: usize = 16;
 const KV_HEADS: usize = 2;
@@ -57,6 +60,8 @@ pub(crate) struct AttentionState {
 pub(crate) struct AttentionScratch {
     rows: usize,
     group_capacity: usize,
+    pub(super) fused_prefill: bool,
+    reported_prefill: Cell<bool>,
     query: Buffer,
     index_query: Buffer,
     scores: Buffer,
@@ -66,7 +71,12 @@ pub(crate) struct AttentionScratch {
 
 impl AttentionScratch {
     pub(crate) fn new(gpu: &Gpu, rows: usize, context: usize) -> Result<Self> {
+        Self::with_prefill(gpu, rows, context, gpu.fused_prefill)
+    }
+
+    fn with_prefill(gpu: &Gpu, rows: usize, context: usize, fused_prefill: bool) -> Result<Self> {
         ensure!((1..=context).contains(&rows), "无效的注意力分块长度");
+        ensure!(!fused_prefill || gpu.fused_prefill, "缺少融合预填充管线");
         let group_capacity = context / GROUP_TOKENS;
         let padded = rows.next_multiple_of(8);
         let score_rows = padded.min(SCORE_TILE_ROWS);
@@ -75,19 +85,30 @@ impl AttentionScratch {
         } else {
             1
         };
+        // 短批次始终保留分片归约空间。基线预填充还要暂存一块注意力分数。
+        let split = rows.min(SPLIT_ROWS) * MAX_SPLITS * PARTIAL_STRIDE;
+        // 融合路径先完成全部选组，打分和短批次归约可依次使用同一段内存。
+        let (partial, scores) = if fused_prefill {
+            let shared =
+                gpu.alloc((split * ATTENTION_HEADS).max(score_elements) * size_of::<u32>())?;
+            (shared.clone(), shared)
+        } else {
+            let partial = split.max(score_rows * ATTENTION_PITCH) * ATTENTION_HEADS;
+            (
+                gpu.alloc(partial * size_of::<f32>())?,
+                gpu.alloc(score_elements * size_of::<u32>())?,
+            )
+        };
         Ok(Self {
             rows,
+            fused_prefill,
+            reported_prefill: Cell::new(false),
             group_capacity,
             query: gpu.alloc(rows * ATTENTION_HEADS * HEAD_DIM * size_of::<f32>())?,
             index_query: gpu.alloc(padded * INDEX_HEADS * INDEX_DIM * size_of::<f32>())?,
-            scores: gpu.alloc(score_elements * size_of::<u32>())?,
+            scores,
             selected: gpu.alloc(rows * GROUP_BUDGET * size_of::<u32>())?,
-            partial: gpu.alloc(
-                (rows.min(SPLIT_ROWS) * MAX_SPLITS * PARTIAL_STRIDE)
-                    .max(score_rows * ATTENTION_PITCH)
-                    * ATTENTION_HEADS
-                    * size_of::<f32>(),
-            )?,
+            partial,
         })
     }
 
@@ -263,8 +284,16 @@ impl AttentionState {
         );
 
         let Some(output) = output else { return };
-        for first_row in (0..count).step_by(SCORE_TILE_ROWS) {
-            let rows = (count - first_row).min(SCORE_TILE_ROWS);
+        let fused = scratch.fused_prefill && count > SPLIT_ROWS;
+        let max_groups = self.len / GROUP_TOKENS;
+        let tile_rows = if fused && max_groups > GROUP_BUDGET {
+            // attention_index_qk 按四行写入，尾块需要有对齐空间。
+            (scratch.scores.len() / size_of::<u32>() / max_groups) / 4 * 4
+        } else {
+            SCORE_TILE_ROWS
+        };
+        for first_row in (0..count).step_by(tile_rows) {
+            let rows = (count - first_row).min(tile_rows);
             let visible = pos + first_row + rows;
             let groups = visible / GROUP_TOKENS;
             let attended = groups.min(GROUP_BUDGET) * GROUP_TOKENS + visible % GROUP_TOKENS;
@@ -316,6 +345,10 @@ impl AttentionState {
                     [rows, 1, 1],
                     TILE_THREADS,
                 );
+            }
+            // 选组按整批行号写入，等所有索引块完成后再统一调度融合内核。
+            if fused {
+                continue;
             }
             if count > SPLIT_ROWS {
                 let (score, value) = match self.format {
@@ -382,6 +415,28 @@ impl AttentionState {
                     [ATTENTION_HEADS, rows, 1],
                     SIMDGROUP_SIZE,
                 );
+            }
+        }
+        if fused {
+            let kernel = match self.format {
+                KvFormat::Bf16 => "sparse_prefill_bf16",
+                KvFormat::Int8 | KvFormat::Fp8 => "sparse_prefill_int8",
+            };
+            enc.dispatch(
+                kernel,
+                &[
+                    &scratch.query,
+                    &self.page_table,
+                    &scratch.selected,
+                    q,
+                    output,
+                ],
+                &[pos as u32],
+                [KV_HEADS, count, 1],
+                TILE_THREADS,
+            );
+            if !scratch.reported_prefill.replace(true) {
+                eprintln!("nflux:metal-prefill fused");
             }
         }
     }

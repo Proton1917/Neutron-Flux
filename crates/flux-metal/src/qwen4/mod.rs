@@ -637,8 +637,26 @@ impl Qwen4 {
         self.layers[PLE_LAYER]
             .input
             .normalize(&enc, work, &work.streams, n);
+        // 普通预填充的中间块只需要最后一层写入 KV。MTP 和外部草稿仍要读取主干状态。
+        let cache_tail = work.attention.fused_prefill
+            && output == Output::None
+            && !verify
+            && self.mtp.is_none()
+            && self.draft.is_none()
+            && trace.is_none();
         for (index, layer) in self.layers.iter().enumerate().skip(PLE_LAYER) {
             let next = self.layers.get(index + 1).map(|layer| &layer.input);
+            if cache_tail
+                && next.is_none()
+                && let Attention::Full {
+                    layer: attention,
+                    slot,
+                } = &layer.attention
+            {
+                layer.input.mix_normalized(&enc, work, n, layer.tap);
+                attention.encode(&enc, work, &state.kv[*slot], batch, true);
+                break;
+            }
             gpu_seconds +=
                 layer.encode(&mut enc, work, state, batch, next, trace.as_deref_mut())?;
             let early = n <= dflash::BLOCK_SIZE && index == 4;
