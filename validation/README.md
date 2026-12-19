@@ -1,4 +1,23 @@
-# Qwen4 文本前向参考计算
+# 推理验证
+
+## 共享运行时
+
+在仓库根目录分别执行以下命令。第一条检查模型与后端选项的组合，第二条关掉 `flux-runtime` 的默认 `native` 特性，用确定性测试后端运行请求。两条命令均可在没有 CUDA 或 Metal SDK 的环境中单独运行。
+
+```sh
+cargo test -p flux-models --locked
+cargo test -p flux-runtime --no-default-features --locked
+```
+
+[测试后端](../crates/flux-runtime/src/tests.rs)覆盖前缀分叉与流式输出、内存压力恢复、普通和投机解码的一致性、批量结果缺行时的唤醒与验证错误后的继续服务。新后端还需要用自身实现检查这些行为。真实权重与设备对照使用下列入口。
+
+| 环境 | 验证入口 |
+| --- | --- |
+| Linux CUDA | [Qwen4 文本、图像与标准模型批处理](../docs/CUDA.md#validation-on-a-cuda-host) |
+| macOS Metal | [Qwen4 逐层参考](#qwen4-文本前向参考计算)、[图文输入](#图文输入)、[稠密 Llama](#稠密-llama) |
+| 已启动的 Qwen4 服务 | [双协议、共享前缀和长文档](#实际服务与长文档) |
+
+## Qwen4 文本前向参考计算
 
 在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
 
@@ -7,7 +26,7 @@ NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test v
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib dflash_full_commit_matches_single_step_cache -- --ignored
 ```
 
-`qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 或 MLX 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Neutron Flux 运行时由 Rust 和 Metal 实现。
+`qwen4_reference.py` 在 CPU 上读取原始 Safetensors，逐层执行 Qwen4-35B-A3B 的 40 层文本前向计算。它按 token 读取 PLE 行，按路由结果读取 AutoRound 或 MLX 专家，按输出行分块计算 LM Head。此入口面向开发验证，依赖 PyTorch 和 safetensors。Metal 和 CUDA 均可使用这份 CPU 参考。
 
 ```sh
 mkdir -p .work/reference
@@ -18,7 +37,7 @@ python -B validation/qwen4_reference.py \
   --out .work/reference/single-fp32.safetensors
 ```
 
-用相同的 `input_ids` 导出 Metal 记录。
+用相同的 `input_ids` 导出 Metal 记录。`--suite trace` 和 `--trace-output` 用于 Metal 上的 Qwen4。CUDA 使用 [`NEUTRON_FLUX_TRACE`](../docs/CUDA.md#validation-on-a-cuda-host) 将参考记录直接传给测试。
 
 ```sh
 nflux bench --model "$MODEL" --suite trace \
@@ -53,10 +72,12 @@ python -B validation/compare_qwen4_traces.py \
 
 ## 实际服务与长文档
 
-在仓库根目录运行。服务使用本机 Qwen4 权重，`CORPUS` 指向[基准语料](../docs/BENCHMARKS.md)。客户端依赖 OpenAI Python SDK、HTTPX 和 Hugging Face Tokenizers。长文验证会把三段来自本仓库的真实文本放在给定语料的开头、中部和末尾。
+在仓库根目录运行。服务使用带 MTP 预测头且支持 262,144 个位置的 Qwen4 MLX 权重，`CORPUS` 指向[基准语料](../docs/BENCHMARKS.md)。客户端依赖 OpenAI Python SDK、HTTPX 和 Hugging Face Tokenizers。长文验证会把三段来自本仓库的真实文本放在给定语料的开头、中部和末尾。
+
+先用 `nflux backends` 核对 `Qwen4Moe` 的 KV 格式。以下命令在 Metal 与 CUDA 上均使用 BF16。复现 [Metal 长文档服务记录](../docs/ROADMAP.md#长文档服务检查)时将 `--kv bf16` 换成 `--kv int8`。
 
 ```sh
-nflux serve --model "$MODEL" --context-length 262144 --decode mtp --kv int8 --stats
+nflux serve --model "$MODEL" --context-length 262144 --decode mtp --kv bf16 --stats
 ```
 
 在另一个终端依次运行下列命令。客户端会实际调用工具、回传结果并核对用量。两次长文验证采用不同的服务输入，都会产生预填充开销。
@@ -71,7 +92,7 @@ python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS" --p
 
 ## 图文输入
 
-选择含有 BF16 视觉编码器的 MLX MoE 检查点。以下两条检查分别验证图片编码和实际服务。CPU 参考依赖 PyTorch、Pillow、Safetensors，`IMAGE` 为本地图片路径。编码器比较使用同一份缩放后 RGB 数据，阈值为逐 token 相对 L2 误差小于 0.005。
+选择含有 BF16 视觉编码器的 MLX MoE 检查点。以下命令对照 Metal 的图片编码与 CPU 参考。CPU 参考依赖 PyTorch、Pillow、Safetensors，`IMAGE` 为本地图片路径。编码器比较使用同一份缩放后 RGB 数据，阈值为逐 token 相对 L2 误差小于 0.005。
 
 ```sh
 mkdir -p .work/reference

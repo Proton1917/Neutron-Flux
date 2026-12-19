@@ -2,15 +2,15 @@
 
 `nflux` 解析命令行，`flux-core` 定义请求、采样与输出事件。`flux-models` 读取配置，按架构选择权重布局、分词和嵌入规则。原始权重映射的生命周期覆盖所有在用的设备缓冲区。
 
-`flux-metal` 管理 Metal 设备、计算管线和模型执行顺序。每个会话独立持有递归状态、卷积历史和注意力缓存。主模型的只读数据由调度器统一持有。`flux-runtime` 负责调度、采样和停止条件。`flux-server` 将 HTTP 和 Pro 推理请求交给同一调度器。`flux-bench` 通过实际推理入口计时。
+`flux-server` 将 HTTP 和 Pro 推理请求交给 `flux-runtime`。工作线程持有模型，负责请求调度、采样和停止条件。会话通过分叉共享已有前缀，独立推进后续状态。`flux-bench` 通过实际推理入口计时。
 
-Linux 使用 [`flux-cuda`](CUDA.md)。两个后端共用 `flux-models::execution` 的解码选项、验证块和输出类型，由 `flux-runtime::backend` 按编译目标选择实现。CUDA 使用设备显存保存分页 KV、递归状态和预测头，短批次通过 CUDA Graphs 重放。Metal 继续采用 Apple 统一内存和按需映射策略。
+启用默认的 `native` 特性时，`flux_runtime::backend` 按编译目标导出一个后端。macOS 的 [`flux-metal`](METAL.md) 使用 Apple 统一内存和按需映射。Linux 的 [`flux-cuda`](CUDA.md) 在显存中保存分页 KV 和模型状态，通过 CUDA Graphs 重放短批次。两者共用 `flux_models::execution` 的解码选项、验证块和输出类型。
 
 后端按 Prefill、Decode、Verify 和会话分支定义计算边界。权重布局、调度粒度和内存分配由设备后端决定。
 
 ## 后端能力与模型加载
 
-`nflux backends` 以 JSON 列出当前二进制编入的后端、PLE 模式和各模型架构可用的 KV 格式及解码器。此命令只读取静态配置，无需模型目录或 GPU。设备是否可用、显存是否充足以及权重是否齐全在加载时检查。
+内置后端通过 [`BackendProfile`](../crates/flux-models/src/backend.rs) 声明名称、PLE 读取方式和一组 `ModelSupport`。每种模型架构只出现一次。首个 PLE 模式为 CLI 默认值。`nflux backends` 以 JSON 输出这份[能力表](../README.zh-CN.md#后端支持)，无需模型目录或设备初始化。`--backend` 只接受当前构建的后端名。
 
 `run`、`serve` 和 `bench` 从 `flux_runtime::backend::BACKEND` 读取命令行可选值。加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
@@ -28,10 +28,16 @@ Linux 使用 [`flux-cuda`](CUDA.md)。两个后端共用 `flux-models::execution
 | `SessionState` | 报告已提交的 token 数和会话独占的内存字节数。分叉后各会话可以独立追加 token。 |
 | `MemoryPolicy` | 报告内存预算、已用量和可用余量。需要动态调节权重驻留时，启用 `MANAGES_RESIDENCY` 并实现压力检测与回收方法。 |
 
-模型加载时可用 `BackendProfile::prepare(root, options)` 按架构校验选项。固定驻留后端默认跳过解码期间的压力轮询。内置适配见 [native.rs](../crates/flux-runtime/src/native.rs)。将新后端加入官方 CLI 还需配置构建依赖、后端导出和命令行能力表。
+实现 `Backend::load` 时，先调用 `BACKEND.prepare(root, options)?`，再按解析后的架构和选项创建设备资源。`Runtime::load_with` 调用后端的加载器，模型通过 `options()` 返回最终配置。固定驻留后端默认跳过解码期间的压力轮询。具体上限与回收策略见[模型与会话内存](MEMORY.md)。
+
+先实现单路普通解码，再按需启用批处理、投机解码和视觉输入。批处理按传入的会话顺序逐一返回结果。投机验证为锚点和每个候选各返回一行，提交时仅保留被接受的路径。共享运行时在批量结果数不匹配时通知整批请求，验证结果缺行时向当前请求返回错误。
+
+接入官方 `nflux` 时，参照 [Cargo 特性](../crates/flux-runtime/Cargo.toml)、[后端导出](../crates/flux-runtime/src/lib.rs)和[原生适配](../crates/flux-runtime/src/native.rs)接入目标平台，并让 [CLI](../crates/neutron-flux/src/main.rs) 与基准读取新后端导出的 `BACKEND`。独立应用可直接使用 `Runtime::load_with`。
 
 [测试后端](../crates/flux-runtime/src/tests.rs) 使用一个小型词表和确定性输出，覆盖请求、前缀复用、投机验证、内存压力恢复和批量返回。可以单独运行以下测试。
 
 ```sh
 cargo test -p flux-runtime --no-default-features --locked
 ```
+
+随后用新后端自己的测试和[真机验证](../validation/README.md)检查权重、设备计算与会话状态。

@@ -4,12 +4,16 @@
 
 ## 适用范围
 
+Metal 和 CUDA 的 `Llama` 路径均使用 `--decode plain`，KV 格式按后端选择。Metal 可用 `bf16` 或 `int8`，[CUDA 标准模型](CUDA.md#backend-profile)可用 `bf16` 或 `fp8`。下列权重要求、命令和验证记录针对 Metal 上的 SmolLM2。
+
 - 标准 RMSNorm、半维配对的 RoPE、无偏置的分组查询注意力和 SwiGLU。每个头支持 64 或 128 个元素。当前执行计划不包含 RoPE 缩放。
 - MLX 仿射布局使用 U32 打包的 4 位或 8 位权重。分组大小为 64 或 128。比例和偏置的 FP16 或 BF16 格式取自张量元数据。嵌入表和输出层是否共享由 `tie_word_embeddings` 决定。
 - 支持单个 `model.safetensors` 或由 `model.safetensors.index.json` 指向的分片。需要 `tokenizer.json` 与包含文本 `chat_template` 的 `tokenizer_config.json`。Rust Tokenizers 执行分词，MiniJinja 渲染本地模板。
 - 文本生成使用普通解码、分页 BF16 或 INT8 KV 和会话分叉。此适配器支持纯文本对话。函数工具、独立思考通道、Pro 协作、投机解码和专用逐层诊断由其他适配器提供。
 
 ## 运行与验证
+
+在 Mac 上运行 `nflux bench` 时，为 Llama 显式指定 `--suite prefix`、`corpus` 或 `full`。默认的 `hardware` 套件使用 Qwen4 权重。
 
 ```sh
 export MODEL="$HOME/weights/SmolLM2-135M-Instruct-Q8-mlx"
