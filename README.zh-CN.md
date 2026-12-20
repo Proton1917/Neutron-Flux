@@ -9,7 +9,7 @@
   &nbsp; / &nbsp; <a href="docs/API.md">API</a>
   &nbsp; / &nbsp; <a href="#引擎设计">引擎设计</a>
   &nbsp; / &nbsp; <a href="#真机测量">真机测量</a>
-  &nbsp; / &nbsp; <a href="LICENSE">Apache 2.0</a>
+  &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0</a>
 </p>
 
 # Neutron Flux（中子流）
@@ -213,4 +213,4 @@ GPU 数据取自 Metal 时间戳，预热两次后测七次，取中位数。查
 
 ## 许可
 
-Neutron Flux 采用 [Apache License 2.0](LICENSE)。模型权重由各发布者单独提供。
+Neutron Flux 采用 [MIT + NO CLAUDE 许可证（MITNC-1.0）](LICENSE)。第 2 条将 Anthropic 及该条定义的其他主体排除在授权范围之外。[第三方依赖与模型权重](THIRD_PARTY.md)沿用各自的许可。
