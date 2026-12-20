@@ -22,8 +22,8 @@ def document(model_dir, corpus, limit):
     source = tokenizer.encode(corpus.read_text(encoding="utf-8"), add_special_tokens=False).ids
     assert 0 < limit <= len(source)
 
-    # 三段引文来自实际许可证、构建清单和 Metal 源码。正文只使用给定的文件。
-    license_text = (ROOT / "LICENSE").read_text().splitlines()
+    # 固定使用 Apache 2.0 原文，保持年份检索与跨段计算的基准答案。正文只使用给定的文件。
+    license_text = (ROOT / "validation/fixtures/Apache-2.0.txt").read_text().splitlines()
     manifest = (ROOT / "Cargo.toml").read_text().splitlines()
     attention = (ROOT / "crates/flux-metal/shaders/attention.metal").read_text().splitlines()
     first = "\n".join(license_text[:4])

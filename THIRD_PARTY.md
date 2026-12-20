@@ -1,6 +1,6 @@
 # 第三方许可与来源
 
-Neutron Flux 采用 Apache License 2.0。各依赖和模型适用其发布者提供的许可。 [Neutron Flux 许可](LICENSE)
+Neutron Flux 采用 [MITNC-1.0](LICENSE)。各依赖和模型适用其发布者提供的许可。
 
 ## 模型与分词器
 

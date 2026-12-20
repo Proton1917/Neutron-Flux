@@ -9,7 +9,7 @@
   &nbsp; / &nbsp; <a href="docs/API.md">API</a>
   &nbsp; / &nbsp; <a href="#inside-the-engine">Architecture</a>
   &nbsp; / &nbsp; <a href="#on-the-bench">Measurements</a>
-  &nbsp; / &nbsp; <a href="LICENSE">Apache 2.0</a>
+  &nbsp; / &nbsp; <a href="LICENSE">MITNC-1.0</a>
 </p>
 
 # Neutron Flux
@@ -213,4 +213,4 @@ See [benchmark methodology](docs/BENCHMARKS.md) for measured generation speed, c
 
 ## License
 
-Neutron Flux is licensed under [Apache License 2.0](LICENSE). Model weights are distributed separately by their publishers.
+Neutron Flux uses the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE). Section 2 excludes Anthropic and the other parties it defines from the license grant. [Third-party dependencies and model weights](THIRD_PARTY.md) retain their own licenses.
