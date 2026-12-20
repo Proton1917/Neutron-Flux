@@ -1,6 +1,8 @@
 // Host-only regression checks for CUDA launch decisions. No CUDA SDK required.
 #include "../crates/flux-cuda/kernels/dispatch.h"
+#include "../crates/flux-cuda/kernels/nvfp4_tuning.h"
 #include <cassert>
+#include <limits>
 
 using flux::Dispatch;
 constexpr int MiB = 1 << 20;
@@ -19,7 +21,47 @@ static_assert(smaller.m37_ctas == 145);
 static_assert(smaller.packed_width(176, 4) == 4);
 static_assert(pro.packed_width(176, 4) == 2);
 
+static void test_nvfp4_selection() {
+    using flux::Nvfp4Trial;
+    Nvfp4Trial single;
+    single.run(1, [](int, float *) { assert(false); return false; });
+    assert(single.measured == 0 && single.selected == 0);
+
+    // Discard an outlier by taking medians. A failed warmup, a failed timed
+    // launch and a non-finite measurement must not win.
+    int calls[6] = {};
+    Nvfp4Trial trial;
+    trial.run(6, [&](int i, float *ms) {
+        int pass = calls[i]++;
+        if (!ms)
+            return i != 1;
+        if (i == 2 && pass == 2)
+            return false;
+        if (i == 3)
+            *ms = std::numeric_limits<float>::quiet_NaN();
+        else if (i == 4)
+            *ms = pass == 2 ? 200.f : 90.f;
+        else
+            *ms = i == 5 ? 95.f : 100.f;
+        return true;
+    });
+    assert(calls[0] == 4 && calls[1] == 1 && calls[2] == 3 && calls[3] == 2);
+    assert(trial.measured == 3 && trial.selected == 4);
+    assert(trial.first_ms == 100 && trial.best_ms == 90);
+
+    for (float first : {0.f, 100.f}) {
+        Nvfp4Trial fallback;
+        fallback.run(2, [first](int i, float *ms) {
+            if (ms)
+                *ms = i == 0 ? first : 97.f;
+            return true;
+        });
+        assert(fallback.selected == 0 && fallback.measured == (first == 0 ? 0 : 2));
+    }
+}
+
 int main() {
+    test_nvfp4_selection();
     // Match the old branch conditions, including both sides of each cutoff.
     for (const auto &policy : {pro, baseline, unknown}) {
         assert(policy.m37_ctas == 160);

@@ -97,6 +97,42 @@ python -B validation/cuda_dispatch.py --model "$MODEL" --input-file "$CORPUS" \
 
 [对照脚本](cuda_dispatch.py)分别以 `NFLUX_CUDA_DISPATCH=baseline` 和 `auto` 启动独立进程。每档长度预热一次，计时轮次取中位数。脚本核对设备、配置、空缓存状态及所有贪心输出 ID。若出现差异，脚本报告首个分歧位置并以非零状态退出。核对通过后输出首 token 延迟、预填充和生成吞吐。支持 MTP 的模型可改用 `--decode mtp` 重测。
 
+## NVFP4 实验
+
+两项实验均默认关闭。[运行条件](../docs/CUDA.md#nvfp4-experiments)见 CUDA 指南。将 `MODEL` 指向带原生 MTP 的 Qwen3.8-27B NVFP4 检查点，`CORPUS` 指向同一份长度足够的代码语料。固定 GPU、驱动、工具链与权重版本，完整保存各轮结果。
+
+先用 PyTorch、Transformers 和 Safetensors 生成 512 个输入位置的 FP32 参考。标准短提示过短，无法覆盖本次 cuBLASLt 选择。分别检查原策略、算法选择和固定草拟，核对 logits、批处理、普通解码与 MTP 部分提交后的续写。对照标准见 [CUDA 测试](../crates/flux-cuda/src/tests.rs)。
+
+```sh
+set -e
+mkdir -p .work
+python -B validation/standard_reference.py --model "$MODEL" --out .work/nvfp4-ref.safetensors \
+  --prompt "$(python -c 'print("The quick brown fox jumps over the lazy dog. " * 128)')" --prefix-tokens 512
+for experiment in baseline lt fixed5; do
+  lt=0
+  fixed=0
+  if [ "$experiment" = lt ]; then lt=1; fi
+  if [ "$experiment" = fixed5 ]; then fixed=1; fi
+  NFLUX_CUDA_DISPATCH=auto NFLUX_NVFP4_LT_TUNE="$lt" NFLUX_NVFP4_MTP_FIXED5="$fixed" \
+    NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_STD_REFERENCE="$PWD/.work/nvfp4-ref.safetensors" \
+    NEUTRON_FLUX_KV=bf16 cargo test --release --locked -p flux-cuda --lib \
+      standard_model_batch_and_reference -- --ignored --nocapture
+done
+```
+
+数值验证通过后，单独测两项实验。脚本将设备调度固定为 `auto`，每组只改变一个开关。对同一组输入逐轮比较贪心输出 ID，包含预热轮。每档首次请求的首 token 延迟记录在 `warmup_ttft_s`，后续轮次的中位数记录在 `medians`。
+
+```sh
+cargo build --release --locked
+python -B validation/cuda_dispatch.py --experiment nvfp4-lt --model "$MODEL" --input-file "$CORPUS" \
+  --lengths 1024,4096,16384 --chunk-size 4096 --decode plain --repeats 7
+python -B validation/cuda_dispatch.py --experiment nvfp4-mtp --model "$MODEL" --input-file "$CORPUS" \
+  --lengths 1024,4096 --chunk-size 2048 --decode mtp --output-tokens 128 --repeats 7
+```
+
+* **预填充**。对照 `baseline` 与 `tuned`，检查 `lt_trials` 中各矩阵的候选数、实测数和胜出序号（0 为原算法），同时比较首次开销和稳定后的预填充吞吐。多个长度可复用同一矩阵配置，测独立首轮开销时每次只传一种长度。若没有形状实际测到至少两个候选，脚本将报告实验条件不足。
+* **草拟**。对照 `baseline` 与 `fixed5`，同时看每轮草拟数、接受率（接受数除以草拟数）、每轮提交数（含锚点）、草拟、验证与提交耗时，以及解码吞吐。末轮会受剩余预算限制。脚本检查实际五步执行标记，草拟数为零时接受率记为空。
+
 ## Qwen4 文本前向参考计算
 
 在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。

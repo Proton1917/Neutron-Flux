@@ -41,6 +41,8 @@ pub(super) struct StdConfigFfi {
     pub lin_head_dim: i32,
     pub lin_conv_kernel: i32,
     pub has_mtp: i32,
+    pub nvfp4_lt_tune: i32,
+    pub fixed_greedy_mtp: i32,
     pub quant_kind: i32,
     pub quant_group: i32,
     pub quant_sym: i32,

@@ -40,12 +40,22 @@ pub struct StandardModel {
     options: Options,
     vocab: usize,
     has_mtp: bool,
+    fixed_greedy_mtp: bool,
     device: Gpu,
 }
 
 impl Drop for StandardModel {
     fn drop(&mut self) {
         unsafe { ffi::nf_std_free_model(self.handle) }
+    }
+}
+
+fn experiment(name: &str) -> Result<bool> {
+    match std::env::var_os(name).as_deref() {
+        None => Ok(false),
+        Some(value) if value == "0" => Ok(false),
+        Some(value) if value == "1" => Ok(true),
+        _ => bail!("{name} 仅支持 0 或 1"),
     }
 }
 
@@ -100,6 +110,10 @@ impl StandardModel {
             layer_is_linear[i] = u8::from(is_lin);
         }
         let has_mtp = cfg.has_mtp && options.decode == DecodeMode::Mtp;
+        let nvfp4 = cfg.quant == QuantFormat::NvFp4;
+        let tune_lt = nvfp4 && experiment("NFLUX_NVFP4_LT_TUNE")?;
+        let fixed_greedy_mtp =
+            nvfp4 && has_mtp && cfg.num_experts == 0 && experiment("NFLUX_NVFP4_MTP_FIXED5")?;
         let rs = cfg.rope_scaling.clone().unwrap_or_default();
         let ffi_cfg = ffi::StdConfigFfi {
             hidden: cfg.hidden_size as i32,
@@ -126,6 +140,8 @@ impl StandardModel {
             lin_head_dim: cfg.linear_key_head_dim as i32,
             lin_conv_kernel: cfg.linear_conv_kernel_dim as i32,
             has_mtp: i32::from(has_mtp),
+            nvfp4_lt_tune: i32::from(tune_lt),
+            fixed_greedy_mtp: i32::from(fixed_greedy_mtp),
             quant_kind,
             quant_group,
             quant_sym,
@@ -158,6 +174,7 @@ impl StandardModel {
             options,
             vocab: cfg.vocab_size,
             has_mtp,
+            fixed_greedy_mtp,
             device,
         };
         if let Some(g) = &gguf {
@@ -248,6 +265,10 @@ impl StandardModel {
             max_buffer_bytes: gpu.max_buffer_bytes,
             allocated_bytes: unsafe { ffi::nf_allocated_bytes() },
         }
+    }
+
+    pub fn fixed_greedy_mtp_depth(&self) -> Option<usize> {
+        self.fixed_greedy_mtp.then_some(5)
     }
 
     pub fn draft_width(&self) -> usize {
