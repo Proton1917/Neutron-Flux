@@ -32,3 +32,5 @@ jobs:
           else
             echo "::notice::No Metal GPU on this runner. Only compilation and host tests ran."
           fi
+      - name: Check CLI backend capabilities
+        run: cargo +stable run --locked --bin nflux -- backends

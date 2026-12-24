@@ -11,7 +11,7 @@ use weights::Weights;
 use std::{
     env, fs,
     path::PathBuf,
-    time::{SystemTime, UNIX_EPOCH},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use anyhow::Result;
@@ -44,10 +44,16 @@ fn bytes(values: &[f32]) -> Vec<u8> {
 }
 
 fn temp_dir() -> Result<Fixture> {
-    let nonce = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-    let path = env::temp_dir().join(format!("nflux-qwen3-{}-{nonce}", std::process::id()));
-    fs::create_dir(&path)?;
-    Ok(Fixture(path))
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let nonce = NEXT.fetch_add(1, Ordering::Relaxed);
+        let path = env::temp_dir().join(format!("nflux-qwen3-{}-{nonce}", std::process::id()));
+        match fs::create_dir(&path) {
+            Ok(()) => return Ok(Fixture(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
 }
 
 // 同一组权重可在 BF16 和 G64 affine 4bit 中精确表示。
