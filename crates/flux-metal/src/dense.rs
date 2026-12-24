@@ -70,13 +70,14 @@ impl Matrix {
         } else {
             0
         };
-        if bulk > 0 && self.mpp_coefficients(tile).is_some() {
+        let mpp = if tile == 64 {
+            "affine4_mpp64"
+        } else {
+            "affine4_mpp32"
+        };
+        if bulk > 0 && self.mpp_coefficients(tile).is_some() && enc.has_pipeline(mpp) {
             enc.dispatch(
-                if tile == 64 {
-                    "affine4_mpp64"
-                } else {
-                    "affine4_mpp32"
-                },
+                mpp,
                 &[&self.weight, &affine.scale, &affine.bias, x, out],
                 &[self.outputs as u32, self.inputs as u32, bulk as u32],
                 [self.outputs / tile, bulk / tile, 1],

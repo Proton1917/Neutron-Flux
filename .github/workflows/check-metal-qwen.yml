@@ -7,8 +7,6 @@ permissions:
 jobs:
   check:
     runs-on: macos-26
-    env:
-      MACOSX_DEPLOYMENT_TARGET: '15.0'
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -54,4 +52,18 @@ jobs:
           exit "$result"
       - name: Check CLI backend capabilities
         if: ${{ !cancelled() }}
-        run: cargo +stable run --locked --bin nflux -- backends
+        run: |
+          cargo +stable run --locked --bin nflux -- backends
+          result=0
+          for m in Qwen3-0.6B-4bit Qwen3.5-0.8B-4bit Qwen2.5-0.5B-Instruct-8bit; do
+            echo "Generating on $m"
+            model="$RUNNER_TEMP/$m"
+            for f in tokenizer.json tokenizer_config.json; do
+              curl -fSsL --max-time 40 --retry 1 "https://huggingface.co/mlx-community/$m/resolve/main/$f" -o "$model/$f" || { result=1; continue 2; }
+            done
+            if ! grep -q '"chat_template"' "$model/tokenizer_config.json"; then
+              curl -fSsL --max-time 40 "https://huggingface.co/mlx-community/$m/resolve/main/chat_template.jinja" -o "$model/chat_template.jinja" || { result=1; continue; }
+            fi
+            target/debug/nflux run --model "$model" --context-length 512 --kv bf16 --decode plain --max-tokens 18 --temperature 0 --prompt 'What is the capital of France? Reply with one word.' --stats || result=1
+          done
+          exit "$result"

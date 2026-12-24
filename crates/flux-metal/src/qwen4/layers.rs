@@ -204,6 +204,8 @@ impl Mixer {
             if rows >= 512
                 && rows.is_multiple_of(32)
                 && let Some(coeff) = self.down.mpp_coefficients(32)
+                && enc.has_pipeline("hc_expand")
+                && enc.has_pipeline("hc_down")
             {
                 // 门值要在上投影才会用到，先借这块空间放低秩投影的 FP32 权重。
                 let size = self.down.inputs * self.down.outputs;
@@ -241,6 +243,7 @@ impl Mixer {
         let tap = tap.map_or(u32::MAX, |index| index as u32);
         if rows.is_multiple_of(64)
             && let Some(coeff) = self.up.mpp_coefficients(64)
+            && enc.has_pipeline("hc_affine_mix")
         {
             enc.dispatch(
                 "hc_affine_mix",

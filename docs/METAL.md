@@ -38,7 +38,7 @@ NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test s
 
 在 3 至 8 行的 4 位投影中，Gated DeltaNet 和注意力层先将输入的奇偶通道分开，计算每八个值的和。共用同一输入的投影也共用重排结果。高四位保留在原位置，对应输入预先除以 16。路由专家的门控和上投影在同一个循环内读取激活，直接对高四位使用原比例系数的 1/16。这种按位掩码的处理参考了 [Apple MLX 的 4 位解包](https://github.com/ml-explore/mlx/blob/30cf178bb981dfe50d6a24ac9def412f16c1bce2/mlx/backend/metal/kernels/quantized.h#L402-L408)。
 
-预填充时，线程组按块反量化，避免将整张展开的矩阵写回统一内存。macOS SDK 和部署目标均为 26 及以上时，适用的 4 位投影使用 Metal Performance Primitives 的协作张量。每次沿内维处理 32 个元素，使用原始 BF16 比例系数和偏置，以 FP32 累加。其余构建使用 Metal 3.2 的 SIMD 组矩阵乘法。构建时可以通过 `MACOSX_DEPLOYMENT_TARGET` 指定最低系统版本。
+预填充时，线程组按块反量化，避免将整张展开的矩阵写回统一内存。macOS SDK 和部署目标均为 26 及以上时，适用的 4 位投影使用 Metal Performance Primitives 的协作张量。每次沿内维处理 32 个元素，使用原始 BF16 比例系数和偏置，以 FP32 累加。驱动无法为某个协作张量内核创建计算管线时，对应投影回退到 Metal 3.2 的 SIMD 组矩阵乘法。其余构建直接使用 Metal 3.2。构建时可以通过 `MACOSX_DEPLOYMENT_TARGET` 指定最低系统版本。
 
 四路 Hyper-Connections 的上投影将四个分支的对应列放入同一个 64 × 64 块。在共享存储中计算门值并立刻加权混合，只写回结果和草稿所需的特征。对于至少 512 行且能按 32 行分块的输入，Metal 4 内核借用尚未写入的门值缓冲区，按批次展开一次低秩投影的 4 位权重，供所有行块读取。计算注入门时，长批次共用一次输入读取，短批次则在同一网格中完成低秩投影、SiLU 和注入门计算。
 

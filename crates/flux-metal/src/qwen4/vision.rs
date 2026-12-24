@@ -83,7 +83,7 @@ impl Layer<Buffer> {
         out_stride: usize,
         mode: u32,
     ) {
-        let (kernel, tile_n) = if cfg!(metal4) {
+        let (kernel, tile_n) = if cfg!(metal4) && enc.has_pipeline("vision_linear_mpp") {
             ("vision_linear_mpp", 64)
         } else {
             ("vision_linear", 32)
