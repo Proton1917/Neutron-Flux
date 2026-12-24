@@ -224,11 +224,7 @@ struct Work {
     v: Buffer,
     gate: Buffer,
     up: Buffer,
-    logits: Buffer,
-    top: Buffer,
-    winner: Buffer,
-    topk_tiles: Buffer,
-    topk_out: Buffer,
+    output: OutputWork,
 }
 
 impl Work {
@@ -243,12 +239,7 @@ impl Work {
             v: batch(c.kv_width())?,
             gate: batch(c.intermediate_size)?,
             up: batch(c.intermediate_size)?,
-            logits: gpu.alloc(c.vocab_size * 4)?,
-            top: gpu.alloc(c.vocab_size.div_ceil(2048) * 8)?,
-            winner: gpu.alloc(4)?,
-            topk_tiles: gpu
-                .alloc(c.vocab_size.div_ceil(TOPK_TILE) * TOPK_MAX * size_of::<TopEntry>())?,
-            topk_out: gpu.alloc(TOPK_MAX * size_of::<TopEntry>())?,
+            output: OutputWork::new(gpu, c.vocab_size)?,
         })
     }
 }
@@ -256,7 +247,7 @@ impl Work {
 #[derive(Clone, Default)]
 pub struct State {
     pub(crate) len: usize,
-    pages: Vec<Rc<Buffer>>,
+    pub(crate) pages: Vec<Rc<Buffer>>,
     table: Option<Buffer>,
 }
 
@@ -265,26 +256,27 @@ impl State {
         self.pages.len() * size_of::<u64>()
     }
 
-    fn prepare(&mut self, gpu: &Gpu, bytes: usize, n: usize) -> Result<&Buffer> {
+    pub(crate) fn prepare(&mut self, gpu: &Gpu, bytes: usize, n: usize) -> Result<&Buffer> {
         let used = self.len % PAGE;
-        let mut changed = false;
-        if used > 0 {
-            let last = self.pages.last_mut().unwrap();
-            if Rc::strong_count(last) > 1 {
+        let needed = (self.len + n).div_ceil(PAGE);
+        let copy_tail = used > 0 && Rc::strong_count(&self.pages[self.len / PAGE]) > 1;
+        if copy_tail || needed > self.pages.len() {
+            // Commit pages and addresses together so an allocation failure leaves
+            // the old table valid, including on a retry after a fork.
+            let mut pages = self.pages.clone();
+            if copy_tail {
+                let last = &mut pages[self.len / PAGE];
                 let page = gpu.alloc(bytes)?;
                 page.copy_from(last, used * (bytes / PAGE));
                 *last = Rc::new(page);
-                changed = true;
             }
-        }
-        while self.pages.len() < (self.len + n).div_ceil(PAGE) {
-            self.pages.push(Rc::new(gpu.alloc(bytes)?));
-            changed = true;
-        }
-        if changed {
-            let addresses: Vec<_> = self.pages.iter().map(|p| p.gpu_address()).collect();
+            while pages.len() < needed {
+                pages.push(Rc::new(gpu.alloc(bytes)?));
+            }
+            let addresses: Vec<_> = pages.iter().map(|p| p.gpu_address()).collect();
             let table = gpu.alloc(size_of_val(addresses.as_slice()))?;
             table.write(&addresses);
+            self.pages = pages;
             self.table = Some(table);
         }
         self.table.as_ref().context("注意力缺少 KV 页表")
@@ -356,7 +348,7 @@ impl Llama {
         );
         let w = &self.work;
         let pages = state.prepare(&self.gpu, self.page_bytes(), n)?.clone();
-        let mut enc = self.gpu.encoder()?;
+        let enc = self.gpu.encoder()?;
         w.ids.write(tokens);
         for (index, page) in state.pages.iter().enumerate() {
             enc.use_resource(page, index >= state.len / PAGE);
@@ -398,6 +390,44 @@ impl Llama {
             ];
             layer.encode(&enc, w, c, &pages, &p, n);
         }
+        if output != Output::None {
+            self.norm.apply(&enc, w, c, n);
+        }
+        let result = w
+            .output
+            .finish(&self.gpu, enc, &self.head, &w.x, n, output)?;
+        state.len += n;
+        Ok(result)
+    }
+}
+
+// Shared text projection and sampling for dense Llama and standard Qwen.
+pub(crate) struct OutputWork {
+    logits: Buffer,
+    top: Buffer,
+    winner: Buffer,
+    topk_tiles: Buffer,
+    topk_out: Buffer,
+}
+impl OutputWork {
+    pub(crate) fn new(gpu: &Gpu, vocab: usize) -> Result<Self> {
+        Ok(Self {
+            logits: gpu.alloc(vocab * 4)?,
+            top: gpu.alloc(vocab.div_ceil(2048) * 8)?,
+            winner: gpu.alloc(4)?,
+            topk_tiles: gpu.alloc(vocab.div_ceil(TOPK_TILE) * TOPK_MAX * size_of::<TopEntry>())?,
+            topk_out: gpu.alloc(TOPK_MAX * size_of::<TopEntry>())?,
+        })
+    }
+    pub(crate) fn finish<'a>(
+        &self,
+        gpu: &'a Gpu,
+        mut enc: Encoder<'a>,
+        head: &Matrix,
+        x: &Buffer,
+        n: usize,
+        output: Output,
+    ) -> Result<Forward> {
         let mut result = Forward {
             logits: Vec::new(),
             ranked: Vec::new(),
@@ -406,31 +436,29 @@ impl Llama {
         };
         if let Output::TopK { k, .. } = output {
             ensure!(
-                (1..=TOPK_MAX).contains(&k) && c.vocab_size.div_ceil(TOPK_TILE) <= 1024,
+                (1..=TOPK_MAX).contains(&k) && head.outputs.div_ceil(TOPK_TILE) <= 1024,
                 "GPU Top-K 超出支持范围"
             );
         }
         if output != Output::None {
-            self.norm.apply(&enc, w, c, n);
             let start = if matches!(output, Output::Last | Output::TopK { .. }) {
                 n - 1
             } else {
                 0
             };
             for row in start..n {
-                self.head
-                    .encode(&enc, &w.x.slice(row * c.hidden_size * 4), &w.logits, 1);
+                head.encode(&enc, &x.slice(row * head.inputs * 4), &self.logits, 1);
                 match output {
                     Output::Greedy(mask) => {
-                        enc.greedy(&w.logits, &w.top, &w.winner, 1, c.vocab_size, mask);
+                        enc.greedy(&self.logits, &self.top, &self.winner, 1, head.outputs, mask);
                     }
                     Output::TopK { k, mask } => {
                         enc.top_k(
-                            &w.logits,
-                            &w.topk_tiles,
-                            &w.topk_out,
+                            &self.logits,
+                            &self.topk_tiles,
+                            &self.topk_out,
                             1,
-                            c.vocab_size,
+                            head.outputs,
                             k,
                             mask,
                         );
@@ -440,12 +468,12 @@ impl Llama {
                 result.gpu_seconds += enc.finish()?;
                 match output {
                     Output::Greedy(_) => {
-                        let id = w.winner.read::<u32>(1)[0];
+                        let id = self.winner.read::<u32>(1)[0];
                         ensure!(id != u32::MAX, "输出层缺少有效候选");
                         result.greedy.push(id);
                     }
                     Output::TopK { k, .. } => {
-                        let row: Vec<_> = w
+                        let row: Vec<_> = self
                             .topk_out
                             .read::<TopEntry>(k)
                             .into_iter()
@@ -461,18 +489,17 @@ impl Llama {
                         result.ranked.push(row);
                     }
                     Output::None | Output::Last | Output::All => {
-                        result.logits.push(w.logits.read(c.vocab_size));
+                        result.logits.push(self.logits.read(head.outputs));
                     }
                 }
                 if row + 1 == n {
                     break;
                 }
-                enc = self.gpu.encoder()?;
+                enc = gpu.encoder()?;
             }
         } else {
             result.gpu_seconds = enc.finish()?;
         }
-        state.len += n;
         Ok(result)
     }
 }

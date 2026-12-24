@@ -128,9 +128,12 @@ print(answer.output_text)
 | --- | --- | --- | --- |
 | macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
 | macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| macOS · Metal | `Qwen2`, `Qwen3`, `Qwen3Moe`, `Qwen35` | `bf16` | `plain` |
 | Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
 | Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+[Metal 通用 Qwen 文本路径](docs/METAL.md#通用-qwen-文本推理)处于实验阶段，支持 BF16 和 MLX 仿射 4/8 位 Safetensors，覆盖 Qwen2.5、Qwen3.5 稠密及 MoE 等模型，待 Apple GPU 实测。
 
 `Qwen35` 对应 `qwen3_5` 系列模型类型。Linux 上这个系列可选 `--kv fp8`，Qwen4 MoE 则使用 `--kv bf16`。`--decode auto` 在加载时根据后端能力、检查点和草稿配置选择解码路径。
 

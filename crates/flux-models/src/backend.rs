@@ -69,6 +69,16 @@ pub const METAL: BackendProfile = BackendProfile {
             kv_formats: &[KvFormat::Bf16, KvFormat::Int8],
             decoders: &[DecodeMode::Plain],
         },
+        ModelSupport {
+            architectures: &[
+                Architecture::Qwen2,
+                Architecture::Qwen3,
+                Architecture::Qwen3Moe,
+                Architecture::Qwen35,
+            ],
+            kv_formats: &[KvFormat::Bf16],
+            decoders: &[DecodeMode::Plain],
+        },
     ],
 };
 
@@ -211,8 +221,14 @@ impl BackendCapabilities {
 
     pub const fn supports_architecture(&self, arch: Architecture) -> bool {
         match self.kind {
-            BackendKind::Metal => matches!(arch, Architecture::Qwen4Moe | Architecture::Llama),
-            BackendKind::Cuda => true,
+            BackendKind::Metal | BackendKind::Cuda => match arch {
+                Architecture::Qwen4Moe
+                | Architecture::Llama
+                | Architecture::Qwen2
+                | Architecture::Qwen3
+                | Architecture::Qwen3Moe
+                | Architecture::Qwen35 => true,
+            },
             BackendKind::Ascend => false,
         }
     }

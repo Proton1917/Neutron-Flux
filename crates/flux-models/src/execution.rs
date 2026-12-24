@@ -232,7 +232,7 @@ mod tests {
             (&METAL, Architecture::Llama, KvFormat::Int8, true),
             (&METAL, Architecture::Llama, KvFormat::Fp8, false),
             (&METAL, Architecture::Qwen4Moe, KvFormat::Fp8, false),
-            (&METAL, Architecture::Qwen35, KvFormat::Bf16, false),
+            (&METAL, Architecture::Qwen35, KvFormat::Bf16, true),
         ] {
             let result =
                 Options { kv, ..options() }.resolve_for(Path::new("."), &info(arch), backend);
@@ -242,6 +242,33 @@ mod tests {
                 "{} {arch:?} {kv:?}",
                 backend.name
             );
+        }
+    }
+
+    #[test]
+    fn metal_standard_only_admits_plain_bf16() {
+        for arch in [
+            Architecture::Qwen2,
+            Architecture::Qwen3,
+            Architecture::Qwen3Moe,
+            Architecture::Qwen35,
+        ] {
+            let model = info(arch);
+            let resolve = |o: Options| o.resolve_for(Path::new("."), &model, &METAL);
+            assert!(BackendCapabilities::for_metal().supports_architecture(arch));
+            assert_eq!(resolve(options()).unwrap().decode, DecodeMode::Plain);
+            for kv in [KvFormat::Int8, KvFormat::Fp8] {
+                assert!(resolve(Options { kv, ..options() }).is_err());
+            }
+            for decode in [DecodeMode::Mtp, DecodeMode::Dflash2] {
+                assert!(
+                    resolve(Options {
+                        decode,
+                        ..options()
+                    })
+                    .is_err()
+                );
+            }
         }
     }
 

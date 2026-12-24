@@ -128,9 +128,12 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 | --- | --- | --- | --- |
 | macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
 | macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| macOS · Metal | `Qwen2`, `Qwen3`, `Qwen3Moe`, `Qwen35` | `bf16` | `plain` |
 | Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
 | Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+The [experimental Metal Qwen path](docs/METAL.md#通用-qwen-文本推理) accepts BF16 and MLX affine 4/8-bit Safetensors for text generation, including Qwen2.5 and dense or MoE Qwen3.5. Apple GPU validation is pending.
 
 `Qwen35` covers the `qwen3_5` family of model types. On Linux, `--kv fp8` is available for this family. Qwen4 MoE requires `--kv bf16`. At load time, `--decode auto` selects a path using the backend profile, checkpoint and draft settings.
 

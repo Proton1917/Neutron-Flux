@@ -38,6 +38,11 @@ impl MemoryPolicy for Model {
     }
 
     #[cfg(target_os = "macos")]
+    fn session_base_bytes(&self) -> Option<usize> {
+        Model::session_base_bytes(self)
+    }
+
+    #[cfg(target_os = "macos")]
     const MANAGES_RESIDENCY: bool = true;
 
     #[cfg(target_os = "macos")]

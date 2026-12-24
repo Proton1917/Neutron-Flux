@@ -4,7 +4,33 @@ Apple Silicon 使用统一内存。单个分片的映射和缓冲区分别管理
 
 macOS 构建的 `nflux backends` 报告 `metal`。[Qwen4 MoE](QWEN4.md) 可用普通解码、原生 MTP 和外部 DFlash2，PLE 默认用 `direct`，也可选 `mmap`。[稠密 Llama](LLAMA.md) 使用普通解码。两者均支持 BF16 和 INT8 KV。
 
-共享运行时可交错推进多个活跃任务。Metal 的 `max_batch()` 为 1，每次解码调用处理一个会话。单个会话仍可在一轮中验证多个候选。权重驻留和前缀快照受[内存预算](MEMORY.md)约束。以下介绍 Qwen4 的计算路径。
+共享运行时可交错推进多个活跃任务。Metal 的 `max_batch()` 为 1，每次解码调用处理一个会话。单个会话仍可在一轮中验证多个候选。权重驻留和前缀快照受[内存预算](MEMORY.md)约束。
+
+## 通用 Qwen 文本推理
+
+实验路径按配置识别 Qwen2（含 Qwen2.5）、Qwen3、Qwen3 MoE、Qwen3.5 稠密和 MoE。使用 BF16 KV 和普通解码，`--decode auto` 会选择 `plain`。模型目录应包含配置、分词器及 BF16 或 MLX 仿射 4/8 位 Safetensors。量化投影支持 32、64、128 分组，加载器按投影检查尺度、偏置与打包维度。推理由原生 Metal 执行。
+
+```sh
+cargo build --release --locked
+export MODEL="/path/to/Qwen3-0.6B-4bit"
+target/release/nflux backends
+target/release/nflux inspect --model "$MODEL"
+target/release/nflux run --backend metal --model "$MODEL" --kv bf16 --decode plain \
+  --prompt '用一句话解释什么是潮汐。' --stats
+```
+
+全注意力使用每页 128 个位置的缓存，预填充每块最多 128 个位置。Qwen3.5 的线性注意力使用 4 个卷积系数和 128 维键、值头。HF 与 MLX 导出的卷积轴顺序不同，加载器据此选择归一化权重是否加一。MoE 支持最多 256 个路由专家，每个 token 最多选 16 个，另可使用门控共享专家。当前范围为使用 SiLU、默认 RoPE 和全窗口注意力的文本模型。图片、MTP、DFlash2 与 INT8 KV 仍按各自专用路径的能力表选择。
+
+在 Apple Silicon 上运行下列测试。第一条检查配置和权重布局，第二、三条用合成数据检查注意力、路由、递归状态与整模 logits，最后一条对本地模型比较跨页分叉后分块和逐 token 解码的结果。合成测试无需下载模型。
+
+```sh
+cargo test --release --locked -p flux-metal --test standard
+cargo test --release --locked -p flux-metal --lib 'standard::' -- --ignored --test-threads=1
+cargo test --release --locked -p flux-metal --test standard qwen3_bf16_and_mlx_logits_across_page_fork -- --ignored --test-threads=1
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test standard standard_real_weights_prefill_and_fork -- --ignored --test-threads=1
+```
+
+以下各节介绍 Qwen4 的专用计算路径。
 
 ## 投影和专家
 
