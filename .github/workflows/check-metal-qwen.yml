@@ -1,0 +1,34 @@
+name: Check Qwen Metal on macOS
+on:
+  push:
+    branches: [feat/metal-standard-qwen]
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Compile Metal shader sources
+        run: |
+          set -eu
+          xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+          for f in crates/flux-metal/shaders/standard*.metal crates/flux-metal/shaders/affine.metal; do
+            xcrun -sdk macosx metal -std=metal3.2 -O3 -c "$f" -o "$RUNNER_TEMP/$(basename "$f").air"
+          done
+      - name: Build the Metal library and test checkpoint loading
+        run: |
+          rustup update stable --no-self-update
+          cargo +stable test -p flux-metal --locked --test standard
+          cargo +stable test -p flux-metal --locked --lib --no-run
+      - name: Compare synthetic outputs on GPU if available
+        run: |
+          if swift -e 'import Metal; print(MTLCreateSystemDefaultDevice() != nil)' | grep -q true; then
+            cargo +stable test --locked -p flux-metal --lib 'standard::' -- --ignored --test-threads=1
+            cargo +stable test --locked -p flux-metal --test standard qwen3_bf16_and_mlx_logits_across_page_fork -- --ignored --test-threads=1
+          else
+            echo "::notice::No Metal GPU on this runner. Only compilation and host tests ran."
+          fi
