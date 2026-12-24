@@ -34,11 +34,13 @@ NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test s
 
 在 macOS 26 arm64 的 Apple Paravirtual device 上，测试以 debug 配置运行，使用 BF16 KV 和普通解码。合成测试核对了 64、128、256 维头的分页注意力，Gated DeltaNet 的卷积和递归状态，带共享专家的混合 4/8 位路由，以及 BF16 和 4 位小型 Qwen3 与 CPU 参考 logits 的一致性。
 
-[Metal 3.2 验证](https://github.com/Proton1917/Neutron-Flux/actions/runs/51632713854)和默认构建均对下列 MLX 权重执行了分叉测试。空会话预填充 127 个固定 token，再从同一状态分叉。一支整块追加 4 个 token，另一支逐个追加相同的 token。每个位置的完整词表 logits 相对 L2 误差均小于 1%。该指标比较同一模型的两种执行顺序。
+[Metal 3.2 验证](https://github.com/Proton1917/Neutron-Flux/actions/runs/51632713854)和[默认构建](https://github.com/Proton1917/Neutron-Flux/actions/runs/51634828035)均对下列 MLX 权重执行了分叉测试。空会话预填充 127 个固定 token，再从同一状态分叉。一支整块追加 4 个 token，另一支逐个追加相同的 token。每个位置的完整词表 logits 相对 L2 误差均小于 1%。该指标比较同一模型的两种执行顺序。
 
 - [Qwen2.5-0.5B-Instruct-8bit](https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-8bit)
 - [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit)
 - [Qwen3.5-0.8B-4bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit)
+
+默认构建另用 `nflux inspect` 和 `nflux run` 检查三套原版聊天模板。上下文上限 512，温度 0，输出上限 18 个 token。每次从空缓存开始，输入 `What is the capital of France? Reply with one word.`。按上述模型顺序，分词后分别为 41、24、24 个输入 token。三次均只输出 `Paris`，各 1 个 token。
 
 完整 MoE 检查点和实体 Mac 的速度需要分别测量。
 
