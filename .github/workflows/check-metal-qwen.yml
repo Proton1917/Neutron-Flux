@@ -7,6 +7,8 @@ permissions:
 jobs:
   check:
     runs-on: macos-26
+    env:
+      CARGO_PROFILE_DEV_DEBUG: '0'
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -65,6 +67,8 @@ jobs:
               curl -fSsL --max-time 40 "https://huggingface.co/mlx-community/$m/resolve/main/chat_template.jinja" -o "$model/chat_template.jinja" || { result=1; continue; }
             fi
             target/debug/nflux inspect --model "$model" > "$RUNNER_TEMP/$m-info.json" || result=1
-            target/debug/nflux run --model "$model" --context-length 512 --kv bf16 --decode plain --max-tokens 18 --temperature 0 --prompt 'What is the capital of France? Reply with one word.' --stats || result=1
+            answer=$(target/debug/nflux run --model "$model" --context-length 512 --kv bf16 --decode plain --max-tokens 18 --temperature 0 --prompt 'What is the capital of France? Reply with one word.' --stats) || result=1
+            echo "Answer from $m is [$answer]"
+            if [ "$answer" != "Paris" ]; then result=1; fi
           done
           exit "$result"

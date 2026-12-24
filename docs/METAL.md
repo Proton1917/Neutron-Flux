@@ -30,6 +30,18 @@ cargo test --release --locked -p flux-metal --test standard qwen3_bf16_and_mlx_l
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test standard standard_real_weights_prefill_and_fork -- --ignored --test-threads=1
 ```
 
+### 数值验证
+
+在 macOS 26 arm64 的 Apple Paravirtual device 上，测试以 debug 配置运行，使用 BF16 KV 和普通解码。合成测试核对了 64、128、256 维头的分页注意力，Gated DeltaNet 的卷积和递归状态，带共享专家的混合 4/8 位路由，以及 BF16 和 4 位小型 Qwen3 与 CPU 参考 logits 的一致性。
+
+[Metal 3.2 验证](https://github.com/Proton1917/Neutron-Flux/actions/runs/51632713854)和默认构建均对下列 MLX 权重执行了分叉测试。空会话预填充 127 个固定 token，再从同一状态分叉。一支整块追加 4 个 token，另一支逐个追加相同的 token。每个位置的完整词表 logits 相对 L2 误差均小于 1%。该指标比较同一模型的两种执行顺序。
+
+- [Qwen2.5-0.5B-Instruct-8bit](https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-8bit)
+- [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit)
+- [Qwen3.5-0.8B-4bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit)
+
+完整 MoE 检查点和实体 Mac 的速度需要分别测量。
+
 以下各节介绍 Qwen4 的专用计算路径。
 
 ## 投影和专家
