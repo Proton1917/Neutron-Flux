@@ -44,6 +44,33 @@ fn strip_generation_tags(src: &str) -> String {
     out
 }
 
+fn chat_environment(template: String) -> Result<Environment<'static>> {
+    let mut chat = Environment::new();
+    chat.set_trim_blocks(true);
+    chat.set_lstrip_blocks(true);
+    // Qwen templates call str.startswith, str.endswith and str.strip in Jinja.
+    chat.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
+    chat.add_template_owned("chat", template)?;
+    Ok(chat)
+}
+
+#[test]
+fn qwen_chat_template_string_methods() -> Result<()> {
+    let env = chat_environment(
+        r#"{% for msg in messages %}{% if not (msg.content.startswith('<tool_response>') and msg.content.endswith('</tool_response>')) %}{{ msg.content.split('</think>')[-1].strip() }}{% endif %}{% endfor %}"#.into(),
+    )?;
+    let messages = json!([
+        {"content":"<tool_response>ignored</tool_response>"},
+        {"content":"<think>reasoning</think>  你好  "}
+    ]);
+    assert_eq!(
+        env.get_template("chat")?
+            .render(context!(messages => messages))?,
+        "你好"
+    );
+    Ok(())
+}
+
 impl Template {
     fn open(root: &Path, info: &ModelInfo) -> Result<Self> {
         if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
@@ -56,10 +83,7 @@ impl Template {
                 .context("需要 tokenizer_config.json 中的 chat_template 或 chat_template.jinja")?,
         };
         let template = strip_generation_tags(&template);
-        let mut chat = Environment::new();
-        chat.set_trim_blocks(true);
-        chat.set_lstrip_blocks(true);
-        chat.add_template_owned("chat", template)?;
+        let chat = chat_environment(template)?;
         let mut encoder = HuggingFace::from_file(root.join("tokenizer.json"))
             .map_err(anyhow::Error::from_boxed)?;
         encoder.with_padding(None);
@@ -133,10 +157,7 @@ impl Template {
         };
         let default_template = "{% for m in messages %}<|im_start|>{{ m.role }}\n{{ m.content }}<|im_end|>\n{% endfor %}{% if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
         let template = strip_generation_tags(gguf.chat_template().unwrap_or(default_template));
-        let mut chat = Environment::new();
-        chat.set_trim_blocks(true);
-        chat.set_lstrip_blocks(true);
-        chat.add_template_owned("chat", template)?;
+        let chat = chat_environment(template)?;
         let eos = gguf.eos_token_id();
         Ok(Self {
             encoder,
