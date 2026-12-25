@@ -14,6 +14,8 @@
 
 `run`、`serve` 和 `bench` 从 `flux_runtime::backend::BACKEND` 读取命令行可选值。加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
+Metal 的 [Standard 文本路径](METAL.md#通用-qwen-文本推理)与 CUDA 共用 `flux_models::standard::Checkpoint`。设备端按层选择全注意力或 Gated DeltaNet，再执行稠密前馈或路由专家。全注意力复用 Llama 的 BF16 分页缓存与写时复制，递归层单独保存卷积历史和 FP32 状态。运行时估算活跃会话数时计入这部分固定开销。分叉只复制递归状态和页表引用，首次追加时复制仍由多个分支共享的尾页。
+
 ## 接入新的计算后端
 
 `Runtime` 保留统一的请求队列和 `Engine` 接口。内置路径 `Runtime::load` 调用 `Runtime::load_with::<flux_runtime::backend::Model>`。工作线程内部的 `Worker<B>`、前缀缓存、批处理和解码循环按具体后端类型编译。模型和会话在工作线程内创建与销毁，因此可以持有仅在该线程有效的设备句柄。每个后端可以自行融合算子、重放计算图或管理显存。

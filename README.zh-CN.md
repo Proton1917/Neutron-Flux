@@ -47,6 +47,7 @@ nflux backends
 | --- | --- | --- |
 | [Qwen4 MoE](docs/QWEN4.md) · CUDA | [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai) MLX 4bit | 普通解码、原生 MTP、BF16 KV、图文输入 |
 | [Qwen4 MoE](docs/QWEN4.md) · Metal | AutoRound W4A16 和 MLX 4bit | 普通解码、MTP、DFlash2 和自动选择验证长度 |
+| [Qwen 文本](docs/METAL.md#通用-qwen-文本推理) · Metal | Qwen2.5-0.5B-Instruct-8bit、Qwen3-0.6B-4bit、Qwen3.5-0.8B-4bit | Apple 虚拟化 GPU 上验证了普通解码、BF16 KV 和前缀复用 |
 | [稠密 Llama](docs/LLAMA.md) · Metal | SmolLM2 135M Instruct，MLX 8bit | 普通解码、文本对话、前缀复用 |
 
 ```sh
@@ -128,9 +129,12 @@ print(answer.output_text)
 | --- | --- | --- | --- |
 | macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
 | macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| macOS · Metal | `Qwen2`, `Qwen3`, `Qwen3Moe`, `Qwen35` | `bf16` | `plain` |
 | Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
 | Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+[Metal 通用 Qwen 文本路径](docs/METAL.md#通用-qwen-文本推理)处于实验阶段，支持 BF16 和 MLX 仿射 4/8 位 Safetensors，覆盖 Qwen2.5、Qwen3.5 稠密及 MoE 等模型。MoE 算子已通过合成数据 GPU 对照，完整 MoE 权重待设备验证。
 
 `Qwen35` 对应 `qwen3_5` 系列模型类型。Linux 上这个系列可选 `--kv fp8`，Qwen4 MoE 则使用 `--kv bf16`。`--decode auto` 在加载时根据后端能力、检查点和草稿配置选择解码路径。
 

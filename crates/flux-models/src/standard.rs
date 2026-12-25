@@ -132,6 +132,7 @@ impl Config {
         };
         let hidden_size = get_usize("hidden_size")?;
         let num_attention_heads = get_usize("num_attention_heads")?;
+        ensure!(num_attention_heads > 0, "num_attention_heads 须为正数");
         let num_key_value_heads = text["num_key_value_heads"]
             .as_u64()
             .map_or(num_attention_heads, |v| v as usize);
@@ -139,6 +140,10 @@ impl Config {
             .as_u64()
             .map_or(hidden_size / num_attention_heads, |v| v as usize);
         let num_hidden_layers = get_usize("num_hidden_layers")?;
+        ensure!(
+            (1..=128).contains(&num_hidden_layers),
+            "Standard 层数超出执行范围"
+        );
         let intermediate_size = text["intermediate_size"].as_u64().unwrap_or(0) as usize;
         let vocab_size = get_usize("vocab_size")?;
         let max_position_embeddings = text["max_position_embeddings"]
@@ -413,6 +418,17 @@ fn parse_quantization(raw: &Value, text: &Value) -> QuantFormat {
     QuantFormat::Dense
 }
 
+// HF nests the text backbone inside model; MLX-VLM wraps both backbone and head.
+fn canonical_key(key: &str) -> String {
+    if let Some(rest) = key.strip_prefix("model.language_model.") {
+        format!("model.{rest}")
+    } else {
+        key.strip_prefix("language_model.")
+            .unwrap_or(key)
+            .to_owned()
+    }
+}
+
 pub struct Tensor {
     pub dtype: Dtype,
     pub shape: Vec<usize>,
@@ -489,10 +505,7 @@ impl Checkpoint {
                 {
                     ensure!(mapped == name, "{raw_key} 与权重索引不一致");
                 }
-                let key = raw_key
-                    .strip_prefix("model.language_model.")
-                    .map(|rest| format!("model.{rest}"))
-                    .unwrap_or(raw_key);
+                let key = canonical_key(&raw_key);
                 if desc.dtype == Dtype::F8_E4M3 {
                     has_fp8_tensor = true;
                 }

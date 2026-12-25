@@ -47,6 +47,7 @@ Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuratio
 | --- | --- | --- |
 | [Qwen4 MoE](docs/QWEN4.md) · CUDA | [Qwen4-35B-A3B-Unbound by nokeep](https://nokeep.ai), MLX 4-bit | Plain and native MTP, BF16 KV, text and images |
 | [Qwen4 MoE](docs/QWEN4.md) · Metal | AutoRound W4A16 and MLX 4-bit | Plain, MTP, DFlash2 and automatic depth selection |
+| [Qwen text](docs/METAL.md#通用-qwen-文本推理) · Metal | Qwen2.5-0.5B-Instruct-8bit, Qwen3-0.6B-4bit, Qwen3.5-0.8B-4bit | Plain decoding, BF16 KV and prefix reuse on a virtualized Apple GPU |
 | [Dense Llama](docs/LLAMA.md) · Metal | SmolLM2 135M Instruct, MLX 8-bit | Plain text generation, chat and prefix reuse |
 
 ```sh
@@ -128,9 +129,12 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 | --- | --- | --- | --- |
 | macOS · [Metal](docs/METAL.md) | `Qwen4Moe` | `bf16`, `int8` | `plain`, `mtp`, `dflash2` |
 | macOS · Metal | `Llama` | `bf16`, `int8` | `plain` |
+| macOS · Metal | `Qwen2`, `Qwen3`, `Qwen3Moe`, `Qwen35` | `bf16` | `plain` |
 | Linux · [CUDA](docs/CUDA.md) | `Qwen4Moe` | `bf16` | `plain`, `mtp` |
 | Linux · CUDA | `Qwen35` | `bf16`, `fp8` | `plain`, `mtp` |
 | Linux · CUDA | `Llama`, `Qwen2`, `Qwen3`, `Qwen3Moe` | `bf16`, `fp8` | `plain` |
+
+The [experimental Metal Qwen path](docs/METAL.md#通用-qwen-文本推理) accepts BF16 and MLX affine 4/8-bit Safetensors for text generation, including Qwen2.5 and dense or MoE Qwen3.5. The MoE kernels have synthetic GPU coverage. Full-size MoE checkpoints still need device validation.
 
 `Qwen35` covers the `qwen3_5` family of model types. On Linux, `--kv fp8` is available for this family. Qwen4 MoE requires `--kv bf16`. At load time, `--decode auto` selects a path using the backend profile, checkpoint and draft settings.
 

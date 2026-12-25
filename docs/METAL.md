@@ -4,7 +4,47 @@ Apple Silicon 使用统一内存。单个分片的映射和缓冲区分别管理
 
 macOS 构建的 `nflux backends` 报告 `metal`。[Qwen4 MoE](QWEN4.md) 可用普通解码、原生 MTP 和外部 DFlash2，PLE 默认用 `direct`，也可选 `mmap`。[稠密 Llama](LLAMA.md) 使用普通解码。两者均支持 BF16 和 INT8 KV。
 
-共享运行时可交错推进多个活跃任务。Metal 的 `max_batch()` 为 1，每次解码调用处理一个会话。单个会话仍可在一轮中验证多个候选。权重驻留和前缀快照受[内存预算](MEMORY.md)约束。以下介绍 Qwen4 的计算路径。
+共享运行时可交错推进多个活跃任务。Metal 的 `max_batch()` 为 1，每次解码调用处理一个会话。单个会话仍可在一轮中验证多个候选。权重驻留和前缀快照受[内存预算](MEMORY.md)约束。
+
+## 通用 Qwen 文本推理
+
+实验路径按配置识别 Qwen2（含 Qwen2.5）、Qwen3、Qwen3 MoE、Qwen3.5 稠密和 MoE。使用 BF16 KV 和普通解码，`--decode auto` 会选择 `plain`。模型目录应包含配置、分词器及 BF16 或 MLX 仿射 4/8 位 Safetensors。量化投影支持 32、64、128 分组，加载器按投影检查尺度、偏置与打包维度。推理由原生 Metal 执行。
+
+```sh
+cargo build --release --locked
+export MODEL="/path/to/Qwen3-0.6B-4bit"
+target/release/nflux backends
+target/release/nflux inspect --model "$MODEL"
+target/release/nflux run --backend metal --model "$MODEL" --kv bf16 --decode plain \
+  --prompt '用一句话解释什么是潮汐。' --stats
+```
+
+全注意力使用每页 128 个位置的缓存，预填充每块最多 128 个位置。Qwen3.5 的线性注意力使用 4 个卷积系数和 128 维键、值头。HF 与 MLX 导出的卷积轴顺序不同，加载器据此选择归一化权重是否加一。MoE 支持最多 256 个路由专家，每个 token 最多选 16 个，另可使用门控共享专家。当前范围为使用 SiLU、默认 RoPE 和全窗口注意力的文本模型。图片、MTP、DFlash2 与 INT8 KV 仍按各自专用路径的能力表选择。
+
+在 Apple Silicon 上运行下列测试。第一条检查配置和权重布局，第二、三条用合成数据检查注意力、路由、递归状态与整模 logits，最后一条对本地模型比较跨页分叉后分块和逐 token 解码的结果。合成测试无需下载模型。
+
+```sh
+cargo test --release --locked -p flux-metal --test standard
+cargo test --release --locked -p flux-metal --lib 'standard::' -- --ignored --test-threads=1
+cargo test --release --locked -p flux-metal --test standard qwen3_bf16_and_mlx_logits_across_page_fork -- --ignored --test-threads=1
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test standard standard_real_weights_prefill_and_fork -- --ignored --test-threads=1
+```
+
+### 数值验证
+
+在 macOS 26 arm64 的 Apple Paravirtual device 上，测试以 debug 配置运行，使用 BF16 KV 和普通解码。合成测试核对了 64、128、256 维头的分页注意力，Gated DeltaNet 的卷积和递归状态，带共享专家的混合 4/8 位路由，以及 BF16 和 4 位小型 Qwen3 与 CPU 参考 logits 的一致性。
+
+[Metal 3.2 验证](https://github.com/Proton1917/Neutron-Flux/actions/runs/51632713854)和[默认构建](https://github.com/Proton1917/Neutron-Flux/actions/runs/51634828035)均对下列 MLX 权重执行了分叉测试。空会话预填充 127 个固定 token，再从同一状态分叉。一支整块追加 4 个 token，另一支逐个追加相同的 token。每个位置的完整词表 logits 相对 L2 误差均小于 1%。该指标比较同一模型的两种执行顺序。
+
+- [Qwen2.5-0.5B-Instruct-8bit](https://huggingface.co/mlx-community/Qwen2.5-0.5B-Instruct-8bit)
+- [Qwen3-0.6B-4bit](https://huggingface.co/mlx-community/Qwen3-0.6B-4bit)
+- [Qwen3.5-0.8B-4bit](https://huggingface.co/mlx-community/Qwen3.5-0.8B-4bit)
+
+默认构建另用 `nflux inspect` 和 `nflux run` 检查三套原版聊天模板。上下文上限 512，温度 0，输出上限 18 个 token。每次从空缓存开始，输入 `What is the capital of France? Reply with one word.`。按上述模型顺序，分词后分别为 41、24、24 个输入 token。三次均只输出 `Paris`，各 1 个 token。
+
+完整 MoE 检查点和实体 Mac 的速度需要分别测量。
+
+以下各节介绍 Qwen4 的专用计算路径。
 
 ## 投影和专家
 
@@ -12,7 +52,7 @@ macOS 构建的 `nflux backends` 报告 `metal`。[Qwen4 MoE](QWEN4.md) 可用�
 
 在 3 至 8 行的 4 位投影中，Gated DeltaNet 和注意力层先将输入的奇偶通道分开，计算每八个值的和。共用同一输入的投影也共用重排结果。高四位保留在原位置，对应输入预先除以 16。路由专家的门控和上投影在同一个循环内读取激活，直接对高四位使用原比例系数的 1/16。这种按位掩码的处理参考了 [Apple MLX 的 4 位解包](https://github.com/ml-explore/mlx/blob/30cf178bb981dfe50d6a24ac9def412f16c1bce2/mlx/backend/metal/kernels/quantized.h#L402-L408)。
 
-预填充时，线程组按块反量化，避免将整张展开的矩阵写回统一内存。macOS SDK 和部署目标均为 26 及以上时，适用的 4 位投影使用 Metal Performance Primitives 的协作张量。每次沿内维处理 32 个元素，使用原始 BF16 比例系数和偏置，以 FP32 累加。其余构建使用 Metal 3.2 的 SIMD 组矩阵乘法。构建时可以通过 `MACOSX_DEPLOYMENT_TARGET` 指定最低系统版本。
+预填充时，线程组按块反量化，避免将整张展开的矩阵写回统一内存。macOS SDK 和部署目标均为 26 及以上时，适用的 4 位投影使用 Metal Performance Primitives 的协作张量。每次沿内维处理 32 个元素，使用原始 BF16 比例系数和偏置，以 FP32 累加。驱动无法为某个协作张量内核创建计算管线时，对应投影回退到 Metal 3.2 的 SIMD 组矩阵乘法。其余构建直接使用 Metal 3.2。构建时可以通过 `MACOSX_DEPLOYMENT_TARGET` 指定最低系统版本。
 
 四路 Hyper-Connections 的上投影将四个分支的对应列放入同一个 64 × 64 块。在共享存储中计算门值并立刻加权混合，只写回结果和草稿所需的特征。对于至少 512 行且能按 32 行分块的输入，Metal 4 内核借用尚未写入的门值缓冲区，按批次展开一次低秩投影的 4 位权重，供所有行块读取。计算注入门时，长批次共用一次输入读取，短批次则在同一网格中完成低秩投影、SiLU 和注入门计算。
 

@@ -70,13 +70,14 @@ impl Matrix {
         } else {
             0
         };
-        if bulk > 0 && self.mpp_coefficients(tile).is_some() {
+        let mpp = if tile == 64 {
+            "affine4_mpp64"
+        } else {
+            "affine4_mpp32"
+        };
+        if bulk > 0 && self.mpp_coefficients(tile).is_some() && enc.has_pipeline(mpp) {
             enc.dispatch(
-                if tile == 64 {
-                    "affine4_mpp64"
-                } else {
-                    "affine4_mpp32"
-                },
+                mpp,
                 &[&self.weight, &affine.scale, &affine.bias, x, out],
                 &[self.outputs as u32, self.inputs as u32, bulk as u32],
                 [self.outputs / tile, bulk / tile, 1],
@@ -123,7 +124,13 @@ impl Matrix {
                 ("affine4_injection", self.outputs)
             };
             enc.dispatch(kernel, &buffers, &params, [groups, rows, 1], 256);
-        } else if grouped_bf16 && !wide && rows <= 8 && self.outputs <= 256 && self.inputs >= 1024 {
+        } else if grouped_bf16
+            && !wide
+            && rows <= 8
+            && self.outputs <= 256
+            && self.outputs.is_multiple_of(2)
+            && self.inputs >= 1024
+        {
             let width = rows.min(4);
             let kernels = [
                 "affine4_one_split",
@@ -276,7 +283,7 @@ impl Encoder<'_> {
         debug_assert!(weight.len() >= inputs * outputs * 2);
         debug_assert!(x.len() >= rows * inputs * 4);
         debug_assert!(out.len() >= rows * outputs * 4);
-        debug_assert!(inputs.is_multiple_of(128));
+        debug_assert!(inputs.is_multiple_of(64));
         let shape = [outputs as u32, inputs as u32];
         if rows == 1 {
             self.dispatch(

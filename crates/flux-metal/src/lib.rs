@@ -6,6 +6,7 @@ mod llama;
 mod memory;
 mod model;
 mod qwen4;
+mod standard;
 
 pub use device::{DeviceInfo, Gpu};
 pub use flux_models::backend::METAL as BACKEND;

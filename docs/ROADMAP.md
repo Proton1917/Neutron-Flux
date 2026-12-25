@@ -11,6 +11,7 @@
 | M11 | Blackwell 通用高并发引擎：连续批处理（`B = 1..256`）、RadixAttention 前缀树、批内 1 步 MTP、True FlashAttention-2 长预填充、StandardEngine（Llama/Qwen2/Qwen3/Qwen3-MoE）及全量化格式（BF16/FP8/NVFP4/AWQ/GPTQ/MLX/GGUF 单文件直载 + FP8 KV）在 8 个真实检查点全部验收通过 |
 | M12 | `Qwen3.8-27B`（`Qwen3_5` 混合 GatedDeltaNet + 全注意力 + 原生 MTP）`sm_120a` Blackwell Wave 1–3 极限压榨：零 SMEM L1+PDL `n=1` GEMV、Move-37-Ultra 688 TFLOPS 原生零重排 Blockwise FP8 GEMM、零解包 `cublasLt` FP4（含 `lm_head`）与 FP8 `FAST_ACCUM`、每通道对称 INT8 GDN 状态（37.1 MiB/会话 + `uint2` 双通道/Warp 批递推）、双缓冲 `FA2-256`、全 BF16 `ldmatrix` Chunk64 GDN + Halo 因果卷积、设备端非贪心 Top-K MTP 图循环与自动 `sm_120a` 检测，在 MXFP4 / NVFP4 / FP8 三套官方检查点全部通过 PyTorch FP32 核对、49/49 MTP 一致性与同卡 `vLLM 0.35.0` 对照验收 |
 | 后端接口 | [能力声明与静态分派](ARCHITECTURE.md)已接入 Metal 和 CUDA。共享层可用独立测试后端验证调度、前缀分叉、内存压力处理、投机解码与批量错误恢复 |
+| Metal 通用 Qwen | 已接入 Qwen2、Qwen3、Qwen3 MoE 和 Qwen3.5 系列文本推理。[Apple 虚拟化 GPU](METAL.md#通用-qwen-文本推理)已通过合成算子与三套 MLX 稠密权重的跨页分叉测试。后续验证完整 MoE 权重和实体设备上的吞吐量。 |
 | 后续平台 | RTX 5090 沿用 Linux CUDA 路径，已支持按 SM 数、L2 容量和加载后显存余量调整调度，待[真机对照](../validation/README.md#cuda-调度对照)。昇腾 950PR 已预留设备标识，推理能力保持关闭。多卡拓扑已有 `ParallelConfig`，跨设备执行仍需实现与验收 |
 
 ## 新后端验收

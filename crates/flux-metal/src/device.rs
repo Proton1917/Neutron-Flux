@@ -63,9 +63,22 @@ impl Gpu {
             let function = library
                 .newFunctionWithName(&name)
                 .with_context(|| format!("缺少 Metal 函数 {name}"))?;
-            let state = device
-                .newComputePipelineStateWithFunction_error(&function)
-                .map_err(|e| anyhow!("{name}: {e}"))?;
+            // Some drivers can load Metal 4 libraries but cannot specialize
+            // cooperative tensors. Only skip kernels with a Metal 3.2 fallback.
+            let optional = matches!(
+                key.as_str(),
+                "vision_linear_mpp"
+                    | "affine4_mpp32"
+                    | "affine4_mpp64"
+                    | "hc_expand"
+                    | "hc_down"
+                    | "hc_affine_mix"
+            );
+            let state = match device.newComputePipelineStateWithFunction_error(&function) {
+                Ok(state) => state,
+                Err(_) if optional => continue,
+                Err(e) => return Err(anyhow!("{name}: {e}")),
+            };
             ensure!(
                 state.threadExecutionWidth() == 32,
                 "{name} 需要宽度为 32 的 SIMD 组"
@@ -252,6 +265,10 @@ pub(crate) struct Encoder<'a> {
 }
 
 impl Encoder<'_> {
+    pub(crate) fn has_pipeline(&self, name: &str) -> bool {
+        self.gpu.pipelines.contains_key(name)
+    }
+
     pub(crate) fn mark(&mut self, name: &'static str, prior: f64) -> Result<f64> {
         let Some(times) = &self.gpu.timings else {
             return Ok(prior);

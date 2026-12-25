@@ -19,6 +19,7 @@ inline void mv(device const uint *w, device const Coeff *scales, device const Co
         float sum = dot(a + b, float4(1));
         #pragma unroll
         for (uint i = 0; i < 4; ++i) {
+            if (first + i >= p.y) break;
             uint at = (first + i) * p.x + col;
             uint word = w[at / pack];
             float v;
@@ -32,7 +33,11 @@ inline void mv(device const uint *w, device const Coeff *scales, device const Co
         }
     }
     acc = simd_sum(acc);
-    if (lane == 0) *(device float4 *)(y + g.y * p.y + first) = acc;
+    if (lane == 0) {
+        if (p.y % 4 == 0) *(device float4 *)(y + g.y * p.y + first) = acc;
+        else for (uint i = 0; i < 4 && first + i < p.y; ++i)
+            y[g.y * p.y + first + i] = acc[i];
+    }
 }
 
 // W × Xᵀ。相邻两项沿输入维存储在同一个量化字内，解包后直接装入矩阵寄存器。
