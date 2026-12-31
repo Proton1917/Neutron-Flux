@@ -97,6 +97,47 @@ python -B validation/cuda_dispatch.py --model "$MODEL" --input-file "$CORPUS" \
 
 [对照脚本](cuda_dispatch.py)分别以 `NFLUX_CUDA_DISPATCH=baseline` 和 `auto` 启动独立进程。每档长度预热一次，计时轮次取中位数。脚本核对设备、配置、空缓存状态及所有贪心输出 ID。若出现差异，脚本报告首个分歧位置并以非零状态退出。核对通过后输出首 token 延迟、预填充和生成吞吐。支持 MTP 的模型可改用 `--decode mtp` 重测。
 
+## CUDA 分页与投影补齐
+
+先在主机上检查分片范围、图键、满表淘汰、交替图重放的准入策略以及投影补齐的几何和容量边界。
+
+```sh
+mkdir -p .work
+for test in decode_plan graph_cache cuda_lt_padding; do
+  c++ -std=c++17 -O2 "validation/$test.cpp" -o ".work/$test" && ".work/$test" || exit 1
+done
+```
+
+将 `MODEL` 指向标准后端支持的检查点，按[数值对照流程](../docs/CUDA.md#validation-on-a-cuda-host)准备匹配的 `NEUTRON_FLUX_STD_REFERENCE`。以下测试用相同批次比较直接执行与 CUDA Graph，覆盖写时复制、分片切换、跨页续写和动态屏蔽。每次只修改一种配置，按检查点支持的 KV 格式选取测试项。切换页长会重新编译 CUDA 后端。
+
+```sh
+for page in 32 64 128 256; do
+  for kv in bf16 fp8; do
+    NFLUX_CUDA_KV_PAGE_TOKENS="$page" NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_KV="$kv" \
+      cargo test --release --locked -p flux-cuda --lib standard_ -- \
+        --ignored --nocapture --test-threads=1 || exit 1
+  done
+done
+```
+
+在支持低精度直连权重的设备上编译并运行合成测试。示例使用 `sm_120a`。该测试比较显式补零与自动补齐，检查有效行、尾部保护值与图重放。再选用直连 FP4 或逐张量 FP8 检查点，准备 63 个输入位置的 FP32 参考，分别用 `NFLUX_CUDA_LT_PAD=0` 和 `1` 跑上述标准模型测试。需要检查专家路由的模型还应按对应后端的真实权重流程核对路由与状态。
+
+```sh
+nvcc -std=c++17 -O2 -arch=sm_120a validation/cuda_lt_padding_device.cu \
+  -lcublas -lcublasLt -o .work/lt_device
+.work/lt_device
+```
+
+数值检查通过后，用同一版本的 release 程序对照补齐开关。脚本逐个长度核对实际命中记录及贪心 token ID，热身后报告首 token 延迟、预填充和生成速度的中位数。任一长度回退或输出分歧都会中止比较。
+
+```sh
+cargo build --release --locked
+python -B validation/cuda_dispatch.py --experiment lt-pad --model "$MODEL" \
+  --input-file "$CORPUS" --lengths 31,47,63,95,127 --decode plain --kv bf16 --repeats 5
+```
+
+对默认路径的改动，另用相同工具链构建父提交，在同一设备上固定输入、并发、KV 格式和缓存状态，比较跨页长短混排与共享前缀负载。分开记录首 token 延迟、单请求速度、总吞吐、KV 页分配量和设备峰值显存。`NFLUX_CUDA_DISPATCH=baseline` 仅切换原有设备调度策略。
+
 ## NVFP4 实验
 
 两项实验均默认关闭。[运行条件](../docs/CUDA.md#nvfp4-experiments)见 CUDA 指南。将 `MODEL` 指向带原生 MTP 的 Qwen3.8-27B NVFP4 检查点，`CORPUS` 指向同一份长度足够的代码语料。固定 GPU、驱动、工具链与权重版本，完整保存各轮结果。

@@ -55,6 +55,16 @@ For weights that need unpacking, the [host policy](../crates/flux-cuda/kernels/d
 
 Use `NFLUX_CUDA_DISPATCH=baseline` to compare against the original 188-SM thresholds and scratch limits. Both modes use the same memory admission policy. After model loading, `nflux serve` prints `active_limit` based on available memory, initial per-session allocations and one writable KV page. Longer prompts, images and speculative state may reduce feasible concurrency further. See [the comparison procedure](../validation/README.md#cuda-调度对照) for correctness and timing checks.
 
+## KV pages, replay and projection padding
+
+Standard attention uses 256 tokens per KV page by default. Set `NFLUX_CUDA_KV_PAGE_TOKENS` to `32`, `64`, `128` or `256` **at build time**. The Rust allocator reads the compiled page geometry through the existing backend API. Smaller pages reduce unused space at the end of a sequence and the bytes copied on a shared tail write. They increase page table size and allocation frequency. The separate sparse backend retains its own page layout.
+
+For standard decode, the longest visible sequence in the batch bounds the split count. The planner only drops empty trailing partitions. Each captured graph is keyed by its split count, batch shape and output modes. Verification and device-driven draft loops retain their original grids. A full graph cache runs new shapes eagerly until they recur, then evicts the least recently used graph. Intermediate attention, recurrent, MLP and expert outputs share one aligned allocation on the compute stream. Replay state and residuals remain separate.
+
+With prefix caching disabled, greedy CUDA prefill can return one masked token ID. Cacheable requests retain the last dense logits for reuse under different sampling settings. KV admission reserves shared pages that may be rewritten, including the previous token for native MTP. The runtime releases each reservation as the session materializes the page.
+
+`NFLUX_CUDA_LT_PAD=1` opts into padding direct FP4 and per-tensor FP8 projections to multiples of 16 at runtime. Existing alignment, size and scratch checks still apply. Unaligned input counts must be between 16 and 127 with at most 12.5% extra rows. The kernel quantizes real rows, zeroes the tail, stages the result in scratch and copies back only the valid rows. This changes activation arithmetic relative to the fallback. Validate logits and token IDs with the [A/B procedure](../validation/README.md#cuda-分页与投影补齐) before evaluating timing. The default is off.
+
 ## NVFP4 experiments
 
 Both switches default to `0`. Set one to `1` before loading the model. The [A/B procedure](../validation/README.md#nvfp4-实验) holds device dispatch at `auto` and checks the generated token IDs.
@@ -96,17 +106,17 @@ python -B validation/qwen4_reference.py --model "$MODEL" --tokens 248045 \
     --kv bf16 --out "$NEUTRON_FLUX_TRACE"
 python -B validation/vision_reference.py --model "$MODEL" --image "$IMAGE" \
     --width 640 --height 352 --out "$NEUTRON_FLUX_VISION_REFERENCE"
-cargo test --release --locked -p flux-cuda --lib -- --ignored --nocapture --test-threads=1 --skip standard_model_batch_and_reference
+cargo test --release --locked -p flux-cuda --lib -- --ignored --nocapture --test-threads=1 --skip standard_
 cargo test --release --locked -p flux-runtime --lib -- --ignored
 ```
 
 The GPU checks compare router sets, logits and vision embeddings against CPU traces. They also compare two-to-eight-row verification across the first KV page boundary with single steps and check partial commits. The sampling check compares GPU Top-1, Top-20 and Top-64 against stable full-vocabulary sorting with two masked tokens. With the server running, use `python -B validation/openai_sdk.py` for the two protocols, cancellation, tools and Pro.
 
-For a standard model, set `STANDARD_MODEL` to its checkpoint and run the separate batch test. Set `NEUTRON_FLUX_STD_REFERENCE` only when you have a matching reference file containing `input_ids` and `logits`. Repeat with `NEUTRON_FLUX_KV=fp8` to exercise FP8 KV.
+For a standard model, set `STANDARD_MODEL` to its checkpoint and run both batch tests serially. The graph test crosses page and split boundaries with unequal sequence lengths and changes the token mask during replay. Set `NEUTRON_FLUX_STD_REFERENCE` only when you have a matching reference file containing `input_ids` and `logits`. Repeat with `NEUTRON_FLUX_KV=fp8` to exercise FP8 KV.
 
 ```sh
 NEUTRON_FLUX_MODEL="$STANDARD_MODEL" NEUTRON_FLUX_KV=bf16 \
-  cargo test --release --locked -p flux-cuda --lib standard_model_batch_and_reference -- --ignored --nocapture
+  cargo test --release --locked -p flux-cuda --lib standard_ -- --ignored --nocapture --test-threads=1
 ```
 
 To measure ordinary sampling, save each OpenAI `messages` array in a separate JSON file. The example interleaves the files, runs two warmups then seven measured passes, and records actual output IDs, accepted draft counts, cached tokens and timing. It uses temperature 1.0, top-p 0.95, top-k 20 and 128 output positions. Run the two commands separately from the server so they have exclusive use of the GPU.
