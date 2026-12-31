@@ -64,7 +64,7 @@ struct Engine {
     static constexpr int MaxSpecBatch = 16;
     Graph target[2][DraftWidth + 1][3], target_tree[2][DraftWidth + 1][3];
     Graph commit_graph[DraftWidth + 1];
-    std::unordered_map<u32, std::unique_ptr<Graph>> batch_graphs;
+    GraphCache<Graph> batch_graphs;
     // 稀疏 8K 页桶：0=全词表, 1=4页(32K), 2=6页(48K), 3=8页(64K)
     static constexpr int SparseBuckets = 4;
     static constexpr int BucketPages[SparseBuckets] = {0, 4, 6, 8};
@@ -450,12 +450,9 @@ struct Engine {
 
         if (!any_dense) {
             u32 key = (u32(b) << 3) | (u32(sparse) << 2) | (u32(any_topk) << 1) | u32(any_greedy);
-            auto it = batch_graphs.find(key);
-            if (it == batch_graphs.end() && batch_graphs.size() < 64) {
-                it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-            }
-            if (it != batch_graphs.end()) {
-                it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+            auto *graph = batch_graphs.acquire(key, 64);
+            if (graph) {
+                graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
             } else {
                 run_compute(max_end);
             }
@@ -537,11 +534,9 @@ struct Engine {
                                                          work.batch_winner_ids);
         };
         u32 key = (1u << 24) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
-        auto it = batch_graphs.find(key);
-        if (it == batch_graphs.end() && batch_graphs.size() < 96)
-            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-        if (it != batch_graphs.end())
-            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        auto *graph = batch_graphs.acquire(key, 96);
+        if (graph)
+            graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
         else
             run_compute(max_end);
         gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(b) * sizeof(u32));
@@ -617,11 +612,9 @@ struct Engine {
                                                          work.batch_winner_ids);
         };
         u32 key = (1u << 25) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
-        auto it = batch_graphs.find(key);
-        if (it == batch_graphs.end() && batch_graphs.size() < 96)
-            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-        if (it != batch_graphs.end())
-            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        auto *graph = batch_graphs.acquire(key, 96);
+        if (graph)
+            graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
         else
             run_compute(max_end);
         gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(n) * sizeof(u32));

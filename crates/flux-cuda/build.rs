@@ -6,7 +6,13 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CUDA_HOME");
     println!("cargo:rerun-if-env-changed=NFLUX_CUDA_ARCH");
+    println!("cargo:rerun-if-env-changed=NFLUX_CUDA_KV_PAGE_TOKENS");
     println!("cargo:rerun-if-changed=kernels");
+    let page_tokens = env::var("NFLUX_CUDA_KV_PAGE_TOKENS").unwrap_or_else(|_| "256".into());
+    assert!(
+        matches!(page_tokens.as_str(), "32" | "64" | "128" | "256"),
+        "NFLUX_CUDA_KV_PAGE_TOKENS 仅支持 32、64、128 或 256"
+    );
     let cuda = PathBuf::from(env::var_os("CUDA_HOME").unwrap_or_else(|| "/usr/local/cuda".into()));
     let raw_arch = env::var("NFLUX_CUDA_ARCH").unwrap_or_else(|_| "native".into());
     // Blackwell sm_120 / Hopper sm_90 / B200 sm_100 在 native 下自动升级至架构加速后缀 (a)，
@@ -38,6 +44,7 @@ fn main() {
             "--lib",
         ])
         .arg(format!("-arch={arch}"))
+        .arg(format!("-DNFLUX_CUDA_KV_PAGE_TOKENS={page_tokens}"))
         .arg("kernels/model.cu")
         .arg("-o")
         .arg(output.join("libnflux_cuda.a"))

@@ -1,6 +1,8 @@
 #pragma once
 
 #include "dispatch.h"
+#include "graph_cache.h"
+#include <bitset>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -140,6 +142,8 @@ struct Device {
     bool fast_moe_f16;
     int gdn_state_mode; // 0=FP32, 1=BF16, 2=INT8(默认，实测 1K/4K 128/128 逐 token 一致且省近半显存)
     bool fp8_blk_w8a8;
+    bool lt_pad = false;
+    std::bitset<128> lt_pad_reported;
 
     explicit Device(DeviceCaps caps)
         : dispatch(caps), stream(caps.major >= 9), aux(caps.major >= 9),
@@ -162,6 +166,9 @@ struct Device {
         }
         if (const char *env = std::getenv("NFLUX_FP4_LT_MIN_N")) {
             fp4_lt_min_count = std::atoi(env);
+        }
+        if (const char *env = std::getenv("NFLUX_CUDA_LT_PAD")) {
+            lt_pad = env[0] == '1' && env[1] == '\0';
         }
         if (const char *env = std::getenv("NFLUX_FAST_MOE_F16")) {
             fast_moe_f16 = std::atoi(env) != 0;

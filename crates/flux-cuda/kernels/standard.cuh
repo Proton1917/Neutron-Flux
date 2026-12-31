@@ -1,11 +1,17 @@
 #pragma once
+#include "decode_plan.h"
 #include "linear.cuh"
 #include "moe.cuh"
 #include <cub/block/block_scan.cuh>
 
 namespace flux {
 
-constexpr int StdPageTokens = 256;
+#ifndef NFLUX_CUDA_KV_PAGE_TOKENS
+#define NFLUX_CUDA_KV_PAGE_TOKENS 256
+#endif
+constexpr int StdPageTokens = NFLUX_CUDA_KV_PAGE_TOKENS;
+static_assert(StdPageTokens == 32 || StdPageTokens == 64 || StdPageTokens == 128 || StdPageTokens == 256,
+              "Unsupported KV page size");
 constexpr int StdMaxLayers = 128;
 constexpr int StdMaxTopK = 16;
 constexpr int StdConvHist = 16;
@@ -687,7 +693,32 @@ __global__ void std_prepare_kv_only(const StdParams *p, int layer, int pos_offse
     }
 }
 
-constexpr int StdAttnTile = 32;
+static_assert(StdPageTokens % StdAttnTile == 0, "Attention tiles must fit within one KV page");
+
+// K and V are separate planes with matching [slot, head] scale planes.
+// Resolve each page once per aligned tile and retain FP32 scaling before BF16 conversion.
+template <int HeadDim>
+__device__ __forceinline__ uint4 std_fp8_kv_vec8(const bf16 *page, size_t layer_offset, int kv_heads,
+                                                 int head, int slot, bool is_v, int vec_idx) {
+    const uint8_t *data = reinterpret_cast<const uint8_t *>(page) + layer_offset;
+    const size_t row = size_t(slot + (is_v ? StdPageTokens : 0)) * kv_heads + head;
+    const uint8_t *src = data + row * HeadDim;
+    const float *scales = reinterpret_cast<const float *>(data + size_t(2) * StdPageTokens * kv_heads * HeadDim);
+    const float sc = scales[row];
+    uint2 raw8 = reinterpret_cast<const uint2 *>(src)[vec_idx];
+    u32 h0 = decode_fp8_f16(raw8.x, 0), h1 = decode_fp8_f16(raw8.x, 16);
+    u32 h2 = decode_fp8_f16(raw8.y, 0), h3 = decode_fp8_f16(raw8.y, 16);
+    float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
+    float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
+    float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
+    float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&h3));
+    __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x * sc, f0.y * sc));
+    __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f1.x * sc, f1.y * sc));
+    __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f2.x * sc, f2.y * sc));
+    __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f3.x * sc, f3.y * sc));
+    return make_uint4(*reinterpret_cast<const u32 *>(&b0), *reinterpret_cast<const u32 *>(&b1),
+                      *reinterpret_cast<const u32 *>(&b2), *reinterpret_cast<const u32 *>(&b3));
+}
 
 // 通用 Blackwell Tensor Core BF16/FP8-KV 在线 FlashAttention / FlashDecoding（支持 HeadDim=64/128/256 与任意 GQA 比例）。
 template <bool BatchMode, int Split, int HeadDim, bool Fp8Kv = false>
@@ -784,46 +815,25 @@ __global__ void std_attn_tc_online(const StdParams *p, int layer, int pos_offset
 
     float inv_sqrt_d = rsqrtf(float(HeadDim));
     constexpr int VecsPerHead = HeadDim / 8; // uint4 holds 8 bf16s (8 for 64, 16 for 128, 32 for 256)
-    size_t fp8_layer_bytes =
-        size_t(2) * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
-
-    auto load_fp8_vec8 = [&](const uint8_t *src, float sc, int vec_idx) -> uint4 {
-        uint2 raw8 = reinterpret_cast<const uint2 *>(src)[vec_idx];
-        u32 h0 = decode_fp8_f16(raw8.x, 0), h1 = decode_fp8_f16(raw8.x, 16);
-        u32 h2 = decode_fp8_f16(raw8.y, 0), h3 = decode_fp8_f16(raw8.y, 16);
-        float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
-        float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
-        float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
-        float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&h3));
-        __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x * sc, f0.y * sc));
-        __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f1.x * sc, f1.y * sc));
-        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f2.x * sc, f2.y * sc));
-        __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f3.x * sc, f3.y * sc));
-        return make_uint4(*reinterpret_cast<const u32 *>(&b0), *reinterpret_cast<const u32 *>(&b1),
-                          *reinterpret_cast<const u32 *>(&b2), *reinterpret_cast<const u32 *>(&b3));
-    };
+    const size_t fp8_layer_offset =
+        size_t(layer) * 2 * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
 
     for (int ti = tile_start; ti < tile_end; ++ti) {
         int block_first = ti * StdAttnTile;
         int block_cnt = min(StdAttnTile, visible - block_first);
+        const bf16 *page = pages[block_first / StdPageTokens];
+        const int first_slot = block_first % StdPageTokens;
 
         for (int t = warp; t < StdAttnTile; t += 4) {
             if (lane < VecsPerHead) {
                 if (t < block_cnt) {
-                    int pos = block_first + t;
+                    const int slot = first_slot + t;
                     if constexpr (!Fp8Kv) {
-                        const bf16 *k_src = pages[pos / StdPageTokens] + layer_base +
-                                            size_t(pos % StdPageTokens) * kv_width + key_offset;
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(k_src)[lane];
+                        const bf16 *src = page + layer_base + size_t(slot) * kv_width + key_offset;
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(src)[lane];
                     } else {
-                        const uint8_t *lptr = reinterpret_cast<const uint8_t *>(pages[pos / StdPageTokens]) +
-                                              size_t(layer) * fp8_layer_bytes;
-                        int slot = pos % StdPageTokens;
-                        const uint8_t *k_src = lptr + size_t(slot) * kv_width + key_offset;
-                        const float *k_sc =
-                            reinterpret_cast<const float *>(lptr + size_t(2) * StdPageTokens * kv_width);
-                        float sc = k_sc[size_t(slot) * kv_heads + kv_head];
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = load_fp8_vec8(k_src, sc, lane);
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = std_fp8_kv_vec8<HeadDim>(
+                            page, fp8_layer_offset, kv_heads, kv_head, slot, false, lane);
                     }
                 } else {
                     reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
@@ -854,22 +864,13 @@ __global__ void std_attn_tc_online(const StdParams *p, int layer, int pos_offset
         for (int t = warp; t < StdAttnTile; t += 4) {
             if (lane < VecsPerHead) {
                 if (t < block_cnt) {
-                    int pos = block_first + t;
+                    const int slot = first_slot + t;
                     if constexpr (!Fp8Kv) {
-                        const bf16 *v_src = pages[pos / StdPageTokens] + v_layer_off +
-                                            size_t(pos % StdPageTokens) * kv_width + key_offset;
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(v_src)[lane];
+                        const bf16 *src = page + v_layer_off + size_t(slot) * kv_width + key_offset;
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(src)[lane];
                     } else {
-                        const uint8_t *lptr = reinterpret_cast<const uint8_t *>(pages[pos / StdPageTokens]) +
-                                              size_t(layer) * fp8_layer_bytes;
-                        int slot = pos % StdPageTokens;
-                        const uint8_t *v_src =
-                            lptr + size_t(StdPageTokens) * kv_width + size_t(slot) * kv_width + key_offset;
-                        const float *v_sc =
-                            reinterpret_cast<const float *>(lptr + size_t(2) * StdPageTokens * kv_width) +
-                            size_t(StdPageTokens) * kv_heads;
-                        float scv = v_sc[size_t(slot) * kv_heads + kv_head];
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = load_fp8_vec8(v_src, scv, lane);
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = std_fp8_kv_vec8<HeadDim>(
+                            page, fp8_layer_offset, kv_heads, kv_head, slot, true, lane);
                     }
                 } else {
                     reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
@@ -1079,24 +1080,8 @@ __global__ void std_attn_prefill_fa2(const StdParams *p, int layer, int pos_offs
     size_t layer_base = size_t(layer) * 2 * StdPageTokens * kv_width;
     size_t v_layer_off = layer_base + size_t(StdPageTokens) * kv_width;
     int key_offset = kv_h * HeadDim;
-    size_t fp8_layer_bytes =
-        size_t(2) * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
-
-    auto load_fp8_vec8 = [&](const uint8_t *src, float sc, int vec_idx) -> uint4 {
-        uint2 raw8 = reinterpret_cast<const uint2 *>(src)[vec_idx];
-        u32 h0 = decode_fp8_f16(raw8.x, 0), h1 = decode_fp8_f16(raw8.x, 16);
-        u32 h2 = decode_fp8_f16(raw8.y, 0), h3 = decode_fp8_f16(raw8.y, 16);
-        float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
-        float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
-        float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
-        float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&h3));
-        __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x * sc, f0.y * sc));
-        __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f1.x * sc, f1.y * sc));
-        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f2.x * sc, f2.y * sc));
-        __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f3.x * sc, f3.y * sc));
-        return make_uint4(*reinterpret_cast<const u32 *>(&b0), *reinterpret_cast<const u32 *>(&b1),
-                          *reinterpret_cast<const u32 *>(&b2), *reinterpret_cast<const u32 *>(&b3));
-    };
+    const size_t fp8_layer_offset =
+        size_t(layer) * 2 * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
 
     __align__(16) __shared__ bf16 skv[32][HeadDim + 8];
     float acc[DTiles][4];
@@ -1113,24 +1098,19 @@ __global__ void std_attn_prefill_fa2(const StdParams *p, int layer, int pos_offs
     for (int ti = 0; ti < tiles_total; ++ti) {
         int block_first = ti * 32;
         int block_cnt = min(32, max_vis - block_first);
+        const bf16 *page = pages[block_first / StdPageTokens];
+        const int first_slot = block_first % StdPageTokens;
 
         for (int t = warp; t < 32; t += 4) {
             if (lane < VecsPerHead) {
                 if (t < block_cnt) {
-                    int pos = block_first + t;
+                    const int slot = first_slot + t;
                     if constexpr (!Fp8Kv) {
-                        const bf16 *k_src = pages[pos / StdPageTokens] + layer_base +
-                                            size_t(pos % StdPageTokens) * kv_width + key_offset;
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(k_src)[lane];
+                        const bf16 *src = page + layer_base + size_t(slot) * kv_width + key_offset;
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(src)[lane];
                     } else {
-                        const uint8_t *lptr = reinterpret_cast<const uint8_t *>(pages[pos / StdPageTokens]) +
-                                              size_t(layer) * fp8_layer_bytes;
-                        int slot = pos % StdPageTokens;
-                        const uint8_t *k_src = lptr + size_t(slot) * kv_width + key_offset;
-                        const float *k_sc =
-                            reinterpret_cast<const float *>(lptr + size_t(2) * StdPageTokens * kv_width);
-                        float sc = k_sc[size_t(slot) * kv_heads + kv_h];
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = load_fp8_vec8(k_src, sc, lane);
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = std_fp8_kv_vec8<HeadDim>(
+                            page, fp8_layer_offset, kv_heads, kv_h, slot, false, lane);
                     }
                 } else {
                     reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
@@ -1236,22 +1216,13 @@ __global__ void std_attn_prefill_fa2(const StdParams *p, int layer, int pos_offs
         for (int t = warp; t < 32; t += 4) {
             if (lane < VecsPerHead) {
                 if (t < block_cnt) {
-                    int pos = block_first + t;
+                    const int slot = first_slot + t;
                     if constexpr (!Fp8Kv) {
-                        const bf16 *v_src = pages[pos / StdPageTokens] + v_layer_off +
-                                            size_t(pos % StdPageTokens) * kv_width + key_offset;
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(v_src)[lane];
+                        const bf16 *src = page + v_layer_off + size_t(slot) * kv_width + key_offset;
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = reinterpret_cast<const uint4 *>(src)[lane];
                     } else {
-                        const uint8_t *lptr = reinterpret_cast<const uint8_t *>(pages[pos / StdPageTokens]) +
-                                              size_t(layer) * fp8_layer_bytes;
-                        int slot = pos % StdPageTokens;
-                        const uint8_t *v_src =
-                            lptr + size_t(StdPageTokens) * kv_width + size_t(slot) * kv_width + key_offset;
-                        const float *v_sc =
-                            reinterpret_cast<const float *>(lptr + size_t(2) * StdPageTokens * kv_width) +
-                            size_t(StdPageTokens) * kv_heads;
-                        float scv = v_sc[size_t(slot) * kv_heads + kv_h];
-                        reinterpret_cast<uint4 *>(skv[t])[lane] = load_fp8_vec8(v_src, scv, lane);
+                        reinterpret_cast<uint4 *>(skv[t])[lane] = std_fp8_kv_vec8<HeadDim>(
+                            page, fp8_layer_offset, kv_heads, kv_h, slot, true, lane);
                     }
                 } else {
                     reinterpret_cast<uint4 *>(skv[t])[lane] = make_uint4(0, 0, 0, 0);
@@ -1326,8 +1297,8 @@ std_attn_prefill_fa2_d256(const StdParams *p, int layer, int pos_offset, int q_h
     size_t layer_base = size_t(layer) * 2 * StdPageTokens * kv_width;
     size_t v_layer_off = layer_base + size_t(StdPageTokens) * kv_width;
     int key_offset = kv_h * HeadDim;
-    size_t fp8_layer_bytes =
-        size_t(2) * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
+    const size_t fp8_layer_offset =
+        size_t(layer) * 2 * StdPageTokens * (size_t(kv_width) + size_t(kv_heads) * sizeof(float));
     bf16 **pages = p->pages;
 
     extern __shared__ bf16 dyn_smem[];
@@ -1354,22 +1325,6 @@ std_attn_prefill_fa2_d256(const StdParams *p, int layer, int pos_offset, int q_h
         }
     }
 
-    auto load_fp8_vec8 = [&](const uint8_t *src, float sc, int vec_idx) -> uint4 {
-        uint2 raw8 = reinterpret_cast<const uint2 *>(src)[vec_idx];
-        u32 h0 = decode_fp8_f16(raw8.x, 0), h1 = decode_fp8_f16(raw8.x, 16);
-        u32 h2 = decode_fp8_f16(raw8.y, 0), h3 = decode_fp8_f16(raw8.y, 16);
-        float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
-        float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
-        float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
-        float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&h3));
-        __nv_bfloat162 b0 = __float22bfloat162_rn(make_float2(f0.x * sc, f0.y * sc));
-        __nv_bfloat162 b1 = __float22bfloat162_rn(make_float2(f1.x * sc, f1.y * sc));
-        __nv_bfloat162 b2 = __float22bfloat162_rn(make_float2(f2.x * sc, f2.y * sc));
-        __nv_bfloat162 b3 = __float22bfloat162_rn(make_float2(f3.x * sc, f3.y * sc));
-        return make_uint4(*reinterpret_cast<const u32 *>(&b0), *reinterpret_cast<const u32 *>(&b1),
-                          *reinterpret_cast<const u32 *>(&b2), *reinterpret_cast<const u32 *>(&b3));
-    };
-
     int max_vis = p->position + pos_offset + min(n, q_blk + (pair_gqa ? 32 : 64));
     int tiles_total = (max_vis + 31) / 32;
     int vis_lo = p->position + pos_offset + r_lo;
@@ -1377,26 +1332,20 @@ std_attn_prefill_fa2_d256(const StdParams *p, int layer, int pos_offset, int q_h
     int min_vis_blk = p->position + pos_offset + q_blk;
 
     auto issue_kv = [&](bool is_v, int block_first, int block_cnt, int buf) {
+        const bf16 *page = pages[block_first / StdPageTokens];
+        const int first_slot = block_first % StdPageTokens;
 #pragma unroll
         for (int t = warp; t < 32; t += 4) {
             int swz_c = (lane ^ (t & 7)) << 3;
             if (t < block_cnt) {
-                int pos = block_first + t;
+                const int slot = first_slot + t;
                 if constexpr (!Fp8Kv) {
-                    const bf16 *src = pages[pos / StdPageTokens] + (is_v ? v_layer_off : layer_base) +
-                                      size_t(pos % StdPageTokens) * kv_width + key_offset + lane * 8;
+                    const bf16 *src = page + (is_v ? v_layer_off : layer_base) +
+                                      size_t(slot) * kv_width + key_offset + lane * 8;
                     std_cp_async_16(&skv[buf][t][swz_c], src);
                 } else {
-                    const uint8_t *lptr = reinterpret_cast<const uint8_t *>(pages[pos / StdPageTokens]) +
-                                          size_t(layer) * fp8_layer_bytes;
-                    int slot = pos % StdPageTokens;
-                    const uint8_t *src = lptr + (is_v ? size_t(StdPageTokens) * kv_width : 0) +
-                                         size_t(slot) * kv_width + key_offset;
-                    const float *sc_p =
-                        reinterpret_cast<const float *>(lptr + size_t(2) * StdPageTokens * kv_width) +
-                        (is_v ? size_t(StdPageTokens) * kv_heads : 0);
-                    *reinterpret_cast<uint4 *>(&skv[buf][t][swz_c]) =
-                        load_fp8_vec8(src, sc_p[size_t(slot) * kv_heads + kv_h], lane);
+                    *reinterpret_cast<uint4 *>(&skv[buf][t][swz_c]) = std_fp8_kv_vec8<HeadDim>(
+                        page, fp8_layer_offset, kv_heads, kv_h, slot, is_v, lane);
                 }
             } else {
                 *reinterpret_cast<uint4 *>(&skv[buf][t][swz_c]) = make_uint4(0, 0, 0, 0);
@@ -1577,7 +1526,7 @@ std_attn_prefill_fa2_d256(const StdParams *p, int layer, int pos_offset, int q_h
 template <bool BatchMode, int HeadDim, bool Fp8Kv>
 inline void launch_std_attn_dim(Device &gpu, const StdParams *p, int layer, int pos_offset, int q_heads,
                                 int kv_heads, int n, const float *q, float *partial, float *out,
-                                size_t partial_cap) {
+                                size_t partial_cap, int splits) {
     if constexpr (!BatchMode) {
         if (n >= 64) {
             if constexpr (HeadDim == 256) {
@@ -1604,22 +1553,22 @@ inline void launch_std_attn_dim(Device &gpu, const StdParams *p, int layer, int 
     auto fits = [&](int sp) {
         return size_t(n) * q_heads * sp * PartStride <= partial_cap;
     };
-    if (n <= 8 && fits(16)) {
+    if (splits >= 16 && fits(16)) {
         std_attn_tc_online<BatchMode, 16, HeadDim, Fp8Kv><<<dim3(groups, n, 16), 128, 0, gpu.stream>>>(
             p, layer, pos_offset, q_heads, kv_heads, q, partial);
         std_merge_attn_split<16, HeadDim><<<dim3(q_heads, n), HeadDim, 0, gpu.stream>>>(partial, out,
                                                                                         q_heads);
-    } else if (n <= 24 && fits(8)) {
+    } else if (splits >= 8 && fits(8)) {
         std_attn_tc_online<BatchMode, 8, HeadDim, Fp8Kv><<<dim3(groups, n, 8), 128, 0, gpu.stream>>>(
             p, layer, pos_offset, q_heads, kv_heads, q, partial);
         std_merge_attn_split<8, HeadDim><<<dim3(q_heads, n), HeadDim, 0, gpu.stream>>>(partial, out,
                                                                                        q_heads);
-    } else if (n <= 64 && fits(4)) {
+    } else if (splits >= 4 && fits(4)) {
         std_attn_tc_online<BatchMode, 4, HeadDim, Fp8Kv><<<dim3(groups, n, 4), 128, 0, gpu.stream>>>(
             p, layer, pos_offset, q_heads, kv_heads, q, partial);
         std_merge_attn_split<4, HeadDim><<<dim3(q_heads, n), HeadDim, 0, gpu.stream>>>(partial, out,
                                                                                        q_heads);
-    } else if (n <= 128 && fits(2)) {
+    } else if (splits >= 2 && fits(2)) {
         std_attn_tc_online<BatchMode, 2, HeadDim, Fp8Kv><<<dim3(groups, n, 2), 128, 0, gpu.stream>>>(
             p, layer, pos_offset, q_heads, kv_heads, q, partial);
         std_merge_attn_split<2, HeadDim><<<dim3(q_heads, n), HeadDim, 0, gpu.stream>>>(partial, out,
@@ -2890,7 +2839,7 @@ __global__ void std_local_best_batch(const StdBatchSlot * __restrict__ slots, in
         return;
     u32 id = blockIdx.x * 256 + threadIdx.x;
     float x = id < u32(vocab) ? logits[size_t(row) * vocab + id] : -INFINITY;
-    auto winner = best({id >= u32(vocab) || id == bs.mask0 || id == bs.mask1 || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id >= u32(vocab) || id == bs.mask0 || id == bs.mask1 || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[size_t(row) * blocks + blockIdx.x] = winner;
 }
@@ -4403,21 +4352,29 @@ struct StdWork {
         winner_ids = alloc<u32>(MaxBatch);
         hidden = alloc(size_t(batch) * c.hidden);
         norm = alloc(size_t(batch) * c.hidden);
-        q = alloc(size_t(batch) * c.q_width());
-        if (c.attn_output_gate) {
-            q_raw = alloc(size_t(batch) * q_proj_rows);
-            attn_gate = alloc(size_t(batch) * c.q_width());
-        } else {
-            q_raw = q;
-            attn_gate = nullptr;
-        }
-        k = alloc(size_t(batch) * c.kv_width());
-        v = alloc(size_t(batch) * c.kv_width());
-        attn_out = alloc(size_t(batch) * c.q_width());
         delta = alloc(size_t(batch) * c.hidden);
-        int dense_inter = std::max(c.intermediate, 64);
-        mlp_gate = alloc(size_t(batch) * dense_inter);
-        mlp_up = alloc(size_t(batch) * dense_inter);
+        // Attention, recurrent attention, dense MLP and MoE are disjoint phases
+        // on the compute stream. Keep residuals, norms and replay state separate.
+        const auto span = [batch](size_t width) {
+            // Preserve 256-byte alignment for Lt even for irregular chunk sizes.
+            return (size_t(batch) * width + 63) & ~size_t(63);
+        };
+        const size_t nq = span(c.q_width()), nk = span(c.kv_width());
+        const size_t attn = 2 * (nq + nk) + (c.attn_output_gate ? nq + span(q_proj_rows) : 0);
+        const size_t conv = c.num_linear_layers ? span(c.lin_conv_dim()) : 0;
+        const size_t val = c.num_linear_layers ? span(c.lin_val_dim()) : 0;
+        const size_t dense = span(std::max(c.intermediate, 64));
+        const size_t inner = c.num_experts ? span(size_t(c.top_k) * c.moe_intermediate) : 0;
+        const size_t routed = c.num_experts ? span(size_t(c.top_k) * c.hidden) : 0;
+        float *phase = alloc(std::max({attn, 2 * (conv + val), 2 * dense, inner + routed}));
+        q = phase;
+        k = q + nq;
+        v = k + nk;
+        attn_out = v + nk;
+        attn_gate = c.attn_output_gate ? attn_out + nq : nullptr;
+        q_raw = c.attn_output_gate ? attn_gate + nq : q;
+        mlp_gate = phase;
+        mlp_up = phase + dense;
         logits = alloc(size_t(strip) * c.vocab);
         partial = alloc(partial_cap);
         xp = alloc<uint4>(std::max(xp_blks * 128, bf16_u4));
@@ -4427,12 +4384,12 @@ struct StdWork {
         top_b = alloc<Winner>(size_t(MaxBatch) * MaxTop);
 
         if (c.num_linear_layers > 0) {
-            lin_qkv = alloc(size_t(batch) * c.lin_conv_dim());
-            lin_qkv_conv = alloc(size_t(batch) * c.lin_conv_dim());
-            lin_z = alloc(size_t(batch) * c.lin_val_dim());
+            lin_qkv = phase;
+            lin_qkv_conv = phase + conv;
+            lin_z = lin_qkv_conv + conv;
+            lin_out = lin_z + val;
             lin_a = alloc(size_t(batch) * c.lin_v_heads);
             lin_b = alloc(size_t(batch) * c.lin_v_heads);
-            lin_out = alloc(size_t(batch) * c.lin_val_dim());
         } else {
             lin_qkv = lin_qkv_conv = lin_z = lin_a = lin_b = lin_out = nullptr;
         }
@@ -4466,8 +4423,8 @@ struct StdWork {
             router_logits = alloc(size_t(batch) * c.num_experts);
             probs = alloc(size_t(batch) * c.top_k);
             expert_ids = alloc<u32>(size_t(batch) * c.top_k);
-            moe_inner = alloc(size_t(batch) * c.top_k * c.moe_intermediate);
-            moe_routed = alloc(size_t(batch) * c.top_k * c.hidden);
+            moe_inner = phase;
+            moe_routed = phase + inner;
             groups = Groups{
                 alloc<u32>(c.num_experts),
                 alloc<u32>(size_t(c.num_experts) * batch),
@@ -4504,7 +4461,7 @@ struct StdEngine {
     const bf16 *final_norm = nullptr;
     std::vector<StdLayer> layers;
     std::unique_ptr<StdMtp> mtp;
-    std::unordered_map<u32, std::unique_ptr<Graph>> batch_graphs;
+    GraphCache<Graph> batch_graphs;
     static constexpr int SparseBuckets = 4;
     static constexpr int BucketPages[SparseBuckets] = {0, 4, 6, 8};
     DraftLoopGraph draft_loop[SparseBuckets];
@@ -4554,26 +4511,47 @@ struct StdEngine {
         return linear_uses_fp4_lt(gpu, m, n) || linear_uses_fp8_lt(gpu, m, n);
     }
 
+    // Only the previous projection's input is live in shared scratch. Small
+    // packed and row-major kernels also use different activation layouts.
+    bool can_reuse_input(const Matrix &prev, const Matrix &next, int n) const {
+        return (prev.pw || prev.lt_w) && (next.pw || next.lt_w) && prev.bits == next.bits &&
+               prev.cols == next.cols &&
+               (bool(prev.lt_w) == bool(next.lt_w) || linear_uses_cublas(gpu, prev, n)) &&
+               linear_uses_fp4_lt(gpu, prev, n) == linear_uses_fp4_lt(gpu, next, n) &&
+               linear_uses_fp8_lt(gpu, prev, n) == linear_uses_fp8_lt(gpu, next, n) &&
+               linear_uses_fp8_blk_w8a8(gpu, prev, n) == linear_uses_fp8_blk_w8a8(gpu, next, n) &&
+               linear_uses_cublas(gpu, prev, n) == linear_uses_cublas(gpu, next, n);
+    }
+
     bool layer_in_uses_lt(int idx, int n) const {
         const auto &l = layers[idx];
-        return l.is_linear ? uses_any_lt(l.lin_qkv, n) : uses_any_lt(l.q, n);
+        if (l.is_linear)
+            return uses_any_lt(l.lin_qkv, n);
+        // Fused RMS may omit the FP32 input only when every projection can
+        // consume the same prepared activation. Eligibility also depends on shape.
+        return uses_any_lt(l.q, n) && l.k.bits == l.q.bits && l.v.bits == l.q.bits &&
+               uses_any_lt(l.k, n) && uses_any_lt(l.v, n);
     }
 
     bool layer_mlp_uses_lt(int idx, int n) const {
         const auto &l = layers[idx];
-        return !l.is_moe && uses_any_lt(l.gate, n);
+        return !l.is_moe && uses_any_lt(l.gate, n) && l.up.bits == l.gate.bits && uses_any_lt(l.up, n);
     }
 
     bool layer_in_uses_blk8(int idx, int n) const {
         const auto &l = layers[idx];
-        return (cfg.hidden & 127) == 0 &&
+        // Small fused projections still consume FP32 if the user lowers the FP8 threshold.
+        return n > DraftWidth && (cfg.hidden & 127) == 0 &&
                (l.is_linear ? linear_uses_fp8_blk_w8a8(gpu, l.lin_qkv, n)
-                            : linear_uses_fp8_blk_w8a8(gpu, l.q, n));
+                            : linear_uses_fp8_blk_w8a8(gpu, l.q, n) &&
+                                  linear_uses_fp8_blk_w8a8(gpu, l.k, n) &&
+                                  linear_uses_fp8_blk_w8a8(gpu, l.v, n));
     }
 
     bool layer_mlp_uses_blk8(int idx, int n) const {
         const auto &l = layers[idx];
-        return !l.is_moe && (cfg.hidden & 127) == 0 && linear_uses_fp8_blk_w8a8(gpu, l.gate, n);
+        return n > DraftWidth && !l.is_moe && (cfg.hidden & 127) == 0 &&
+               linear_uses_fp8_blk_w8a8(gpu, l.gate, n) && linear_uses_fp8_blk_w8a8(gpu, l.up, n);
     }
 
     void launch_rms(const float *x, const bf16 *w, float *out, int n, bool need_amax = false,
@@ -4623,34 +4601,19 @@ struct StdEngine {
     }
 
     template <bool BatchMode>
-    void run_full_attn(const StdLayer &l, int kv_layer, int pos_offset, const float *norm_in,
+    void run_full_attn(const StdLayer &l, int kv_layer, int pos_offset, int splits, const float *norm_in,
                        float *delta_out, int n, bool in_amax_ready = false,
                        const __half2 *in_h2 = nullptr, bool in_fp8_ready = false,
                        const bf16 *in_bf16 = nullptr) {
         Matrix qkv_m[3] = {l.q, l.k, l.v};
         float *qkv_o[3] = {work.q_raw, work.k, work.v};
         if (!linear_multi_small(gpu, qkv_m, qkv_o, 3, norm_in, n, work.xp, work.gsum, in_h2)) {
-            bool share_x = (l.q.pw != nullptr || l.q.lt_w != nullptr);
-            bool q_lt = linear_uses_fp4_lt(gpu, l.q, n);
-            bool q_lt8 = linear_uses_fp8_lt(gpu, l.q, n);
-            bool q_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.q, n);
-            bool q_cb = linear_uses_cublas(gpu, l.q, n);
-            linear(gpu, l.q, norm_in, work.q_raw, n, work.xp, work.gsum, in_fp8_ready && q_blk8, false,
-                   in_amax_ready, in_h2, in_bf16);
+            linear(gpu, l.q, norm_in, work.q_raw, n, work.xp, work.gsum,
+                   in_fp8_ready && linear_uses_fp8_blk_w8a8(gpu, l.q, n), false, in_amax_ready, in_h2, in_bf16);
             linear(gpu, l.k, norm_in, work.k, n, work.xp, work.gsum,
-                   share_x && (l.k.pw != nullptr || l.k.lt_w != nullptr) && l.k.bits == l.q.bits &&
-                       linear_uses_fp4_lt(gpu, l.k, n) == q_lt &&
-                       linear_uses_fp8_lt(gpu, l.k, n) == q_lt8 &&
-                       linear_uses_fp8_blk_w8a8(gpu, l.k, n) == q_blk8 &&
-                       linear_uses_cublas(gpu, l.k, n) == q_cb,
-                   false, false, in_h2);
+                   can_reuse_input(l.q, l.k, n), false, false, in_h2);
             linear(gpu, l.v, norm_in, work.v, n, work.xp, work.gsum,
-                   share_x && (l.v.pw != nullptr || l.v.lt_w != nullptr) && l.v.bits == l.q.bits &&
-                       linear_uses_fp4_lt(gpu, l.v, n) == q_lt &&
-                       linear_uses_fp8_lt(gpu, l.v, n) == q_lt8 &&
-                       linear_uses_fp8_blk_w8a8(gpu, l.v, n) == q_blk8 &&
-                       linear_uses_cublas(gpu, l.v, n) == q_cb,
-                   false, false, in_h2);
+                   can_reuse_input(l.k, l.v, n), false, false, in_h2);
         }
         dim3 qkv_grid(cfg.q_heads + cfg.kv_heads, n);
         auto prep_and_attn = [&](auto fp8_tag) {
@@ -4683,15 +4646,15 @@ struct StdEngine {
             if (cfg.head_dim == 64) {
                 launch_std_attn_dim<BatchMode, 64, Fp8Kv>(gpu, work.params, kv_layer, pos_offset,
                                                           cfg.q_heads, cfg.kv_heads, n, work.q,
-                                                          work.partial, work.attn_out, work.partial_cap);
+                                                          work.partial, work.attn_out, work.partial_cap, splits);
             } else if (cfg.head_dim == 128) {
                 launch_std_attn_dim<BatchMode, 128, Fp8Kv>(gpu, work.params, kv_layer, pos_offset,
                                                            cfg.q_heads, cfg.kv_heads, n, work.q,
-                                                           work.partial, work.attn_out, work.partial_cap);
+                                                           work.partial, work.attn_out, work.partial_cap, splits);
             } else {
                 launch_std_attn_dim<BatchMode, 256, Fp8Kv>(gpu, work.params, kv_layer, pos_offset,
                                                            cfg.q_heads, cfg.kv_heads, n, work.q,
-                                                           work.partial, work.attn_out, work.partial_cap);
+                                                           work.partial, work.attn_out, work.partial_cap, splits);
             }
         };
         if (cfg.fp8_kv)
@@ -4722,21 +4685,10 @@ struct StdEngine {
         Matrix qkvz_m[2] = {l.lin_qkv, l.lin_z};
         float *qkvz_o[2] = {work.lin_qkv, work.lin_z};
         if (!linear_multi_small(gpu, qkvz_m, qkvz_o, 2, norm_in, n, work.xp, work.gsum, in_h2)) {
-            bool share_x = (l.lin_qkv.pw != nullptr || l.lin_qkv.lt_w != nullptr);
-            bool q_lt = linear_uses_fp4_lt(gpu, l.lin_qkv, n);
-            bool q_lt8 = linear_uses_fp8_lt(gpu, l.lin_qkv, n);
-            bool q_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.lin_qkv, n);
-            bool q_cb = linear_uses_cublas(gpu, l.lin_qkv, n);
-            linear(gpu, l.lin_qkv, norm_in, work.lin_qkv, n, work.xp, work.gsum, in_fp8_ready && q_blk8, false,
+            linear(gpu, l.lin_qkv, norm_in, work.lin_qkv, n, work.xp, work.gsum, in_fp8_ready, false,
                    in_amax_ready, in_h2, in_bf16);
             linear(gpu, l.lin_z, norm_in, work.lin_z, n, work.xp, work.gsum,
-                   share_x && (l.lin_z.pw != nullptr || l.lin_z.lt_w != nullptr) &&
-                       l.lin_z.bits == l.lin_qkv.bits &&
-                       linear_uses_fp4_lt(gpu, l.lin_z, n) == q_lt &&
-                       linear_uses_fp8_lt(gpu, l.lin_z, n) == q_lt8 &&
-                       linear_uses_fp8_blk_w8a8(gpu, l.lin_z, n) == q_blk8 &&
-                       linear_uses_cublas(gpu, l.lin_z, n) == q_cb,
-                   false, false, in_h2);
+                   can_reuse_input(l.lin_qkv, l.lin_z, n), false, false, in_h2);
         }
         if (n <= DraftWidth && l.lin_a.bits == 16 && l.lin_b.bits == 16 && !l.lin_a.dense && !l.lin_b.dense &&
             (cfg.hidden & 7) == 0) {
@@ -4859,16 +4811,10 @@ struct StdEngine {
                    mid_ready ? mid_h2 : nullptr);
             return;
         }
-        bool share_m = (l.gate.pw != nullptr || l.gate.lt_w != nullptr);
         bool g_lt = linear_uses_fp4_lt(gpu, l.gate, n);
         bool g_lt8 = linear_uses_fp8_lt(gpu, l.gate, n);
         bool g_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.gate, n);
-        bool g_cb = linear_uses_cublas(gpu, l.gate, n);
-        bool up_same = share_m && (l.up.pw != nullptr || l.up.lt_w != nullptr) && l.up.bits == l.gate.bits &&
-                       linear_uses_fp4_lt(gpu, l.up, n) == g_lt &&
-                       linear_uses_fp8_lt(gpu, l.up, n) == g_lt8 &&
-                       linear_uses_fp8_blk_w8a8(gpu, l.up, n) == g_blk8 &&
-                       linear_uses_cublas(gpu, l.up, n) == g_cb;
+        bool up_same = can_reuse_input(l.gate, l.up, n);
         size_t total = size_t(n) * cfg.intermediate;
         bool d_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.down, n);
         bool d_fp4 = linear_uses_fp4_lt(gpu, l.down, n) && total <= Device::ScratchX16Elems;
@@ -4916,7 +4862,7 @@ struct StdEngine {
         linear(gpu, l.down, work.mlp_gate, delta_out, n, work.xp, work.gsum, false, false, down_lt);
     }
 
-    template <bool BatchMode> void run_trunk(int n, bool record_replay = false) {
+    template <bool BatchMode> void run_trunk(int n, bool record_replay, int splits) {
         std_embedding<<<dim3((cfg.hidden + 255) / 256, n), 256, 0, gpu.stream>>>(words, work.tokens,
                                                                                  work.hidden, cfg.hidden);
         __half2 *h2_0 = (n == 1) ? gpu.scratch_x16.as<__half2>() : nullptr;
@@ -4936,8 +4882,8 @@ struct StdEngine {
                 run_linear_attn<BatchMode>(l, work.norm, work.delta, n, record_replay, in_lt, h2_0, in_blk8,
                                            in_b);
             else
-                run_full_attn<BatchMode>(l, l.full_idx, 0, work.norm, work.delta, n, in_lt, h2_0, in_blk8,
-                                         in_b);
+                run_full_attn<BatchMode>(l, l.full_idx, 0, splits, work.norm, work.delta, n, in_lt, h2_0,
+                                         in_blk8, in_b);
 
             bool mlp_lt = layer_mlp_uses_lt(i, n);
             bool mlp_blk8 = layer_mlp_uses_blk8(i, n);
@@ -5043,26 +4989,16 @@ struct StdEngine {
                 work.params, work.mtp_emb, trunk_norm_dev, work.mtp_hidden, mtp->pre_norm_emb,
                 mtp->pre_norm_hidden, work.mtp_cat, cfg.hidden, cfg.rms_eps, initial, false, nullptr);
             linear(gpu, mtp->fc, work.mtp_cat, work.mtp_hidden, rows, work.xp, work.gsum);
-            bool k_lt = linear_uses_fp4_lt(gpu, mtp->layer.k, rows);
-            bool k_lt8 = linear_uses_fp8_lt(gpu, mtp->layer.k, rows);
-            bool k_blk8 = linear_uses_fp8_blk_w8a8(gpu, mtp->layer.k, rows);
-            bool k_cb = linear_uses_cublas(gpu, mtp->layer.k, rows);
+            bool k_lt = uses_any_lt(mtp->layer.k, rows);
             __half2 *m_h2 = (rows == 1) ? gpu.scratch_x16.as<__half2>() : nullptr;
-            launch_rms(work.mtp_hidden, mtp->layer.in_norm, work.delta, rows, k_lt || k_lt8, m_h2);
+            launch_rms(work.mtp_hidden, mtp->layer.in_norm, work.delta, rows, k_lt, m_h2);
             Matrix kv_m[2] = {mtp->layer.k, mtp->layer.v};
             float *kv_o[2] = {work.k, work.v};
             if (!linear_multi_small(gpu, kv_m, kv_o, 2, work.delta, rows, work.xp, work.gsum, m_h2)) {
-                bool share_x = (mtp->layer.k.pw != nullptr || mtp->layer.k.lt_w != nullptr);
                 linear(gpu, mtp->layer.k, work.delta, work.k, rows, work.xp, work.gsum, false, false,
-                       k_lt || k_lt8, m_h2);
+                       k_lt, m_h2);
                 linear(gpu, mtp->layer.v, work.delta, work.v, rows, work.xp, work.gsum,
-                       share_x && (mtp->layer.v.pw != nullptr || mtp->layer.v.lt_w != nullptr) &&
-                           mtp->layer.v.bits == mtp->layer.k.bits &&
-                           linear_uses_fp4_lt(gpu, mtp->layer.v, rows) == k_lt &&
-                           linear_uses_fp8_lt(gpu, mtp->layer.v, rows) == k_lt8 &&
-                           linear_uses_fp8_blk_w8a8(gpu, mtp->layer.v, rows) == k_blk8 &&
-                           linear_uses_cublas(gpu, mtp->layer.v, rows) == k_cb,
-                       false, false, m_h2);
+                       can_reuse_input(mtp->layer.k, mtp->layer.v, rows), false, false, m_h2);
             }
             int pos_off = initial ? 0 : -1;
             if (cfg.fp8_kv) {
@@ -5093,7 +5029,8 @@ struct StdEngine {
             work.mtp_cat, cfg.hidden, cfg.rms_eps, false, recursive, step_ptr);
         linear(gpu, mtp->fc, work.mtp_cat, work.mtp_hidden, 1, work.xp, work.gsum);
         launch_rms(work.mtp_hidden, mtp->layer.in_norm, work.norm, 1, false, h2_0);
-        run_full_attn<false>(mtp->layer, mtp->layer.full_idx, -1, work.norm, work.delta, 1, false, h2_0);
+        run_full_attn<false>(mtp->layer, mtp->layer.full_idx, -1, std_decode_splits(1), work.norm,
+                             work.delta, 1, false, h2_0);
         launch_add_rms(work.mtp_hidden, work.delta, mtp->layer.post_norm, work.norm, 1, false, h2_0);
         run_mlp_dense(mtp->layer, work.norm, work.delta, 1, false, h2_0, h2_1);
         launch_add_rms(work.mtp_hidden, work.delta, mtp->final_norm, work.norm, 1, false, h2_0);
@@ -5230,7 +5167,7 @@ struct StdEngine {
         if (verify) {
             int m_idx = mode == -1 ? 1 : (mode > 0 ? 2 : 0);
             auto exec_verify = [&] {
-                run_trunk<false>(n, true);
+                run_trunk<false>(n, true, std_decode_splits(n));
                 check(cudaMemcpyAsync(work.verify_norm, work.norm, size_t(n) * cfg.hidden * sizeof(float),
                                       cudaMemcpyDeviceToDevice, gpu.stream));
                 check(cudaMemcpyAsync(work.verify_tokens, work.tokens, size_t(n) * sizeof(u32),
@@ -5244,22 +5181,21 @@ struct StdEngine {
             s.pending_pos = pos;
             s.pending_len = n;
         } else if (n == 1 && rows == 1 && mode != 0 && (!cfg.has_mtp || pos > 0)) {
-            u32 key = (1u << 3) | (u32(mode > 0) << 1) | u32(mode == -1);
-            auto it = batch_graphs.find(key);
-            if (it == batch_graphs.end() && batch_graphs.size() < 64)
-                it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
+            const int splits = std_decode_splits(1, size_t(pos) + 1);
+            u32 key = std_decode_graph_key(1, splits, false, mode > 0, mode == -1);
+            auto *graph = batch_graphs.acquire(key, 64);
             auto exec_fn = [&] {
-                run_trunk<false>(1, false);
+                run_trunk<false>(1, false, splits);
                 run_head_rows(0, 1, 0);
                 if (cfg.has_mtp)
                     mtp_extend(work.tokens, work.norm, 1, false);
             };
-            if (it != batch_graphs.end())
-                it->second->submit(gpu, exec_fn);
+            if (graph)
+                graph->submit(gpu, exec_fn);
             else
                 exec_fn();
         } else {
-            run_trunk<false>(n, false);
+            run_trunk<false>(n, false, std_decode_splits(n, size_t(pos) + n));
             if (rows > 0) {
                 int start_row = n - rows;
                 for (int off = 0; off < rows; off += work.strip) {
@@ -5472,8 +5408,10 @@ struct StdEngine {
                          Winner *out_ranked, float *out_dense_logits, const int *dense_row_map, int b) {
         require(b > 0 && b <= MaxBatch && b <= batch, "Standard CUDA 并发批次超出容量");
         bool any_greedy = false, any_topk = false, any_dense = false;
+        size_t max_visible = 0;
         for (int r = 0; r < b; ++r) {
             sessions[r]->prepare(gpu, positions[r], 1);
+            max_visible = std::max(max_visible, positions[r] + 1);
             int k = topk_k[r];
             require(k >= -1 && k <= MaxTop, "Standard CUDA 批量输出模式超出范围");
             if (k == -1)
@@ -5499,8 +5437,9 @@ struct StdEngine {
         gpu.upload(work.batch_slots, pin->slots, size_t(b) * sizeof(StdBatchSlot));
         gpu.upload(work.tokens, pin->tokens, size_t(b) * sizeof(u32));
 
+        const int splits = std_decode_splits(b, max_visible);
         auto run_compute = [&] {
-            run_trunk<true>(b, false);
+            run_trunk<true>(b, false, splits);
             for (int off = 0; off < b; off += work.strip) {
                 int cnt = std::min(work.strip, b - off);
                 const __half2 *head_h2 = (b == 1 && off == 0) ? gpu.scratch_x16.as<__half2>() : nullptr;
@@ -5536,26 +5475,16 @@ struct StdEngine {
                                                                    mtp->pre_norm_emb, mtp->pre_norm_hidden,
                                                                    work.mtp_cat, cfg.hidden, cfg.rms_eps);
                 linear(gpu, mtp->fc, work.mtp_cat, work.mtp_hidden, b, work.xp, work.gsum);
-                bool k_lt = linear_uses_fp4_lt(gpu, mtp->layer.k, b);
-                bool k_lt8 = linear_uses_fp8_lt(gpu, mtp->layer.k, b);
-                bool k_blk8 = linear_uses_fp8_blk_w8a8(gpu, mtp->layer.k, b);
-                bool k_cb = linear_uses_cublas(gpu, mtp->layer.k, b);
+                bool k_lt = uses_any_lt(mtp->layer.k, b);
                 __half2 *m_h2 = (b == 1) ? gpu.scratch_x16.as<__half2>() : nullptr;
-                launch_rms(work.mtp_hidden, mtp->layer.in_norm, work.delta, b, k_lt || k_lt8, m_h2);
+                launch_rms(work.mtp_hidden, mtp->layer.in_norm, work.delta, b, k_lt, m_h2);
                 Matrix kv_m[2] = {mtp->layer.k, mtp->layer.v};
                 float *kv_o[2] = {work.k, work.v};
                 if (!linear_multi_small(gpu, kv_m, kv_o, 2, work.delta, b, work.xp, work.gsum, m_h2)) {
-                    bool share_x = (mtp->layer.k.pw != nullptr || mtp->layer.k.lt_w != nullptr);
                     linear(gpu, mtp->layer.k, work.delta, work.k, b, work.xp, work.gsum, false, false,
-                           k_lt || k_lt8, m_h2);
+                           k_lt, m_h2);
                     linear(gpu, mtp->layer.v, work.delta, work.v, b, work.xp, work.gsum,
-                           share_x && (mtp->layer.v.pw != nullptr || mtp->layer.v.lt_w != nullptr) &&
-                               mtp->layer.v.bits == mtp->layer.k.bits &&
-                               linear_uses_fp4_lt(gpu, mtp->layer.v, b) == k_lt &&
-                               linear_uses_fp8_lt(gpu, mtp->layer.v, b) == k_lt8 &&
-                               linear_uses_fp8_blk_w8a8(gpu, mtp->layer.v, b) == k_blk8 &&
-                               linear_uses_cublas(gpu, mtp->layer.v, b) == k_cb,
-                           false, false, m_h2);
+                           can_reuse_input(mtp->layer.k, mtp->layer.v, b), false, false, m_h2);
                 }
                 if (cfg.fp8_kv) {
                     std_prepare_qkv<true, true, true, false><<<dim3(cfg.kv_heads, b), cfg.head_dim, 0,
@@ -5578,12 +5507,10 @@ struct StdEngine {
         };
 
         if (!any_dense) {
-            u32 key = (u32(b) << 3) | (1u << 2) | (u32(any_topk) << 1) | u32(any_greedy);
-            auto it = batch_graphs.find(key);
-            if (it == batch_graphs.end() && batch_graphs.size() < 64)
-                it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-            if (it != batch_graphs.end())
-                it->second->submit(gpu, run_compute);
+            u32 key = std_decode_graph_key(b, splits, true, any_topk, any_greedy);
+            auto *graph = batch_graphs.acquire(key, 64);
+            if (graph)
+                graph->submit(gpu, run_compute);
             else
                 run_compute();
         } else {

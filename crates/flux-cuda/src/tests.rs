@@ -576,15 +576,13 @@ fn batched_mtp_matches_single_steps() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "用任意 Llama/Qwen2/Qwen3/Qwen3-MoE 权重验证单步解码、异构并发批解码及可选 PyTorch 参考对照"]
-fn standard_model_batch_and_reference() -> Result<()> {
+fn standard_fixture() -> Result<(Model, PathBuf)> {
     let path = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
     let kv = match env::var("NEUTRON_FLUX_KV").as_deref() {
         Ok("fp8") => flux_models::execution::KvFormat::Fp8,
         _ => flux_models::execution::KvFormat::Bf16,
     };
-    let mut model = Model::load(
+    let model = Model::load(
         &path,
         Options {
             decode: DecodeMode::Auto,
@@ -593,6 +591,72 @@ fn standard_model_batch_and_reference() -> Result<()> {
             ..Options::default()
         },
     )?;
+    Ok((model, path))
+}
+
+#[test]
+#[ignore = "用标准模型真实权重核对跨页、异长批次和 CUDA Graph 分片切换"]
+fn standard_page_decode_graph() -> Result<()> {
+    let (mut model, path) = standard_fixture()?;
+    let tokenizer = flux_models::text::Tokenizer::open(&path)?;
+    let ids = tokenizer
+        .encode_ordinary("Compare the output of the two inference paths. ")?
+        .into_iter()
+        .cycle()
+        .take(258)
+        .collect::<Vec<_>>();
+    let page = model.page_tokens();
+    let mut boundaries = vec![page, 64, 128, 256];
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    for boundary in boundaries {
+        let mut short = model.new_session()?;
+        let mut long = model.new_session()?;
+        model.prefill(&mut short, &ids, 15, Output::None)?;
+        model.prefill(&mut long, &ids, boundary - 1, Output::None)?;
+        let mut ref_short = model.fork(&short)?;
+        let mut ref_long = model.fork(&long)?;
+        for step in 0..3 {
+            let tokens = [ids[short.len()], ids[long.len()]];
+            // Dense host output forces eager execution with the same batch geometry.
+            let (expected, _) = model.forward_batch(
+                &mut [&mut ref_short, &mut ref_long],
+                &tokens,
+                &[Output::Last; 2],
+            )?;
+            // On replay, mask the eager winner to exercise dynamic slot data.
+            let masks: [u32; 2] = std::array::from_fn(|r| {
+                if step == 2 {
+                    winner(&expected[r].logits[0]) as u32
+                } else {
+                    u32::MAX
+                }
+            });
+            let heads = masks.map(|mask| Output::Greedy([mask, u32::MAX]));
+            let (got, _) = model.forward_batch(&mut [&mut short, &mut long], &tokens, &heads)?;
+            for (r, mask) in masks.into_iter().enumerate() {
+                let logits = &expected[r].logits[0];
+                let id = got[r].greedy[0];
+                ensure!(logits.iter().all(|x| x.is_finite()), "非有限参考输出");
+                ensure!(
+                    id != mask
+                        && logits
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &v)| i as u32 == mask || v <= logits[id as usize]),
+                    "page={page} boundary={boundary} step={step} row={r} 图重放与直接执行不一致"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "用任意 Llama/Qwen2/Qwen3/Qwen3-MoE 权重验证单步解码、异构并发批解码及可选 PyTorch 参考对照"]
+fn standard_model_batch_and_reference() -> Result<()> {
+    let (mut model, path) = standard_fixture()?;
+    let kv = model.options().kv;
     if let Some(ref_path) = env::var_os("NEUTRON_FLUX_STD_REFERENCE") {
         let bytes = fs::read(&ref_path)?;
         let data = SafeTensors::deserialize(&bytes)?;

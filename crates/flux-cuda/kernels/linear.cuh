@@ -1,5 +1,6 @@
 #pragma once
 #include "device.cuh"
+#include "lt_padding.h"
 #include "nvfp4_tuning.h"
 #include <cstring>
 #include <cub/block/block_radix_sort.cuh>
@@ -4257,23 +4258,47 @@ __global__ void quantize_x_bf16_to_fp8_lt(const bf16 * __restrict__ x, uint8_t *
 inline bool linear_uses_fp4_lt(const Device &gpu, const Matrix &w, int count) {
     if (gpu.fp4_lt_min_count <= 0 || (!w.pw && !w.lt_w) || (w.bits != 5 && w.bits != 10))
         return false;
-    if ((w.rows >= 65536 && !(w.lt_w && w.lt_sw)) || count < gpu.fp4_lt_min_count || (count & 15) != 0)
+    if ((w.rows >= 65536 && !(w.lt_w && w.lt_sw)) || count < gpu.fp4_lt_min_count)
         return false;
     if ((w.rows & 127) != 0 || (w.cols & 127) != 0)
         return false;
-    size_t x4_bytes = size_t(count) * size_t(w.cols >> 1);
-    size_t sx4_bytes = size_t(((count + 127) / 128) * 128) * size_t(w.cols >> 4);
-    return x4_bytes <= Device::ScratchX4Bytes && sx4_bytes <= Device::ScratchSX4Bytes;
+    return lt_rows_fit(count, w.rows, w.cols, true, w.lt_w && w.lt_sw, gpu.lt_pad,
+                       Device::ScratchX4Bytes, Device::ScratchSX4Bytes, Device::ScratchW4Bytes);
 }
 
 inline bool linear_uses_fp8_lt(const Device &gpu, const Matrix &w, int count) {
     if ((!w.pw && !w.lt_w) || w.bits != 9 || !w.fp8_per_tensor)
         return false;
-    if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count || (count & 15) != 0)
+    if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count)
         return false;
     if ((w.rows & 15) != 0 || (w.cols & 63) != 0)
         return false;
-    return size_t(count) * size_t(w.cols) <= Device::ScratchX4Bytes;
+    return lt_rows_fit(count, w.rows, w.cols, false, w.lt_w != nullptr, gpu.lt_pad,
+                       Device::ScratchX4Bytes, Device::ScratchSX4Bytes, Device::ScratchW4Bytes);
+}
+
+// Direct weights do not use scratch_w4. Stage the padded result there and expose
+// only real rows to the caller. All operations stay on the graph's compute stream.
+template <typename Run>
+inline void run_direct_lt(Device &gpu, const Matrix &w, int count, size_t input_stride,
+                          float *out, bf16 *out_bf16, Run run) {
+    void *dst = out_bf16 ? static_cast<void *>(out_bf16) : static_cast<void *>(out);
+    if ((count & 15) == 0) {
+        run(count, dst);
+        return;
+    }
+    const int padded = lt_rounded_rows(count);
+    // Both NVFP4 activation quantizers already zero the unused scale slots.
+    check(cudaMemsetAsync(gpu.scratch_x4.as<uint8_t>() + size_t(count) * input_stride, 0,
+                          size_t(padded - count) * input_stride, gpu.stream));
+    run(padded, gpu.scratch_w4.ptr);
+    // Report the first actual use per row count so A/B runs can detect fallback.
+    if (!gpu.lt_pad_reported[count]) {
+        gpu.lt_pad_reported.set(count);
+        std::fprintf(stderr, "nflux:lt-pad %d\n", count);
+    }
+    size_t bytes = size_t(count) * w.rows * (out_bf16 ? sizeof(bf16) : sizeof(float));
+    check(cudaMemcpyAsync(dst, gpu.scratch_w4.ptr, bytes, cudaMemcpyDeviceToDevice, gpu.stream));
 }
 
 inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, float *out, int count,
@@ -4306,7 +4331,7 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     }
 
     auto &algo_cache = gpu.lt_algorithms;
-    auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int r0, int strip) {
+    auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int strip, int n, void *c_ptr) {
         struct Descriptors {
             cublasLtMatmulDesc_t desc = nullptr;
             cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
@@ -4334,9 +4359,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
         auto &lA = handles.a, &lB = handles.b, &lC = handles.c;
         check(cublasLtMatrixLayoutCreate(&lA, CUDA_R_4F_E2M1, w.cols, strip, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, w.cols, count, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, count, w.rows));
-        void *c_ptr = out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0);
+        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, w.cols, n, w.cols));
+        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, n, w.rows));
 
         auto launch = [&](const cublasLtMatmulAlgo_t &algo) {
             return cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x4, lB, lt_sc + 3,
@@ -4346,7 +4370,7 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         // capture-only choices. All buffers on this path are cudaMalloc-aligned.
         bool tune = gpu.nvfp4_lt_tune && w.bits == 5 && w.lt_w && w.lt_sw &&
                     count >= Nvfp4Trial::MinRows && (reinterpret_cast<uintptr_t>(c_ptr) & 255) == 0;
-        LtAlgoKey key{tune ? 5 : 4, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
+        LtAlgoKey key{tune ? 5 : 4, strip, n, w.cols, w.rows, out_bf16 ? 1 : 0};
         auto it = algo_cache.find(key);
         if (tune && it == algo_cache.end()) {
             cudaStreamCaptureStatus capture;
@@ -4430,7 +4454,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
     if (w.lt_w && w.lt_sw) {
         // 零解包直通 Blackwell 1,290 TFLOPS 原生 FP4 Tensor Core！
-        run_matmul(w.lt_w, w.lt_sw, 0, w.rows);
+        run_direct_lt(gpu, w, count, w.cols >> 1, out, out_bf16,
+                      [&](int n, void *dst) { run_matmul(w.lt_w, w.lt_sw, w.rows, n, dst); });
         return;
     }
     uint8_t *w4 = gpu.scratch_w4.as<uint8_t>();
@@ -4445,7 +4470,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
             unpack_fp4_to_lt<true><<<ugrid, 128, 0, gpu.stream>>>(w, w4, sw4, r0, strip);
         else
             unpack_fp4_to_lt<false><<<ugrid, 128, 0, gpu.stream>>>(w, w4, sw4, r0, strip);
-        run_matmul(w4, sw4, r0, strip);
+        run_matmul(w4, sw4, strip, count,
+                   out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0));
     }
 }
 
@@ -4475,7 +4501,7 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     }
 
     auto &algo_cache = gpu.lt_algorithms;
-    auto run_matmul = [&](const uint8_t *a_ptr, int r0, int strip) {
+    auto run_matmul = [&](const uint8_t *a_ptr, int strip, int n, void *c_ptr) {
         cublasLtMatmulDesc_t desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
@@ -4491,11 +4517,10 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
         cublasLtMatrixLayout_t lA, lB, lC;
         check(cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, w.cols, strip, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, w.cols, count, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, count, w.rows));
-        void *c_ptr = out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0);
+        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, w.cols, n, w.cols));
+        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, n, w.rows));
 
-        LtAlgoKey key{8, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
+        LtAlgoKey key{8, strip, n, w.cols, w.rows, out_bf16 ? 1 : 0};
         auto it = algo_cache.find(key);
         if (it == algo_cache.end()) {
             cublasLtMatmulPreference_t pref;
@@ -4545,7 +4570,8 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
     if (w.lt_w) {
         // 零解包直通 Blackwell 828 TFLOPS 原生 FP8 Tensor Core（FAST_ACCUM + 自动择优）！
-        run_matmul(w.lt_w, 0, w.rows);
+        run_direct_lt(gpu, w, count, w.cols, out, out_bf16,
+                      [&](int n, void *dst) { run_matmul(w.lt_w, w.rows, n, dst); });
         return;
     }
     uint8_t *w8 = gpu.scratch_w4.as<uint8_t>();
@@ -4554,7 +4580,8 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         int strip = std::min(max_strip, w.rows - r0);
         dim3 ugrid((strip + 15) / 16, (k_groups + 3) / 4);
         unpack_fp8_to_lt<<<ugrid, 128, 0, gpu.stream>>>(w, w8, r0, strip);
-        run_matmul(w8, r0, strip);
+        run_matmul(w8, strip, count,
+                   out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0));
     }
 }
 #else
@@ -8733,10 +8760,12 @@ __device__ Winner best(Winner candidate) {
 }
 
 constexpr int VocabBlocks = Vocab / 256;
+// As in the CPU greedy scan, ignore NaNs but let an unmasked +inf win:
+// the final reduction then reports an invalid maximum instead of a different token.
 __global__ void local_best(const float *logits, Winner *winners, u32 a, u32 b) {
     u32 id = blockIdx.x * 256 + threadIdx.x;
     float x = logits[blockIdx.y * Vocab + id];
-    auto winner = best({id == a || id == b || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == a || id == b || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[blockIdx.y * VocabBlocks + blockIdx.x] = winner;
 }
@@ -8745,7 +8774,7 @@ __global__ void local_best_params(const Params *p, const float *logits, Winner *
     u32 id = blockIdx.x * 256 + threadIdx.x;
     pdl_wait();
     float x = logits[blockIdx.y * Vocab + id];
-    auto winner = best({id == p->mask0 || id == p->mask1 || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == p->mask0 || id == p->mask1 || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[blockIdx.y * VocabBlocks + blockIdx.x] = winner;
     pdl_signal();
@@ -8935,7 +8964,7 @@ __global__ void local_best_batch(const BatchSlot * __restrict__ slots, int row_o
         return;
     u32 id = blockIdx.x * 256 + threadIdx.x;
     float x = logits[size_t(row) * Vocab + id];
-    auto winner = best({id == bs.mask0 || id == bs.mask1 || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == bs.mask0 || id == bs.mask1 || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[size_t(row) * VocabBlocks + blockIdx.x] = winner;
 }
