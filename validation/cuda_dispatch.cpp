@@ -5,6 +5,20 @@
 #include <limits>
 
 using flux::Dispatch;
+using flux::KernelLimits;
+static_assert(!KernelLimits{8, 0, 0}.fp8_lt());
+static_assert(!KernelLimits{8, 6, 0}.fp8_lt());
+static_assert(KernelLimits{8, 9, 0}.fp8_lt());
+static_assert(!KernelLimits{8, 9, 0}.fp4_lt());
+static_assert(KernelLimits{9, 0, 0}.fp8_lt());
+static_assert(!KernelLimits{9, 0, 0}.fp4_lt());
+static_assert(KernelLimits{10, 0, 0}.fp4_lt());
+static_assert(KernelLimits{12, 0, 0}.fp4_lt());
+static_assert(!KernelLimits{12, 0, 49 * 1024 - 1}.m37());
+static_assert(KernelLimits{12, 0, 49 * 1024}.m37());
+static_assert(!KernelLimits{12, 0, 64 * 1024 - 1}.fa2_d256());
+static_assert(KernelLimits{12, 0, 64 * 1024}.fa2_d256());
+
 constexpr int MiB = 1 << 20;
 constexpr Dispatch pro({12, 188, 128 * MiB, 0});
 constexpr Dispatch smaller({12, 170, 96 * MiB, 0});
@@ -18,6 +32,16 @@ static_assert(pro.fp8_splits(176, 16, false) == 4);
 static_assert(smaller.fp8_splits(326, 16, false) == 1);
 static_assert(smaller.fp8_splits(16, 7, false) == 1);
 static_assert(smaller.m37_ctas == 145);
+static_assert(smaller.affine_splits(15, 2, 128) == 8);
+static_assert(smaller.affine_splits(14, 2, 128) == 16);
+static_assert(smaller.affine_splits(30, 4, 32) == 1);
+static_assert(smaller.affine_splits(29, 4, 32) == 8);
+static_assert(smaller.affine_splits(1, 2, 33) == 1);
+static_assert(smaller.affine_splits(1, 2, 136) == 8);
+static_assert(!smaller.narrow_gemv(6144));
+static_assert(smaller.narrow_gemv(5120));
+static_assert(!smaller.wide_packed(128));
+static_assert(!smaller.wide_multi(512));
 static_assert(smaller.packed_width(176, 4) == 4);
 static_assert(pro.packed_width(176, 4) == 2);
 
@@ -65,6 +89,14 @@ int main() {
     // Match the old branch conditions, including both sides of each cutoff.
     for (const auto &policy : {pro, baseline, unknown}) {
         assert(policy.m37_ctas == 160);
+        assert(policy.narrow_gemv(6144) && !policy.narrow_gemv(6145));
+        assert(policy.wide_packed(128) && !policy.wide_packed(129));
+        assert(policy.wide_multi(512) && !policy.wide_multi(513));
+        assert(policy.affine_splits(16, 2, 128) == 16);
+        assert(policy.affine_splits(17, 2, 128) == 8);
+        assert(policy.affine_splits(32, 4, 32) == 8);
+        assert(policy.affine_splits(32, 5, 32) == 1);
+        assert(policy.affine_splits(33, 2, 32) == 1);
         for (int blocks = 1; blocks <= 512; ++blocks) {
             for (int k : {1, 7, 8, 15, 16, 128}) {
                 int expected = blocks < 188 && k >= 16 ? 4 : (blocks < 360 && k >= 8 ? 2 : 1);

@@ -9,7 +9,7 @@ mod trace;
 mod vision;
 mod weights;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use flux_models::{
@@ -257,21 +257,31 @@ pub struct Qwen4 {
     pending: Option<PendingBlock>,
 }
 
+pub(crate) fn draft_weights(options: &Options) -> Result<Option<(PathBuf, usize)>> {
+    if !matches!(options.decode, DecodeMode::Dflash2 | DecodeMode::Auto) {
+        return Ok(None);
+    }
+    let directory = options.draft.as_deref().context("缺少草稿模型目录")?;
+    dflash::validate_config(directory)?;
+    let path = directory.join("model.safetensors");
+    let file = std::fs::metadata(&path).with_context(|| format!("读取 {}", path.display()))?;
+    ensure!(
+        file.is_file() && file.len() > 0,
+        "无效的 DFlash2 权重文件 {}",
+        path.display()
+    );
+    Ok(Some((path, file.len() as usize)))
+}
+
 impl Qwen4 {
     pub(crate) fn load(root: &Path, gpu: Gpu, options: Options) -> Result<Self> {
         let model = Checkpoint::open(root)?;
         let use_mtp = options.decode == DecodeMode::Mtp;
-        let extra = match options.decode {
-            DecodeMode::Mtp => model.stats.mtp,
-            DecodeMode::Dflash2 | DecodeMode::Auto => std::fs::metadata(
-                options
-                    .draft
-                    .as_deref()
-                    .context("缺少草稿模型目录")?
-                    .join("model.safetensors"),
-            )?
-            .len() as usize,
-            DecodeMode::Plain => 0,
+        let draft = draft_weights(&options)?;
+        let extra = if use_mtp {
+            model.stats.mtp
+        } else {
+            draft.as_ref().map_or(0, |(_, bytes)| *bytes)
         };
         let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count() + usize::from(use_mtp);
         let kv_bytes = kv_layers
@@ -307,14 +317,9 @@ impl Qwen4 {
             None
         };
         let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
-        let draft = match options.decode {
-            DecodeMode::Dflash2 | DecodeMode::Auto => Some(DFlash::load(
-                &gpu,
-                options.draft.as_deref().context("缺少草稿模型目录")?,
-                &embedding,
-            )?),
-            DecodeMode::Plain | DecodeMode::Mtp => None,
-        };
+        let draft = draft
+            .map(|(path, _)| DFlash::load(&gpu, &path, &embedding))
+            .transpose()?;
         let mtp = use_mtp
             .then(|| Mtp::load(&gpu, &weights, &embedding))
             .transpose()?;

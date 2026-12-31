@@ -27,7 +27,7 @@ G4 和配备 48 GiB 统一内存的 M4 Pro 均已在一次请求内处理 **262,
 使用 Rust 1.90 或更高版本。Cargo 按编译目标为 `nflux` 选择一个原生后端。
 
 * **Apple Silicon** 使用支持 Metal 3.2 的 Xcode。运行 `xcrun metal --version` 时如提示缺少组件，可执行 `xcodebuild -downloadComponent MetalToolchain`。
-* **Linux 与 NVIDIA GPU** 使用 CUDA Toolkit、cuBLAS 和支持 C++17 的宿主编译器。实测环境为 CUDA 13 和 RTX PRO 6000 Blackwell Server Edition。工具链安装在其他目录时设置 `CUDA_HOME`，默认目录为 `/usr/local/cuda`。跨设备构建可用 `NFLUX_CUDA_ARCH` 指定目标架构，例如 `sm_120`。
+* **Linux 与 NVIDIA GPU** 使用 CUDA Toolkit、cuBLAS 和支持 C++17 的宿主编译器。已在 RTX PRO 6000 Blackwell Server Edition 上验证 CUDA 13，在 [RTX 5090](docs/BENCHMARKS.md#rtx-5090) 上验证 CUDA 12.8 和 13.2。[构建脚本](docs/CUDA.md#build-and-run)优先使用 `CUDA_HOME` 指定的工具链，未设置时依次在 `PATH` 和 `/usr/local/cuda` 中查找 `nvcc`。默认按可见 GPU 选择架构。跨设备构建可用 `NFLUX_CUDA_ARCH` 指定目标架构，例如 `sm_120`。
 
 ```sh
 git clone https://github.com/Proton1917/Neutron-Flux.git
@@ -35,11 +35,14 @@ cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 nflux backends
+nflux devices
 ```
 
 开发和性能分析用 `release`，保留源码行号。发布时运行 `cargo build --profile dist --locked`，使用 `target/dist/nflux`。两套配置的优化选项相同，发布版在链接时剥离符号。
 
-`nflux backends` 无需打开权重或初始化 GPU，以 JSON 输出当前构建的[能力表](#后端支持)。先按模型架构查看可用的 KV 缓存格式和解码器，再用 `nflux inspect --model "$MODEL"` 检查本机权重、分词器和设备。
+`nflux backends` 无需打开权重或初始化 GPU，以 JSON 输出当前构建的[能力表](#后端支持)。`nflux devices` 列出当前进程可见的设备、默认设备、内存信息和不可用的原因。
+
+用 `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` 核对本地检查点。`compatibility` 分别报告模型配置与设备可用性，列出请求参数、实际解析结果和不兼容原因。脚本可读取 `compatibility.compatible`。检查时不预留会话内存，实际可用上下文和并发还取决于加载后的剩余空间。
 
 将 `MODEL` 指向本机模型目录。权重分片、索引、配置与分词器放在一起。引擎从 `config.json` 读取模型架构，推理时无需安装 Python 或 MLX。
 

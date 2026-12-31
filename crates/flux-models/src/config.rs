@@ -3,6 +3,8 @@ use std::{fs, path::Path};
 use anyhow::{Context, Result, bail, ensure};
 use serde::Deserialize;
 
+use crate::{Inventory, WeightStats};
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum Architecture {
     Qwen4Moe,
@@ -53,29 +55,29 @@ impl ModelInfo {
         ) && self.text.mtp_num_hidden_layers > 0
     }
 
-    pub fn inventory(&self, root: &Path) -> Result<(usize, crate::WeightStats)> {
-        match self.architecture {
-            Architecture::Qwen4Moe => {
-                let model = crate::qwen4::Model::open(root)?;
-                Ok((model.shards.len(), model.stats))
-            }
-            Architecture::Llama
-            | Architecture::Qwen2
-            | Architecture::Qwen3
-            | Architecture::Qwen3Moe
-            | Architecture::Qwen35 => {
-                if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
-                    let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
-                    Ok((1, gguf.stats))
-                } else {
-                    let model = crate::standard::Checkpoint::open(root)?;
-                    Ok((model.shards.len(), model.stats))
-                }
-            }
+    pub fn inventory(&self, root: &Path) -> Result<(usize, WeightStats)> {
+        if let Some(path) = crate::gguf::resolve_gguf_path(root) {
+            return Ok((1, crate::gguf::GgufFile::open(&path)?.stats));
         }
+        let inventory = Inventory::safetensors(root, self.architecture)?;
+        Ok((inventory.shards, inventory.stats))
+    }
+
+    /// Read checkpoint metadata once, including the GGUF header when present.
+    pub fn inspect(root: &Path) -> Result<(Self, Inventory)> {
+        let (info, gguf) = Self::read(root)?;
+        let inventory = match gguf {
+            Some(stats) => Inventory::gguf(stats),
+            None => Inventory::safetensors(root, info.architecture)?,
+        };
+        Ok((info, inventory))
     }
 
     pub fn open(root: &Path) -> Result<Self> {
+        Ok(Self::read(root)?.0)
+    }
+
+    fn read(root: &Path) -> Result<(Self, Option<WeightStats>)> {
         if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
             let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
             let c = &gguf.config;
@@ -93,7 +95,7 @@ impl ModelInfo {
                 .and_then(|s| s.to_str())
                 .unwrap_or("gguf-model")
                 .to_lowercase();
-            return Ok(Self {
+            let info = Self {
                 id,
                 architecture: c.architecture,
                 text: TextConfig {
@@ -105,7 +107,8 @@ impl ModelInfo {
                     eos_token_id: serde_json::Value::from(gguf.eos_token_id()),
                     mtp_num_hidden_layers: 0,
                 },
-            });
+            };
+            return Ok((info, Some(gguf.stats)));
         }
         let path = root.join("config.json");
         let config: serde_json::Value = serde_json::from_slice(
@@ -154,10 +157,11 @@ impl ModelInfo {
             .filter(|s| !s.is_empty())
             .unwrap_or(path_label)
             .to_lowercase();
-        Ok(Self {
+        let info = Self {
             id,
             architecture,
             text,
-        })
+        };
+        Ok((info, None))
     }
 }

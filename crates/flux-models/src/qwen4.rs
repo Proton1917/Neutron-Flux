@@ -193,6 +193,13 @@ pub fn full_attention(layer: usize) -> bool {
     (layer + 1).is_multiple_of(4)
 }
 
+pub fn prepare_cuda(options: &mut crate::execution::Options, mlx: bool) -> Result<()> {
+    ensure!(mlx, "CUDA 后端需要 MLX affine 量化权重");
+    // 每批的 QSA 分数矩阵按上下文容量分配。
+    options.chunk_size = options.chunk_size.min(2048);
+    Ok(())
+}
+
 impl Model {
     pub fn open(root: &Path) -> Result<Self> {
         let (eos, mlx) =

@@ -186,6 +186,14 @@ pub trait Backend: MemoryPolicy + Sized + 'static {
     fn supports_batched_mtp(&self) -> bool {
         false
     }
+    /// Number of sessions that can be proposed and verified together.
+    fn max_spec_batch(&self) -> usize {
+        if self.supports_batched_mtp() {
+            self.max_batch()
+        } else {
+            0
+        }
+    }
     fn speculate_batch_greedy(
         &mut self,
         _sessions: &mut [&mut Self::Session],

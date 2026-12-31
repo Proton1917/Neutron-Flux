@@ -697,6 +697,7 @@ dependencies = [
  "flux-core",
  "flux-models",
  "safetensors",
+ "serde_json",
 ]
 
 [[package]]

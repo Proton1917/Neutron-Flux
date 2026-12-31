@@ -165,10 +165,17 @@ pub struct Standard {
     work: Work,
 }
 
+pub(crate) fn prepare(model: &mut Checkpoint, root: &Path, options: &mut Options) -> Result<()> {
+    layout::prepare(model, root)?;
+    // Bound the MoE and projection scratch buffers independently of context length.
+    options.chunk_size = options.chunk_size.min(llama::PAGE);
+    Ok(())
+}
+
 impl Standard {
     pub(crate) fn load(root: &Path, gpu: Gpu, mut options: Options) -> Result<Self> {
         let mut model = Checkpoint::open(root)?;
-        layout::prepare(&mut model, root)?;
+        prepare(&mut model, root, &mut options)?;
         let c = &model.config;
         let w = Weights::open(&gpu, &model)?;
         let embedding = w.matrix("model.embed_tokens", c.vocab_size, c.hidden_size)?;
@@ -181,8 +188,6 @@ impl Standard {
             .map(|i| Layer::load(&gpu, &w, i).with_context(|| format!("加载第 {i} 层")))
             .collect::<Result<_>>()?;
         let norm = w.vector("model.norm.weight", c.hidden_size)?;
-        // Bound the MoE and projection scratch buffers independently of context length.
-        options.chunk_size = options.chunk_size.min(llama::PAGE);
         let work = Work::new(&gpu, c, options.chunk_size)?;
         Ok(Self {
             gpu,

@@ -138,6 +138,52 @@ fn sampled_candidates() -> Result<()> {
 }
 
 #[test]
+#[ignore = "使用 validation/qwen4_router_reference.py 生成的 Qwen4 首层路由参考"]
+fn compare_first_layer_router() -> Result<()> {
+    const ROWS: usize = 256;
+    let path = env::var_os("NEUTRON_FLUX_ROUTER_REFERENCE")
+        .context("set NEUTRON_FLUX_ROUTER_REFERENCE")?;
+    let bytes = fs::read(path)?;
+    let data = SafeTensors::deserialize(&bytes)?;
+    let input = data.tensor("input_ids")?;
+    let selected = data.tensor("layers.0.route_indices")?;
+    let margin = data.tensor("layers.0.route_margin")?;
+    ensure!(
+        input.dtype() == Dtype::I64
+            && input.shape() == [ROWS]
+            && selected.dtype() == Dtype::I64
+            && selected.shape() == [ROWS, TOP_K]
+            && margin.dtype() == Dtype::F64
+            && margin.shape() == [ROWS],
+        "Qwen4 首层路由参考的形状或精度有误"
+    );
+    let ids = bytemuck::try_cast_slice::<_, i64>(input.data())?
+        .iter()
+        .map(|&id| u32::try_from(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected: &[[i64; TOP_K]] = bytemuck::try_cast_slice(selected.data())?;
+    let gaps: &[f64] = bytemuck::try_cast_slice(margin.data())?;
+    let mut model = model()?;
+    let mut session = model.new_session()?;
+    let mut routes = vec![0; LAYERS * ids.len() * TOP_K];
+    model.run_with_routes(&mut session, &ids, Output::None, &mut routes)?;
+    let first = routes[..ROWS * TOP_K].as_chunks::<TOP_K>().0;
+    for (row, (want, got)) in expected.iter().zip(first).enumerate() {
+        let mut actual = got.map(i64::from);
+        let mut reference = *want;
+        actual.sort_unstable();
+        reference.sort_unstable();
+        ensure!(
+            actual == reference,
+            "首层第 {row} 行路由不一致，CPU {want:?}，CUDA {got:?}，FP64 边距 {}",
+            gaps[row]
+        );
+    }
+    println!("首层 Top-{TOP_K} 路由一致，共 {} 个位置", ids.len());
+    Ok(())
+}
+
+#[test]
 #[ignore = "使用真实检查点和 validation/qwen4_reference.py 的 CPU 参考文件"]
 fn compare_reference() -> Result<()> {
     let mut model = model()?;
@@ -514,6 +560,47 @@ fn batch_decode_matches_single_steps() -> Result<()> {
 }
 
 #[test]
+#[ignore = "用真实 Qwen4 检查点核对小工作区的批内 MTP 容量"]
+fn batched_mtp_small_workspace() -> Result<()> {
+    let root = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let mut model = Model::load(
+        &root,
+        Options {
+            decode: DecodeMode::Mtp,
+            context_length: 128,
+            chunk_size: 8,
+            ..Options::default()
+        },
+    )?;
+    assert_eq!(model.max_spec_batch(), 4);
+    let mut base = model.new_session()?;
+    let tokens = flux_models::text::Tokenizer::open(&root)?.encode_ordinary("Hello world")?;
+    let mask = [u32::MAX; 2];
+    let anchor = model
+        .prefill(&mut base, &tokens, tokens.len(), Output::Greedy(mask))?
+        .greedy[0];
+    let mut sessions = (0..5)
+        .map(|_| model.fork(&base))
+        .collect::<Result<Vec<_>>>()?;
+    let mut refs = sessions.iter_mut().collect::<Vec<_>>();
+    assert!(
+        model
+            .speculate_batch_greedy(&mut refs, &[anchor; 5], &[mask; 5], &[true; 5])
+            .is_err()
+    );
+    assert!(refs.iter().all(|s| s.len() == base.len()));
+    let (steps, _) =
+        model.speculate_batch_greedy(&mut refs[..4], &[anchor; 4], &[mask; 4], &[false; 4])?;
+    let expected = model.forward(&mut base, &[anchor], Output::Greedy(mask))?;
+    assert_eq!(steps.len(), 4);
+    for (draft, result) in steps {
+        assert_eq!(draft, None);
+        assert_eq!(result.greedy, expected.greedy);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "用真实检查点核对中小并发批内 1 步 MTP（含同批内部分接受、部分拒绝混合场景）与串行贪心解码逐词一致"]
 fn batched_mtp_matches_single_steps() -> Result<()> {
     let mut model = model()?;
@@ -830,15 +917,16 @@ fn standard_model_batch_and_reference() -> Result<()> {
                 got.push(replacement.unwrap_or(ver.greedy[cnt]));
             }
         }
-        println!(
-            "Standard MTP parity: {}/{} tokens exact, rounds={rounds}, drafted={drafted_total}, accepted_drafts={accepted_drafts}, avg_tok/round={:.2}",
-            got.len(),
-            expected.len(),
-            (got.len() - 1) as f64 / rounds as f64
-        );
+        let matched = got.iter().zip(&expected).filter(|(a, b)| a == b).count();
         ensure!(
             got == expected,
-            "Standard MTP 贪心输出与普通解码不一致:\n got={got:?}\n exp={expected:?}"
+            "Standard MTP 贪心输出与普通解码不一致，{matched}/{} 个位置匹配\n got={got:?}\n exp={expected:?}",
+            expected.len()
+        );
+        println!(
+            "Standard MTP parity: {matched}/{} tokens exact, rounds={rounds}, drafted={drafted_total}, accepted_drafts={accepted_drafts}, avg_tok/round={:.2}",
+            expected.len(),
+            (got.len() - 1) as f64 / rounds as f64
         );
     }
     Ok(())

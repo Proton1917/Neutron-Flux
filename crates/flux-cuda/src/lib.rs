@@ -1,12 +1,13 @@
 #![cfg(target_os = "linux")]
 
+mod devices;
 mod ffi;
 mod standard;
 #[cfg(test)]
 mod tests;
 mod vision;
 
-use std::ffi::{CStr, CString, c_void};
+use std::ffi::{CString, c_void};
 use std::path::Path;
 use std::ptr;
 
@@ -20,10 +21,13 @@ use flux_models::{
 };
 use safetensors::Dtype;
 
+pub use devices::devices;
 pub use flux_models::backend::CUDA as BACKEND;
 pub use flux_models::execution::{
     DecodeMode, DraftPlan, Forward, KvFormat, Options, Output, Proposal,
 };
+
+pub const KIND: flux_models::backend::BackendKind = flux_models::backend::BackendKind::Cuda;
 
 pub struct Memory {
     pub free: usize,
@@ -38,9 +42,15 @@ impl Memory {
         Ok(data)
     }
 
+    // 总预算和实时可用量均为 CUDA 上下文和临时分配保留相同余量。
+    const RESERVE_BYTES: usize = 1 << 30;
+
+    fn recommended(total: usize) -> u64 {
+        total.saturating_sub(Self::RESERVE_BYTES) as u64
+    }
+
     pub fn headroom(&self) -> usize {
-        // 留出一个 CUDA 上下文和临时分配的空间。
-        self.free.saturating_sub(1 << 30)
+        self.free.saturating_sub(Self::RESERVE_BYTES)
     }
 }
 
@@ -58,17 +68,13 @@ pub struct Gpu {
 
 impl Gpu {
     pub fn new() -> Result<Self> {
-        let mut name = [0; 256];
-        let mut caps = ffi::DeviceCaps::default();
-        ffi::check(unsafe { ffi::nf_device(name.as_mut_ptr(), name.len(), &mut caps) })?;
+        let (name, caps) = devices::current()?;
         let memory = Memory::read()?;
         Ok(Self {
             caps,
             info: DeviceInfo {
-                name: unsafe { CStr::from_ptr(name.as_ptr()) }
-                    .to_str()?
-                    .to_owned(),
-                recommended_bytes: memory.total.saturating_sub(1 << 30) as u64,
+                name,
+                recommended_bytes: Memory::recommended(memory.total),
                 max_buffer_bytes: memory.total,
                 allocated_bytes: 0,
             },
@@ -157,11 +163,9 @@ impl Drop for Qwen4Model {
 
 impl Qwen4Model {
     fn load(root: &Path, mut options: Options) -> Result<Self> {
-        // 每批的 QSA 分数矩阵按上下文容量分配。
-        options.chunk_size = options.chunk_size.min(2048);
         let mtp = options.decode == DecodeMode::Mtp;
         let weights = Checkpoint::open(root)?;
-        ensure!(weights.mlx(), "CUDA 后端需要 MLX affine 量化权重");
+        flux_models::qwen4::prepare_cuda(&mut options, weights.mlx())?;
         let storage = weights.ple_store(options.ple_mode, options.ple_cache_bytes)?;
         let device = Gpu::new()?;
         let mut handle = ptr::null_mut();
@@ -789,6 +793,7 @@ pub enum Model {
 
 impl Model {
     pub fn load(root: &Path, options: Options) -> Result<Self> {
+        let requested = options.decode;
         let (architecture, options) = crate::BACKEND.prepare(root, options)?;
         match architecture {
             Architecture::Qwen4Moe => Ok(Self::Qwen4(Box::new(Qwen4Model::load(root, options)?))),
@@ -797,7 +802,7 @@ impl Model {
             | Architecture::Qwen3
             | Architecture::Qwen3Moe
             | Architecture::Qwen35 => Ok(Self::Standard(Box::new(standard::StandardModel::load(
-                root, options,
+                root, options, requested,
             )?))),
         }
     }
@@ -860,10 +865,17 @@ impl Model {
     }
 
     pub fn supports_batched_mtp(&self) -> bool {
-        matches!(self, Self::Qwen4(m) if m.draft_width() > 1)
+        self.max_spec_batch() > 1
     }
 
-    /// 中小并发（B = 2..16）批内 1 步无损贪心 MTP 投机解码：单次并行草拟 + 并行双词验证 + 零重放提交。
+    pub fn max_spec_batch(&self) -> usize {
+        match self {
+            Self::Qwen4(m) => unsafe { ffi::nf_max_spec_batch(m.handle) },
+            Self::Standard(_) => 0,
+        }
+    }
+
+    /// 批内 1 步无损贪心 MTP 投机解码：单次并行草拟 + 并行双词验证 + 零重放提交。
     pub fn speculate_batch_greedy(
         &mut self,
         sessions: &mut [&mut Session],
@@ -871,14 +883,13 @@ impl Model {
         masks: &[[u32; 2]],
         allow_two: &[bool],
     ) -> Result<flux_models::execution::SpecBatchStep> {
+        let max_spec_batch = self.max_spec_batch();
         let Self::Qwen4(m) = self else {
             bail!("当前架构不支持批内 MTP 投机解码");
         };
         let b = sessions.len();
         ensure!(
-            b > 0
-                && b <= 16
-                && m.draft_width() > 1
+            (1..=max_spec_batch).contains(&b)
                 && anchors.len() == b
                 && masks.len() == b
                 && allow_two.len() == b,

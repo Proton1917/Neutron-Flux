@@ -1,0 +1,91 @@
+diff --git a/crates/flux-cuda/kernels/device.cuh b/crates/flux-cuda/kernels/device.cuh
+--- a/crates/flux-cuda/kernels/device.cuh
++++ b/crates/flux-cuda/kernels/device.cuh
+@@ -136,10 +136,10 @@
+ }
+
+ struct RustKernels {
+-    enum Slot { SplitOne, SplitMany, LinearOne, LinearMany, Gate, Fp8, Multi, Count };
++    enum Slot { SplitOne, SplitMany, LinearOne, LinearMany, Gate, Fp8, Multi, ExpertUp, ExpertDown, Count };
+     static constexpr const char *names[Count] = {
+         "collapse_splits_1", "collapse_splits_8", "gemv_ordered_1", "gemv_ordered_8",
+-        "gate_siblings", "fp8_aligned", "multi_aligned"};
++        "gate_siblings", "fp8_aligned", "multi_aligned", "expert_up_pair", "expert_down_direct"};
+     CUmodule module = nullptr;
+     CUfunction functions[Count]{};
+     std::bitset<Count> reported;
+@@ -166,9 +166,9 @@
+     }
+     ~RustKernels() { if (module) cuModuleUnload(module); }
+
+-    template <class... Args> void run(Slot slot, cudaStream_t stream, int blocks, int threads, Args... args) {
++    template <class... Args> void run(Slot slot, cudaStream_t stream, dim3 blocks, int threads, Args... args) {
+         void *params[] = {&args...};
+-        check_driver(cuLaunchKernel(functions[slot], blocks, 1, 1, threads, 1, 1, 0, stream, params, nullptr));
++        check_driver(cuLaunchKernel(functions[slot], blocks.x, blocks.y, blocks.z, threads, 1, 1, 0, stream, params, nullptr));
+         if (!reported[slot]) {
+             std::fprintf(stderr, "nflux:simt %s\n", names[slot]);
+             reported.set(slot);
+diff --git a/crates/flux-cuda/kernels/linear.cuh b/crates/flux-cuda/kernels/linear.cuh
+--- a/crates/flux-cuda/kernels/linear.cuh
++++ b/crates/flux-cuda/kernels/linear.cuh
+@@ -7799,13 +7799,15 @@
+             else
+                 launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, true>, mm, (const uint4 *)xp, n);
+         } else {
+-            if (gpu.rust.module && !gpu.dispatch.wide_multi(total_tiles) &&
+-                count == 3 && cols % 128 == 0 && !((mats[0].rows | mats[1].rows | mats[2].rows) & 15)) {
++            const auto &a = mm.m[0], &b = mm.m[1], &c = mm.m[2];
++            // The zero-initialized third slot contributes no tiles in a pair.
++            if (gpu.rust.module && !gpu.dispatch.wide_multi(total_tiles) && cols % 128 == 0 &&
++                !((a.rows | b.rows | c.rows) & 15) &&
++                !((uintptr_t(a.lt_w) | uintptr_t(b.lt_w) | uintptr_t(c.lt_w)) & 15) && !(uintptr_t(xp) & 7)) {
+                 gpu.rust.run(RustKernels::Multi, gpu.stream.value, total_tiles, 128,
+-                             mats[0].lt_w, mats[0].fp8_blk_s, mats[1].lt_w, mats[1].fp8_blk_s,
+-                             mats[2].lt_w, mats[2].fp8_blk_s, xp, outs[0], outs[1], outs[2],
+-                             mats[0].rows, mats[1].rows, mats[2].rows, cols, n,
+-                             mats[0].fp8_w_scale, mats[1].fp8_w_scale, mats[2].fp8_w_scale, 0);
++                             a.lt_w, a.fp8_blk_s, b.lt_w, b.fp8_blk_s, c.lt_w, c.fp8_blk_s, xp,
++                             mm.out[0], mm.out[1], mm.out[2], a.rows, b.rows, c.rows, cols, n,
++                             a.fp8_w_scale, b.fp8_w_scale, c.fp8_w_scale, 0);
+                 return true;
+             }
+             if (cols % 128 == 0 && !((mm.m[0].rows | mm.m[1].rows | mm.m[2].rows) & 15) &&
+diff --git a/crates/flux-cuda/kernels/moe.cuh b/crates/flux-cuda/kernels/moe.cuh
+--- a/crates/flux-cuda/kernels/moe.cuh
++++ b/crates/flux-cuda/kernels/moe.cuh
+@@ -1080,7 +1080,24 @@
+                 if (n > 1)
+                     group_small_experts<<<1, 256, 0, gpu.stream>>>(ids, n, groups);
+             }
+-            if (gate_s.pw && up_s.pw && down_s.pw && gate_s.bits == 4) {
++            const bool fused = gate_s.pw && up_s.pw && down_s.pw && gate_s.bits == 4;
++            auto affine = [](const Matrix &m) {
++                return m.bits == 4 && m.group == 64 && m.pw && m.psb &&
++                       m.rows % 16 == 0 && m.cols % 64 == 0;
++            };
++            if (gpu.rust.module && affine(gate) && affine(up) && affine(down) &&
++                (!fused || (affine(gate_s) && affine(up_s) && affine(down_s)))) {
++                constexpr int top = 8; // slots emitted per row by top_experts
++                int entries = n * top + int(fused);
++                gpu.rust.run(RustKernels::ExpertUp, gpu.stream.value, dim3(gate.rows / 16, entries), 512,
++                             gate.pw, gate.psb, up.pw, up.psb, xp, gsum, ids, inner, groups.slots,
++                             groups.tiles, groups.length, gate_s.pw, gate_s.psb, up_s.pw, up_s.psb,
++                             shared, n, int(fused), gate.rows, gate.cols, top);
++                gpu.rust.run(RustKernels::ExpertDown, gpu.stream.value, dim3(down.rows / 16, entries), 128,
++                             down.pw, down.psb, inner, ids, routed, groups.slots, groups.tiles,
++                             groups.length, down_s.pw, down_s.psb, shared, out,
++                             n, int(fused), down.rows, down.cols, top);
++            } else if (fused) {
+                 launch_pdl(dim3(512 / 16, n * 8 + 1), 256, gpu.stream, moe_up_k16<8, true>, gate, up,
+                            gate_s, up_s, (const uint4 *)xp, (const float4 *)gsum, (const u32 *)ids, groups,
+                            inner, shared, n);
+@@ -1094,6 +1111,8 @@
+                 launch_pdl(dim3(Hidden / 16, n * 8), 128, gpu.stream, moe_down_k16<4, false>, down, down_s,
+                            (const float *)inner, (const float *)shared, (const u32 *)ids, groups, routed,
+                            out, n);
++            }
++            if (!fused) {
+                 if (gate_s.pw && up_s.pw && down_s.pw && gate_s.bits == 8) {
+                     launch_pdl(512 / 16, 256, gpu.stream, shared_up_k16_8bit<8>, gate_s, up_s,
+                                (const uint4 *)xp, (const float4 *)gsum, shared, n);

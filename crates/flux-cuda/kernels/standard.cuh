@@ -263,6 +263,65 @@ __global__ void std_rms(const float * __restrict__ x, const bf16 * __restrict__ 
     pdl_signal();
 }
 
+constexpr int DecodeRmsThreads = 256;
+constexpr int DecodeRmsWidth = 4 * DecodeRmsThreads;
+constexpr int DecodeRmsSlots = 8;
+
+// Keep one logical lane per four columns and the original reduction order.
+// One CTA handles one residual row. Static slots let the compiler keep both
+// the residual and scale fragments in registers until the RMS is known.
+template <bool ZeroCentered>
+__global__ void std_decode_add_rms(float * __restrict__ residual, const float * __restrict__ delta,
+                                   const bf16 * __restrict__ weight, float * __restrict__ out,
+                                   int hidden, float eps, __half2 * __restrict__ packed) {
+    constexpr int capacity = DecodeRmsSlots;
+    const int groups = hidden / DecodeRmsWidth;
+    const int base = int(blockIdx.x) * (hidden / 4) + int(threadIdx.x);
+    float4 values[capacity];
+    uint2 scales[capacity];
+#pragma unroll
+    for (int g = 0; g < capacity; ++g)
+        if (g < groups)
+            scales[g] = reinterpret_cast<const uint2 *>(weight)[threadIdx.x + DecodeRmsThreads * g];
+    pdl_wait();
+    float sum = 0.f;
+#pragma unroll
+    for (int g = 0; g < capacity; ++g) {
+        if (g >= groups)
+            continue;
+        const int i = base + g * DecodeRmsThreads;
+        float4 a = reinterpret_cast<float4 *>(residual)[i];
+        float4 b = reinterpret_cast<const float4 *>(delta)[i];
+        float4 v = make_float4(a.x + b.x, a.y + b.y, a.z + b.z, a.w + b.w);
+        values[g] = v;
+        reinterpret_cast<float4 *>(residual)[i] = v;
+        sum = fmaf(v.x, v.x, fmaf(v.y, v.y, fmaf(v.z, v.z, fmaf(v.w, v.w, sum))));
+    }
+    const float r = rsqrtf(reduce(sum) / float(hidden) + eps);
+#pragma unroll
+    for (int g = 0; g < capacity; ++g) {
+        if (g >= groups)
+            continue;
+        const int i = base + g * DecodeRmsThreads;
+        float4 v = values[g];
+        float2 w0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&scales[g].x));
+        float2 w1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162 *>(&scales[g].y));
+        if constexpr (ZeroCentered) {
+            w0.x += 1.f; w0.y += 1.f;
+            w1.x += 1.f; w1.y += 1.f;
+        }
+        float4 o = make_float4(v.x * r * w0.x, v.y * r * w0.y, v.z * r * w1.x, v.w * r * w1.y);
+        reinterpret_cast<float4 *>(out)[i] = o;
+        if (packed) {
+            __half2 lo = __float22half2_rn(make_float2(clamp_f16(o.x * .25f), clamp_f16(o.y * .25f)));
+            __half2 hi = __float22half2_rn(make_float2(clamp_f16(o.z * .25f), clamp_f16(o.w * .25f)));
+            reinterpret_cast<uint2 *>(packed)[i] = make_uint2(*reinterpret_cast<u32 *>(&lo),
+                                                             *reinterpret_cast<u32 *>(&hi));
+        }
+    }
+    pdl_signal();
+}
+
 template <bool ZeroCentered = false>
 __global__ void std_add_rms(float * __restrict__ residual, const float * __restrict__ delta,
                             const bf16 * __restrict__ weight, float * __restrict__ out, int hidden,
@@ -1528,17 +1587,18 @@ inline void launch_std_attn_dim(Device &gpu, const StdParams *p, int layer, int 
                                 int kv_heads, int n, const float *q, float *partial, float *out,
                                 size_t partial_cap, int splits) {
     if constexpr (!BatchMode) {
-        if (n >= 64) {
+        if (n >= 64 && (HeadDim != 256 || gpu.limits.fa2_d256())) {
             if constexpr (HeadDim == 256) {
                 if (!gpu.fa2_smem_ready[Fp8Kv]) {
                     check(cudaFuncSetAttribute(std_attn_prefill_fa2_d256<Fp8Kv>,
-                                               cudaFuncAttributeMaxDynamicSharedMemorySize, 65536));
+                                               cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                               KernelLimits::Fa2D256Bytes));
                     gpu.fa2_smem_ready[Fp8Kv] = true;
                 }
                 int gqa = q_heads / kv_heads;
                 bool pair_gqa = ((gqa & 1) == 0);
                 dim3 grid(pair_gqa ? (q_heads / 2) : q_heads, pair_gqa ? ((n + 31) / 32) : ((n + 63) / 64));
-                std_attn_prefill_fa2_d256<Fp8Kv><<<grid, 128, 65536, gpu.stream>>>(
+                std_attn_prefill_fa2_d256<Fp8Kv><<<grid, 128, KernelLimits::Fa2D256Bytes, gpu.stream>>>(
                     p, layer, pos_offset, q_heads, kv_heads, n, q, out);
             } else {
                 std_attn_prefill_fa2<HeadDim, Fp8Kv><<<dim3(q_heads, (n + 63) / 64), 128, 0, gpu.stream>>>(
@@ -2950,6 +3010,9 @@ __global__ void std_gdn_conv_prepare(const StdParams *p, int lin_layer, int key_
             float v = abs_p < 0 ? 0.f
                                 : (j >= 0 ? raw[size_t(j) * conv_dim + col]
                                           : float(conv_base[size_t(abs_p % StdConvHist) * conv_dim + col]));
+            // 验证块内的历史值与单步解码写入卷积环的精度一致。
+            if (replay_kv && j >= 0)
+                v = float(bf16(v));
             sum = fmaf(v, float(conv_w[col * 4 + t]), sum);
         }
         sum = fmaf(cur, float(conv_w[col * 4 + 3]), sum);
@@ -3100,18 +3163,19 @@ __device__ __forceinline__ void gdn_store_state_bf16(uint2 *ptr, float4 s) {
     __stcs(ptr, make_uint2(*reinterpret_cast<const u32 *>(&lo), *reinterpret_cast<const u32 *>(&hi)));
 }
 
-__device__ __forceinline__ float4 gdn_load_state_int8(const void *base, int lin_layer, int val_dim,
-                                                      int channel, int lane) {
-    const uint8_t *lp = reinterpret_cast<const uint8_t *>(base) + size_t(lin_layer) * (size_t(val_dim) * 132);
-    u32 packed = __ldcs(reinterpret_cast<const u32 *>(lp + size_t(channel) * 128) + lane);
-    float sc = __ldg(reinterpret_cast<const float *>(lp + size_t(val_dim) * 128) + channel);
-    return make_float4(float(int8_t(packed & 0xffu)) * sc, float(int8_t((packed >> 8) & 0xffu)) * sc,
-                       float(int8_t((packed >> 16) & 0xffu)) * sc,
-                       float(int8_t((packed >> 24) & 0xffu)) * sc);
-}
+struct GdnInt8 {
+    u32 packed;
+    float scale;
 
-__device__ __forceinline__ void gdn_store_state_int8(void *base, int lin_layer, int val_dim, int channel,
-                                                     int lane, float4 s) {
+    __device__ float4 decode() const {
+        return make_float4(float(int8_t(packed & 0xffu)) * scale,
+                           float(int8_t((packed >> 8) & 0xffu)) * scale,
+                           float(int8_t((packed >> 16) & 0xffu)) * scale,
+                           float(int8_t((packed >> 24) & 0xffu)) * scale);
+    }
+};
+
+__device__ __forceinline__ GdnInt8 gdn_pack_state_int8(float4 s) {
     float am = fmaxf(fmaxf(fabsf(s.x), fabsf(s.y)), fmaxf(fabsf(s.z), fabsf(s.w)));
     am = warp_max(am);
     float sc = am > 0.f ? (am * (1.f / 127.f)) : 0.f;
@@ -3122,10 +3186,40 @@ __device__ __forceinline__ void gdn_store_state_int8(void *base, int lin_layer, 
     int q3 = max(-127, min(127, __float2int_rn(s.w * inv)));
     u32 packed = (u32(q0) & 0xffu) | ((u32(q1) & 0xffu) << 8) | ((u32(q2) & 0xffu) << 16) |
                  ((u32(q3) & 0xffu) << 24);
+    return {packed, sc};
+}
+
+__device__ __forceinline__ void gdn_write_int8(void *base, int lin_layer, int val_dim, int channel,
+                                              int lane, GdnInt8 s) {
     uint8_t *lp = reinterpret_cast<uint8_t *>(base) + size_t(lin_layer) * (size_t(val_dim) * 132);
-    __stcs(reinterpret_cast<u32 *>(lp + size_t(channel) * 128) + lane, packed);
+    __stcs(reinterpret_cast<u32 *>(lp + size_t(channel) * 128) + lane, s.packed);
     if (lane == 0)
-        reinterpret_cast<float *>(lp + size_t(val_dim) * 128)[channel] = sc;
+        reinterpret_cast<float *>(lp + size_t(val_dim) * 128)[channel] = s.scale;
+}
+
+__device__ __forceinline__ float4 gdn_load_state_int8(const void *base, int lin_layer, int val_dim,
+                                                      int channel, int lane, void *checkpoint = nullptr) {
+    const uint8_t *lp = reinterpret_cast<const uint8_t *>(base) + size_t(lin_layer) * (size_t(val_dim) * 132);
+    GdnInt8 s{__ldcs(reinterpret_cast<const u32 *>(lp + size_t(channel) * 128) + lane),
+              __ldg(reinterpret_cast<const float *>(lp + size_t(val_dim) * 128) + channel)};
+    if (checkpoint)
+        gdn_write_int8(checkpoint, lin_layer, val_dim, channel, lane, s);
+    return s.decode();
+}
+
+__device__ __forceinline__ void gdn_store_state_int8(void *base, int lin_layer, int val_dim, int channel,
+                                                     int lane, float4 s) {
+    gdn_write_int8(base, lin_layer, val_dim, channel, lane, gdn_pack_state_int8(s));
+}
+
+// 验证和部分提交都在相邻 token 间模拟单步状态的写回与读出。
+template <int StateMode>
+__device__ __forceinline__ float4 gdn_between_steps(float4 s) {
+    if constexpr (StateMode == 2)
+        return gdn_pack_state_int8(s).decode();
+    if constexpr (StateMode == 1)
+        return make_float4(float(bf16(s.x)), float(bf16(s.y)), float(bf16(s.z)), float(bf16(s.w)));
+    return s;
 }
 
 // Qwen3.5 GatedDeltaNet 递归态更新核（支持 StateMode: 0=FP32, 1=BF16, 2=每通道对称 INT8）。
@@ -3147,9 +3241,7 @@ __global__ void std_gdn_delta_rule(const StdParams *p, int lin_layer, int n, int
     size_t elem_off = size_t(lin_layer) * state_per_layer + size_t(channel) * 128 + lane * 4;
     float4 state;
     if constexpr (StateMode == 2) {
-        state = gdn_load_state_int8(p->recurrent, lin_layer, val_dim, channel, lane);
-        if (p->checkpoints)
-            gdn_store_state_int8(p->checkpoints, lin_layer, val_dim, channel, lane, state);
+        state = gdn_load_state_int8(p->recurrent, lin_layer, val_dim, channel, lane, p->checkpoints);
     } else if constexpr (StateMode == 1) {
         uint2 *cell = reinterpret_cast<uint2 *>(reinterpret_cast<bf16 *>(p->recurrent) + elem_off);
         state = gdn_load_state_bf16(cell);
@@ -3205,6 +3297,8 @@ __global__ void std_gdn_delta_rule(const StdParams *p, int lin_layer, int n, int
         }
     } else {
         for (int r = 0; r < n; ++r) {
+            if (r && p->checkpoints)
+                state = gdn_between_steps<StateMode>(state);
             const float *row = qkv + size_t(r) * conv_dim;
             float4 q = *reinterpret_cast<const float4 *>(row + k_off);
             float4 key = *reinterpret_cast<const float4 *>(row + key_dim + k_off);
@@ -3388,6 +3482,8 @@ __global__ void std_gdn_commit_replay(const StdParams *p, int accepted, int key_
     const float *lab = replay_ab + size_t(lin_layer) * DraftWidth * (2 * v_heads);
     int k_off = k_head * 128 + lane * 4;
     for (int d = 0; d < accepted; ++d) {
+        if (d)
+            state = gdn_between_steps<StateMode>(state);
         const float *kv = lkv + size_t(d) * kv_stride;
         const float *ab = lab + size_t(d) * (2 * v_heads);
         float4 key = *reinterpret_cast<const float4 *>(kv + k_off);
@@ -4500,10 +4596,10 @@ struct StdEngine {
             layers.emplace_back(weights, cfg, "model.layers." + std::to_string(i), is_lin,
                                 cfg.layer_is_moe[i] != 0, is_lin ? lin_idx++ : -1,
                                 is_lin ? -1 : full_idx++);
+            weights.release_packed();
         }
         if (cfg.has_mtp)
             mtp = std::make_unique<StdMtp>(weights, cfg);
-        check(cudaStreamSynchronize(nullptr));
         weights.release_packed();
     }
 
@@ -4583,6 +4679,16 @@ struct StdEngine {
         u32 *ab = need_amax ? gpu.lt_scales.as<u32>() : nullptr;
         uint8_t *x8 = emit_fp8 ? gpu.scratch_x4.as<uint8_t>() : nullptr;
         float *sx = emit_fp8 ? gpu.scratch_sx4.as<float>() : nullptr;
+        if (n <= DraftWidth && cfg.hidden % DecodeRmsWidth == 0 && cfg.hidden <= DecodeRmsWidth * DecodeRmsSlots &&
+            !need_amax && !emit_fp8 && !x_bf16 && write_f32 && (n == 1 || !x_h2)) {
+            if (cfg.zero_centered_rms)
+                launch_pdl(n, DecodeRmsThreads, gpu.stream, std_decode_add_rms<true>, res, del, w, out, cfg.hidden,
+                           cfg.rms_eps, x_h2);
+            else
+                launch_pdl(n, DecodeRmsThreads, gpu.stream, std_decode_add_rms<false>, res, del, w, out, cfg.hidden,
+                           cfg.rms_eps, x_h2);
+            return;
+        }
         if (n == 1) {
             if (cfg.zero_centered_rms)
                 launch_pdl(1, 256, gpu.stream, std_add_rms<true>, res, del, w, out, cfg.hidden, cfg.rms_eps,
@@ -4682,6 +4788,24 @@ struct StdEngine {
     void run_linear_attn(const StdLayer &l, const float *norm_in, float *delta_out, int n,
                          bool record_replay, bool in_amax_ready = false, const __half2 *in_h2 = nullptr,
                          bool in_fp8_ready = false, const bf16 *in_bf16 = nullptr) {
+        bool small_ab = n <= DraftWidth && l.lin_a.bits == 16 && l.lin_b.bits == 16 &&
+                        !l.lin_a.dense && !l.lin_b.dense && (cfg.hidden & 7) == 0;
+        // These two narrow projections only read the normalized input. Let them
+        // overlap QKV/Z when they would otherwise leave some SMs idle.
+        bool parallel_ab = small_ab && cfg.lin_v_heads * 2 < gpu.dispatch.sms &&
+                           l.lin_qkv.lt_w && l.lin_z.lt_w;
+        auto gates = [&](const Stream &stream) {
+            launch_pdl(cfg.lin_v_heads * 2, 256, stream, std_gdn_ab_bf16_small<8>,
+                       reinterpret_cast<const bf16 *>(l.lin_a.packed),
+                       reinterpret_cast<const bf16 *>(l.lin_b.packed), norm_in, work.lin_a, work.lin_b,
+                       cfg.lin_v_heads, cfg.hidden, n);
+        };
+        if (parallel_ab) {
+            check(cudaEventRecord(gpu.ev1.value, gpu.stream));
+            check(cudaStreamWaitEvent(gpu.aux, gpu.ev1.value, 0));
+            gates(gpu.aux);
+            check(cudaEventRecord(gpu.ev2.value, gpu.aux));
+        }
         Matrix qkvz_m[2] = {l.lin_qkv, l.lin_z};
         float *qkvz_o[2] = {work.lin_qkv, work.lin_z};
         if (!linear_multi_small(gpu, qkvz_m, qkvz_o, 2, norm_in, n, work.xp, work.gsum, in_h2)) {
@@ -4690,12 +4814,10 @@ struct StdEngine {
             linear(gpu, l.lin_z, norm_in, work.lin_z, n, work.xp, work.gsum,
                    can_reuse_input(l.lin_qkv, l.lin_z, n), false, false, in_h2);
         }
-        if (n <= DraftWidth && l.lin_a.bits == 16 && l.lin_b.bits == 16 && !l.lin_a.dense && !l.lin_b.dense &&
-            (cfg.hidden & 7) == 0) {
-            launch_pdl(cfg.lin_v_heads * 2, 256, gpu.stream, std_gdn_ab_bf16_small<8>,
-                       reinterpret_cast<const bf16 *>(l.lin_a.packed),
-                       reinterpret_cast<const bf16 *>(l.lin_b.packed), norm_in, work.lin_a, work.lin_b,
-                       cfg.lin_v_heads, cfg.hidden, n);
+        if (parallel_ab) {
+            check(cudaStreamWaitEvent(gpu.stream, gpu.ev2.value, 0));
+        } else if (small_ab) {
+            gates(gpu.stream);
         } else {
             linear(gpu, l.lin_a, norm_in, work.lin_a, n, work.xp, work.gsum, false);
             linear(gpu, l.lin_b, norm_in, work.lin_b, n, work.xp, work.gsum, false);
@@ -4817,7 +4939,7 @@ struct StdEngine {
         bool up_same = can_reuse_input(l.gate, l.up, n);
         size_t total = size_t(n) * cfg.intermediate;
         bool d_blk8 = linear_uses_fp8_blk_w8a8(gpu, l.down, n);
-        bool d_fp4 = linear_uses_fp4_lt(gpu, l.down, n) && total <= Device::ScratchX16Elems;
+        bool d_fp4 = linear_uses_fp4_lt(gpu, l.down, n) && total <= gpu.scratch_x16.bytes / sizeof(bf16);
         // Keep the validated intermediate precision independent of the GPU's SM count.
         bool gate_bf16_ok = g_lt || g_lt8 ||
                             (g_blk8 && (l.gate.rows >> 6) * ((n + 63) / 64) >= Dispatch::ReferenceSMs);
@@ -4867,7 +4989,7 @@ struct StdEngine {
                                                                                  work.hidden, cfg.hidden);
         __half2 *h2_0 = (n == 1) ? gpu.scratch_x16.as<__half2>() : nullptr;
         __half2 *h2_1 = (n == 1) ? (gpu.scratch_x16.as<__half2>() + 32768) : nullptr;
-        bool can_norm_bf16 = (n >= 128) && (size_t(n) * size_t(cfg.hidden) <= Device::ScratchX16Elems);
+        bool can_norm_bf16 = (n >= 128) && (size_t(n) * size_t(cfg.hidden) <= gpu.scratch_x16.bytes / sizeof(bf16));
         bool in0_lt = layer_in_uses_lt(0, n);
         bool in0_blk8 = layer_in_uses_blk8(0, n);
         bf16 *in0_b = (can_norm_bf16 && in0_lt) ? gpu.scratch_x16.as<bf16>() : nullptr;

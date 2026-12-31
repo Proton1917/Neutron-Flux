@@ -1,6 +1,6 @@
 use std::{
     io::{self, BufRead, IsTerminal, Write},
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::Arc,
     time::Instant,
 };
@@ -9,9 +9,9 @@ use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
-use flux_models::{ModelInfo, ple::PleMode, text::Tokenizer};
+use flux_models::{ModelInfo, backend::DeviceReport, ple::PleMode, text::Tokenizer};
 use flux_runtime::Runtime;
-use flux_runtime::backend::{BACKEND, DecodeMode, Gpu, KvFormat, Options};
+use flux_runtime::backend::{BACKEND, DecodeMode, KvFormat, Options, devices};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -30,10 +30,12 @@ struct Cli {
 enum Command {
     /// 列出当前构建的后端与模型选项，无需加载权重或初始化设备
     Backends,
-    /// 检查分片、模型配置、分词器和 GPU
+    /// 枚举当前进程可见的设备，报告默认设备和硬件能力
+    Devices,
+    /// 检查模型、分词器和推理选项，报告与当前设备的兼容性
     Inspect {
-        #[arg(long)]
-        model: PathBuf,
+        #[command(flatten)]
+        config: Config<true>,
     },
     /// 单条提示或多轮会话
     Run {
@@ -120,16 +122,16 @@ fn choices<T: Copy + Send + Sync + 'static>(
     })
 }
 
-fn kv_parser() -> impl TypedValueParser<Value = KvFormat> {
+fn kv_parser(inspect: bool) -> impl TypedValueParser<Value = KvFormat> {
     choices(
         [KvFormat::Bf16, KvFormat::Int8, KvFormat::Fp8]
             .into_iter()
-            .filter(|&kv| BACKEND.supports_kv(kv)),
+            .filter(move |&kv| inspect || BACKEND.supports_kv(kv)),
         kv_name,
     )
 }
 
-fn decode_parser() -> impl TypedValueParser<Value = DecodeMode> {
+fn decode_parser(inspect: bool) -> impl TypedValueParser<Value = DecodeMode> {
     choices(
         [
             DecodeMode::Plain,
@@ -138,8 +140,17 @@ fn decode_parser() -> impl TypedValueParser<Value = DecodeMode> {
             DecodeMode::Auto,
         ]
         .into_iter()
-        .filter(|&mode| mode == DecodeMode::Auto || BACKEND.supports_decoder(mode)),
+        .filter(move |&mode| inspect || mode == DecodeMode::Auto || BACKEND.supports_decoder(mode)),
         decode_name,
+    )
+}
+
+fn ple_parser(inspect: bool) -> impl TypedValueParser<Value = PleMode> {
+    choices(
+        [PleMode::Direct, PleMode::Mmap]
+            .into_iter()
+            .filter(move |mode| inspect || BACKEND.ple_modes.contains(mode)),
+        ple_name,
     )
 }
 
@@ -156,8 +167,10 @@ fn backends() -> Value {
     }])
 }
 
+// Inspection accepts known options across profiles so a rejected combination
+// can be explained alongside the model. Execution only accepts compiled options.
 #[derive(Args)]
-struct Config {
+struct Config<const INSPECT: bool = false> {
     #[arg(long)]
     model: PathBuf,
     #[arg(long = "backend", default_value = BACKEND.name, value_parser = [BACKEND.name])]
@@ -166,19 +179,19 @@ struct Config {
     context_length: Option<u32>,
     #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
-    #[arg(long, default_value = "bf16", value_parser = kv_parser())]
+    #[arg(long, default_value = "bf16", value_parser = kv_parser(INSPECT))]
     kv: KvFormat,
-    #[arg(long, default_value = ple_name(BACKEND.ple_modes[0]), value_parser = choices(BACKEND.ple_modes.iter().copied(), ple_name))]
+    #[arg(long, default_value = ple_name(BACKEND.ple_modes[0]), value_parser = ple_parser(INSPECT))]
     ple: PleMode,
     /// 默认自动选择。完整基准未指定此项时依次测量所有可用方式
-    #[arg(long, value_parser = decode_parser())]
+    #[arg(long, value_parser = decode_parser(INSPECT))]
     decode: Option<DecodeMode>,
     #[cfg_attr(target_os = "macos", arg(long))]
     #[cfg_attr(target_os = "linux", arg(skip))]
     draft: Option<PathBuf>,
 }
 
-impl Config {
+impl<const INSPECT: bool> Config<INSPECT> {
     fn options(&self) -> Options {
         Options {
             context_length: self.context_length.unwrap_or(0) as usize,
@@ -207,34 +220,108 @@ enum Suite {
     Full,
 }
 
-fn inspect(root: &Path) -> Result<()> {
+struct Devices {
+    items: Vec<DeviceReport>,
+    reason: Option<String>,
+}
+
+impl Devices {
+    fn probe(result: Result<Vec<DeviceReport>>) -> Self {
+        let items = match result {
+            Ok(items) => items,
+            Err(error) => {
+                return Self {
+                    items: Vec::new(),
+                    reason: Some(format!("{error:#}")),
+                };
+            }
+        };
+        let reason = match items.iter().find(|d| d.is_default) {
+            Some(d) if d.available => None,
+            Some(d) => Some(d.reason.clone().unwrap_or_else(|| "默认设备不可用".into())),
+            None if items.is_empty() => Some("当前进程没有可见设备".into()),
+            None => Some("当前后端未选择默认设备".into()),
+        };
+        Self { items, reason }
+    }
+
+    fn selected(&self) -> Option<&DeviceReport> {
+        self.items.iter().find(|d| d.is_default)
+    }
+
+    fn report(&self) -> Value {
+        json!({
+            "backend": BACKEND.name,
+            "available": self.reason.is_none(),
+            "default_device": self.selected().map(|d| d.index),
+            "reason": self.reason,
+            "devices": self.items,
+        })
+    }
+}
+
+fn describe(options: &Options) -> Value {
+    json!({
+        "kv": kv_name(options.kv),
+        "ple": ple_name(options.ple_mode),
+        "decode": decode_name(options.decode),
+        "chunk_size": options.chunk_size,
+        "context_length": options.context_length,
+        "draft": options.draft,
+    })
+}
+
+fn compatibility(devices: &Devices, requested: &Options, resolved: Result<Options>) -> Value {
+    let mut reasons = Vec::new();
+    if let Err(e) = &resolved {
+        reasons.push(format!("{e:#}"));
+    }
+    if let Some(reason) = &devices.reason {
+        reasons.push(reason.clone());
+    }
+    json!({
+        "compatible": reasons.is_empty(),
+        "model_compatible": resolved.is_ok(),
+        "device_available": devices.reason.is_none(),
+        "reasons": reasons,
+        "requested": describe(requested),
+        "resolved": resolved.as_ref().ok().map(describe),
+    })
+}
+
+fn inspect(config: &Config<true>) -> Result<()> {
     let start = Instant::now();
-    let metadata = ModelInfo::open(root)?;
-    let (shards, stats) = metadata.inventory(root)?;
+    let root = &config.model;
+    let (metadata, mut inventory) = ModelInfo::inspect(root)?;
+    let requested = config.options();
+    let resolved =
+        flux_runtime::inspect_options(root, &metadata, &mut inventory, requested.clone());
     let tokenizer = Tokenizer::open(root)?;
     let prompt = tokenizer.chat(&[json!({"role":"user","content":"你好"})], &[], false)?;
-    let gpu = Gpu::new()?;
-    let info = gpu.info();
-    let draft = Options::default().draft_path(root)?;
-    let report = json!({
+    let detected = Devices::probe(devices());
+    let device = detected.selected();
+    let draft = requested.draft_path(root)?;
+    let stats = &inventory.stats;
+    let mut report = json!({
         "model": metadata.id, "directory": root, "architecture": metadata.text.model_type,
-        "safetensors_files": shards, "tensor_count": stats.tensors,
+        "safetensors_files": inventory.shards, "tensor_count": stats.tensors,
         "safetensors_bytes": stats.files,
         "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
         "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
         "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
         "dflash2": (BACKEND.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
-        "device":info.name, "recommended_bytes":info.recommended_bytes, "max_buffer_bytes":info.max_buffer_bytes,
+        "has_mtp":inventory.has_mtp,
+        "backend":BACKEND.name,
+        "device":device.map(|d| &d.name),
+        "device_index":device.map(|d| d.index),
+        "recommended_bytes":device.and_then(|d| d.recommended_bytes),
+        "max_buffer_bytes":device.and_then(|d| d.max_buffer_bytes),
+        "compatibility":compatibility(&detected, &requested, resolved),
         "inspect_ms": start.elapsed().as_secs_f64() * 1e3
     });
-    #[cfg(target_os = "linux")]
-    let report = {
-        let mut report = report;
-        report["cuda"] = json!({
-            "sm_count": gpu.sm_count(), "l2_bytes": gpu.l2_bytes(), "dispatch": gpu.dispatch_mode()
-        });
-        report
-    };
+    if let Some(d) = device {
+        report[BACKEND.name] = d.details.clone();
+    }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
 }
@@ -296,7 +383,14 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&backends())?);
             Ok(())
         }
-        Command::Inspect { model } => inspect(&model),
+        Command::Devices => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&Devices::probe(devices()).report())?
+            );
+            Ok(())
+        }
+        Command::Inspect { config } => inspect(&config),
         Command::Run {
             config,
             prompt,
@@ -503,6 +597,69 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn device(index: usize, active: bool) -> DeviceReport {
+        DeviceReport {
+            index,
+            name: format!("device-{index}"),
+            is_default: active,
+            available: true,
+            reason: None,
+            total_bytes: None,
+            free_bytes: None,
+            recommended_bytes: None,
+            max_buffer_bytes: None,
+            details: json!({}),
+        }
+    }
+
+    #[test]
+    fn device_selection_follows_the_backend() {
+        assert!(matches!(
+            Cli::try_parse_from(["nflux", "devices"]).unwrap().command,
+            Command::Devices
+        ));
+        let list = Devices::probe(Ok(vec![device(0, false), device(2, true)]));
+        assert_eq!(list.report()["default_device"], 2);
+        assert_eq!(list.report()["available"], true);
+        let mut rejected = device(2, true);
+        rejected.available = false;
+        rejected.reason = Some("unsupported capability".into());
+        let list = Devices::probe(Ok(vec![device(0, false), rejected]));
+        assert_eq!(list.report()["available"], false);
+        assert_eq!(list.report()["reason"], "unsupported capability");
+        assert!(Devices::probe(Ok(vec![device(1, false)])).reason.is_some());
+    }
+
+    #[test]
+    fn inspect_explains_both_configuration_and_device_errors() {
+        let list = Devices::probe(Err(anyhow::anyhow!("no driver")));
+        let options = Options::default();
+        let report = compatibility(&list, &options, Ok(options.clone()));
+        assert_eq!(report["compatible"], false);
+        assert_eq!(report["model_compatible"], true);
+        assert_eq!(report["reasons"], json!(["no driver"]));
+        let report = compatibility(&list, &options, Err(anyhow::anyhow!("invalid layout")));
+        assert_eq!(report["reasons"], json!(["invalid layout", "no driver"]));
+        assert!(report["resolved"].is_null());
+    }
+
+    #[test]
+    fn inspect_accepts_known_options_for_diagnostics() {
+        for kv in ["bf16", "int8", "fp8"] {
+            let args = [
+                "nflux", "inspect", "--model", ".", "--kv", kv, "--decode", "dflash2",
+            ];
+            let Command::Inspect { config } = Cli::try_parse_from(args).unwrap().command else {
+                unreachable!();
+            };
+            assert_eq!(kv_name(config.kv), kv);
+            assert_eq!(config.decode, Some(DecodeMode::Dflash2));
+        }
+        assert!(
+            Cli::try_parse_from(["nflux", "inspect", "--model", ".", "--kv", "unknown"]).is_err()
+        );
+    }
 
     #[test]
     fn cli_accepts_only_the_compiled_backend() {

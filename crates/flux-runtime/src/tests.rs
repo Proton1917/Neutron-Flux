@@ -180,6 +180,28 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
         }
         Ok((results, 0.))
     }
+    fn max_spec_batch(&self) -> usize {
+        if self.options.decode == DecodeMode::Mtp {
+            self.options.chunk_size / 2
+        } else {
+            0
+        }
+    }
+    fn speculate_batch_greedy(
+        &mut self,
+        sessions: &mut [&mut State],
+        anchors: &[u32],
+        _: &[[u32; 2]],
+        _: &[bool],
+    ) -> Result<flux_models::execution::SpecBatchStep> {
+        let mut steps = Vec::new();
+        for (session, &anchor) in sessions.iter_mut().zip(anchors) {
+            let draft = anchor % 6 + 1;
+            session.0.extend([anchor, draft]);
+            steps.push((Some(draft), predict(&[draft])));
+        }
+        Ok((steps, 0.))
+    }
     fn draft_width(&self) -> usize {
         if self.options.decode == DecodeMode::Mtp {
             2
@@ -427,6 +449,41 @@ async fn batch_preserves_sessions_and_wakes_every_waiter_on_short_results() -> R
                     assert_eq!(x?.forward.greedy, [4]);
                     assert_eq!(y?.forward.greedy, [6]);
                 }
+            }
+            Ok(())
+        })
+        .await
+}
+
+#[tokio::test]
+async fn batch_falls_back_when_pair_verification_exceeds_capacity() -> Result<()> {
+    tokio::task::LocalSet::new()
+        .run_until(async {
+            for (chunk_size, accepted) in [(4, true), (3, false)] {
+                let mut config = options(DecodeMode::Mtp);
+                config.chunk_size = chunk_size;
+                let model = Rc::new(RefCell::new(Counter::<false>::load(
+                    Path::new("."),
+                    config,
+                )?));
+                let batcher = Batcher::new();
+                let mut a = Some(State(vec![1]));
+                let mut b = Some(State(vec![2]));
+                let head = Output::Greedy([u32::MAX; 2]);
+                let (x, y) = tokio::try_join!(
+                    batcher.step(&model, &mut a, 3, head, true),
+                    batcher.step(&model, &mut b, 5, head, true)
+                )?;
+                assert_eq!(x.accepted_draft, accepted.then_some(4));
+                assert_eq!(y.accepted_draft, accepted.then_some(6));
+                assert_eq!(
+                    a.unwrap().0,
+                    if accepted { vec![1, 3, 4] } else { vec![1, 3] }
+                );
+                assert_eq!(
+                    b.unwrap().0,
+                    if accepted { vec![2, 5, 6] } else { vec![2, 5] }
+                );
             }
             Ok(())
         })

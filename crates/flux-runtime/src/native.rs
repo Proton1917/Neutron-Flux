@@ -12,6 +12,30 @@ use flux_models::{
 use crate::backend::{Memory, Model, Session};
 use crate::executor::{Backend, Limits, MemoryPolicy, SessionState};
 
+/// Inspect the checkpoint with the native loader's option and layout rules.
+/// This does not create a model, a device context or a session.
+pub fn inspect_options(
+    root: &Path,
+    info: &flux_models::ModelInfo,
+    inventory: &mut flux_models::Inventory,
+    options: Options,
+) -> Result<Options> {
+    let resolved = inventory.resolve_for(
+        root,
+        info,
+        options,
+        &crate::backend::BACKEND,
+        crate::backend::KIND,
+    )?;
+    #[cfg(target_os = "macos")]
+    let resolved = {
+        let mut checked = resolved;
+        crate::backend::check_layout(root, info, inventory, &mut checked)?;
+        checked
+    };
+    Ok(resolved)
+}
+
 impl SessionState for Session {
     fn len(&self) -> usize {
         Session::len(self)
@@ -197,6 +221,10 @@ impl Backend for Model {
     }
     fn supports_batched_mtp(&self) -> bool {
         Model::supports_batched_mtp(self)
+    }
+    #[cfg(target_os = "linux")]
+    fn max_spec_batch(&self) -> usize {
+        Model::max_spec_batch(self)
     }
     fn speculate_batch_greedy(
         &mut self,

@@ -14,6 +14,8 @@ mod sampling;
 pub use flux_cuda as backend;
 #[cfg(all(feature = "native", target_os = "macos"))]
 pub use flux_metal as backend;
+#[cfg(feature = "native")]
+pub use native::inspect_options;
 
 use flux_models::ple::PleStats;
 use runtime::Job;

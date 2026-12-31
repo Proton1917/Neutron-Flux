@@ -6,6 +6,7 @@ use anyhow::{Context, Result, anyhow, ensure};
 use block2::RcBlock;
 use bytemuck::Pod;
 use dispatch2::DispatchData;
+use flux_models::backend::DeviceReport;
 use memmap2::Mmap;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::*;
@@ -19,6 +20,53 @@ pub struct DeviceInfo {
     pub recommended_bytes: u64,
     pub max_buffer_bytes: usize,
     pub allocated_bytes: usize,
+}
+
+fn device_info(device: &ProtocolObject<dyn MTLDevice>) -> DeviceInfo {
+    DeviceInfo {
+        name: device.name().to_string(),
+        recommended_bytes: device.recommendedMaxWorkingSetSize(),
+        max_buffer_bytes: device.maxBufferLength(),
+        allocated_bytes: device.currentAllocatedSize(),
+    }
+}
+
+fn check_device(unified_memory: bool) -> Result<()> {
+    ensure!(unified_memory, "当前后端需要统一内存");
+    Ok(())
+}
+
+/// Report hardware eligibility without creating a queue or specializing pipelines.
+pub fn devices() -> Result<Vec<DeviceReport>> {
+    let default_id = MTLCreateSystemDefaultDevice().map(|d| d.registryID());
+    let visible = MTLCopyAllDevices();
+    ensure!(!visible.is_empty(), "系统找不到 Metal 设备");
+    let mut reports = Vec::with_capacity(visible.len());
+    for (index, device) in visible.iter().enumerate() {
+        let registry_id = device.registryID();
+        let unified = device.hasUnifiedMemory();
+        let info = device_info(&device);
+        let reason = check_device(unified).err().map(|error| error.to_string());
+        reports.push(DeviceReport {
+            index,
+            name: info.name,
+            is_default: Some(registry_id) == default_id,
+            available: reason.is_none(),
+            reason,
+            // Metal reports a working-set recommendation for shared system memory.
+            total_bytes: None,
+            free_bytes: None,
+            recommended_bytes: Some(info.recommended_bytes),
+            max_buffer_bytes: Some(info.max_buffer_bytes as u64),
+            details: serde_json::json!({
+                "registry_id": registry_id,
+                "unified_memory": unified,
+                "supports_metal3": device.supportsFamily(MTLGPUFamily::Metal3),
+                "supports_metal4": device.supportsFamily(MTLGPUFamily::Metal4),
+            }),
+        });
+    }
+    Ok(reports)
 }
 
 pub struct Gpu {
@@ -42,7 +90,7 @@ impl Gpu {
 
     pub(crate) fn with_fused_prefill(fused_prefill: bool) -> Result<Self> {
         let device = MTLCreateSystemDefaultDevice().context("系统找不到 Metal 设备")?;
-        ensure!(device.hasUnifiedMemory(), "当前后端需要统一内存");
+        check_device(device.hasUnifiedMemory())?;
         let queue = device
             .newCommandQueue()
             .context("创建 Metal 命令队列失败")?;
@@ -106,12 +154,7 @@ impl Gpu {
     }
 
     pub fn info(&self) -> DeviceInfo {
-        DeviceInfo {
-            name: self.device.name().to_string(),
-            recommended_bytes: self.device.recommendedMaxWorkingSetSize(),
-            max_buffer_bytes: self.device.maxBufferLength(),
-            allocated_bytes: self.device.currentAllocatedSize(),
-        }
+        device_info(&self.device)
     }
 
     pub(crate) fn alloc(&self, bytes: usize) -> Result<Buffer> {
@@ -407,5 +450,36 @@ impl Submission {
             self.0.error()
         );
         Ok(self.0.GPUEndTime() - self.0.GPUStartTime())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_reports_use_registry_identity_and_shared_memory_limits() -> Result<()> {
+        let Some(default) = MTLCreateSystemDefaultDevice() else {
+            return Ok(());
+        };
+        let reports = devices()?;
+        let report = reports
+            .iter()
+            .find(|r| r.is_default)
+            .context("缺少默认 Metal 设备")?;
+        assert_eq!(report.details["registry_id"], default.registryID());
+        assert_eq!(report.name, default.name().to_string());
+        assert_eq!(report.available, default.hasUnifiedMemory());
+        assert_eq!(report.reason.is_none(), report.available);
+        assert_eq!(
+            report.recommended_bytes,
+            Some(default.recommendedMaxWorkingSetSize())
+        );
+        assert_eq!(
+            report.max_buffer_bytes,
+            Some(default.maxBufferLength() as u64)
+        );
+        assert_eq!((report.total_bytes, report.free_bytes), (None, None));
+        Ok(())
     }
 }

@@ -107,7 +107,7 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
-    pub fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn read_config(root: &Path) -> Result<Config> {
         let mut raw: serde_json::Value =
             serde_json::from_slice(&fs::read(root.join("config.json"))?)?;
         ensure!(raw["model_type"] == "llama", "需要 Llama 文本模型");
@@ -116,6 +116,11 @@ impl Checkpoint {
         }
         let config: Config = serde_json::from_value(raw).context("读取 Llama MLX 配置")?;
         config.validate()?;
+        Ok(config)
+    }
+
+    pub fn open(root: &Path) -> Result<Self> {
+        let config = Self::read_config(root)?;
         let index_path = root.join("model.safetensors.index.json");
         let index = if index_path.is_file() {
             #[derive(Deserialize)]

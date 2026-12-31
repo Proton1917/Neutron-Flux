@@ -604,13 +604,13 @@ struct Network {
         int full = 0;
         for (int i = 0; i < Layers; i++) {
             layers.emplace_back(w, "model.language_model.layers." + std::to_string(i), i % 4 == 3);
+            w.release_packed();
             if (layers.back().full_attn)
                 iks[full++] = layers.back().full_attn->ik;
         }
         check(cudaMemcpy(full_ik.ptr, iks, sizeof(iks), cudaMemcpyHostToDevice));
         if (use_mtp)
             mtp = std::make_unique<Mtp>(w);
-        check(cudaStreamSynchronize(nullptr));
         w.release_packed();
     }
 

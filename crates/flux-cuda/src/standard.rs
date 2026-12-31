@@ -60,7 +60,7 @@ fn experiment(name: &str) -> Result<bool> {
 }
 
 impl StandardModel {
-    pub fn load(root: &Path, mut options: Options) -> Result<Self> {
+    pub fn load(root: &Path, mut options: Options, requested: DecodeMode) -> Result<Self> {
         let gguf = match resolve_gguf_path(root) {
             Some(path) => Some(GgufFile::open(&path)?),
             None => None,
@@ -75,6 +75,7 @@ impl StandardModel {
             (None, Some(s)) => &s.config,
             _ => unreachable!(),
         };
+        options.check_standard_mtp(requested, cfg.has_mtp)?;
         options.chunk_size = options.chunk_size.min(4096);
         let (quant_kind, quant_group, quant_sym, quant_auto_round, fp8_block_n, fp8_block_k) =
             match cfg.quant {

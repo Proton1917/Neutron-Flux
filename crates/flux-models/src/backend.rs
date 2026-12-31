@@ -6,6 +6,22 @@ use crate::execution::{DecodeMode, KvFormat, Options};
 use crate::ple::PleMode;
 use crate::{Architecture, ModelInfo};
 
+/// One device visible to the process. Availability is the result of the
+/// backend probe. Checkpoint and execution options are evaluated separately.
+#[derive(Debug, serde::Serialize)]
+pub struct DeviceReport {
+    pub index: usize,
+    pub name: String,
+    pub is_default: bool,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub total_bytes: Option<u64>,
+    pub free_bytes: Option<u64>,
+    pub recommended_bytes: Option<u64>,
+    pub max_buffer_bytes: Option<u64>,
+    pub details: serde_json::Value,
+}
+
 /// A compiled executor's contract. The first PLE mode is its default.
 /// Hardware-specific limits (memory, batch size, etc.) belong to the device.
 #[derive(Debug)]
@@ -30,8 +46,19 @@ impl BackendProfile {
         Ok((info.architecture, options.resolve_for(root, &info, self)?))
     }
 
-    pub fn model(&self, arch: Architecture) -> Option<&ModelSupport> {
-        self.models.iter().find(|m| m.architectures.contains(&arch))
+    pub const fn model(&self, arch: Architecture) -> Option<&ModelSupport> {
+        let mut models = self.models;
+        while let [model, rest @ ..] = models {
+            let mut architectures = model.architectures;
+            while let [candidate, tail @ ..] = architectures {
+                if *candidate as usize == arch as usize {
+                    return Some(model);
+                }
+                architectures = tail;
+            }
+            models = rest;
+        }
+        None
     }
 
     /// Intersect the executor's concrete paths with the checkpoint metadata.
@@ -109,7 +136,7 @@ pub const CUDA: BackendProfile = BackendProfile {
     ],
 };
 
-/// 跨硬件后端标识：面向 Apple Silicon (Metal)、NVIDIA Blackwell (CUDA) 及未来华为昇腾 (Ascend 950PR / CANN)。
+/// 计算后端标识。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BackendKind {
     Metal,
@@ -117,7 +144,7 @@ pub enum BackendKind {
     Ascend,
 }
 
-/// 多卡并行拓扑配置：当前单卡部署（M4 Pro / RTX PRO 6000 / RTX 5090 / 昇腾 950PR）默认 `world_size = 1`，
+/// 多卡并行拓扑配置，当前单卡部署默认 `world_size = 1`，
 /// 为未来数据中心多卡集群预留 Tensor Parallel / Expert Parallel / Pipeline Parallel 扩展位。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParallelConfig {
@@ -221,14 +248,8 @@ impl BackendCapabilities {
 
     pub const fn supports_architecture(&self, arch: Architecture) -> bool {
         match self.kind {
-            BackendKind::Metal | BackendKind::Cuda => match arch {
-                Architecture::Qwen4Moe
-                | Architecture::Llama
-                | Architecture::Qwen2
-                | Architecture::Qwen3
-                | Architecture::Qwen3Moe
-                | Architecture::Qwen35 => true,
-            },
+            BackendKind::Metal => METAL.model(arch).is_some(),
+            BackendKind::Cuda => CUDA.model(arch).is_some(),
             BackendKind::Ascend => false,
         }
     }

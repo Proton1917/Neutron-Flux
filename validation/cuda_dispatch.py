@@ -13,6 +13,7 @@ BENCHMARK_ID = "3b3ba19b-a662-4d83-9339-6a365328364b"
 METRICS = ("prefill_tps", "decode_tps", "ttft_s")
 EXPERIMENTS = {
     "dispatch": ("baseline", "auto"),
+    "replay": ("first", "second", "third", "fourth"),
     "lt-pad": ("baseline", "padded"),
     "nvfp4-lt": ("baseline", "tuned"),
     "nvfp4-mtp": ("baseline", "fixed5"),

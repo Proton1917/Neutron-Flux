@@ -14,6 +14,12 @@
 
 `run`、`serve` 和 `bench` 从 `flux_runtime::backend::BACKEND` 读取命令行可选值。加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
+`nflux devices` 通过各原生后端的 `devices()` 返回 [DeviceReport](../crates/flux-models/src/backend.rs)。Metal 通过 registry ID 标记系统默认设备，报告统一内存的推荐工作集和单缓冲上限。CUDA 按进程可见序号枚举，查询当前设备可用显存时不切换设备。无法直接查询的数值保留为 `null`。
+
+`nflux inspect` 使用 `ModelInfo::inspect` 读取配置和张量目录，在 [Inventory](../crates/flux-models/src/compatibility.rs) 中复用已打开的检查点。运行时通过 `inspect_options` 调用加载器的参数解析与原生布局检查，分开报告 `model_compatible` 和 `device_available`。已知但不兼容的组合返回具体原因。无法读取检查点、分词器或无法解析参数时命令报错退出。可用设备和合法配置不能替代权重加载及实际会话的内存检查。
+
+CUDA 先上传原始张量，逐层完成矩阵布局重排。每层在释放队列中的原副本前同步设备，保留嵌入、共用权重和仍需读取的原始布局。标准模型的 MTP 验证在相邻位置间使用单步状态相同的舍入和卷积历史，部分提交保留原始 INT8 检查点编码。Qwen4 的批量草稿上限取后端上限与工作区行数一半的较小值，每个会话需同时容纳锚点和草稿。
+
 Metal 的 [Standard 文本路径](METAL.md#通用-qwen-文本推理)与 CUDA 共用 `flux_models::standard::Checkpoint`。设备端按层选择全注意力或 Gated DeltaNet，再执行稠密前馈或路由专家。全注意力复用 Llama 的 BF16 分页缓存与写时复制，递归层单独保存卷积历史和 FP32 状态。运行时估算活跃会话数时计入这部分固定开销。分叉只复制递归状态和页表引用，首次追加时复制仍由多个分支共享的尾页。
 
 ## 接入新的计算后端

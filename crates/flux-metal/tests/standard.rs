@@ -139,6 +139,25 @@ fn fixture(mlx: bool) -> Result<Fixture> {
 }
 
 #[cfg(target_os = "macos")]
+#[test]
+fn metal_preflight_reuses_the_inventory_and_caps_standard_chunks() -> Result<()> {
+    use flux_metal::{BACKEND, KIND, Options, check_layout};
+    let dir = fixture(true)?;
+    let (info, mut inventory) = flux_models::ModelInfo::inspect(&dir.0)?;
+    let mut options = inventory.resolve_for(&dir.0, &info, Options::default(), &BACKEND, KIND)?;
+    assert_eq!(options.chunk_size, 256);
+    fs::remove_file(dir.0.join("model.safetensors"))?;
+    check_layout(&dir.0, &info, &mut inventory, &mut options)?;
+    assert_eq!(options.chunk_size, 128);
+    options.chunk_size = 32;
+    check_layout(&dir.0, &info, &mut inventory, &mut options)?;
+    assert_eq!(options.chunk_size, 32);
+    inventory.standard_mut().unwrap().config.quant = QuantFormat::NvFp4;
+    assert!(check_layout(&dir.0, &info, &mut inventory, &mut options).is_err());
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 mod gpu {
     use super::*;
     use anyhow::{Context, ensure};

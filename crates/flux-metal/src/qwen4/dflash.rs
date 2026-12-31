@@ -239,10 +239,8 @@ pub(crate) struct DFlash {
 }
 
 impl DFlash {
-    pub(crate) fn load(gpu: &Gpu, directory: &Path, embedding: &Embedding) -> Result<Self> {
-        validate_config(directory)?;
-        let path = directory.join("model.safetensors");
-        let file = File::open(&path).with_context(|| format!("打开 {}", path.display()))?;
+    pub(super) fn load(gpu: &Gpu, path: &Path, embedding: &Embedding) -> Result<Self> {
+        let file = File::open(path).with_context(|| format!("打开 {}", path.display()))?;
         let mapped = Arc::new(unsafe { Mmap::map(&file)? });
         let tensors = SafeTensors::deserialize(&mapped)?;
         let weight_buffer = gpu.map(mapped.clone())?;
@@ -622,7 +620,7 @@ impl DFlash {
     }
 }
 
-fn validate_config(directory: &Path) -> Result<()> {
+pub(super) fn validate_config(directory: &Path) -> Result<()> {
     let path = directory.join("config.json");
     let config: Value = serde_json::from_reader(
         File::open(&path).with_context(|| format!("打开 {}", path.display()))?,
@@ -830,6 +828,23 @@ mod tests {
     use crate::{DecodeMode, Model, Options, Output, Session};
     use anyhow::{Context, Result, ensure};
     use flux_models::text::Tokenizer;
+
+    #[test]
+    fn only_external_decoders_require_the_draft_directory() {
+        let mut options = Options {
+            draft: Some(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")),
+            ..Options::default()
+        };
+        for mode in [DecodeMode::Plain, DecodeMode::Mtp] {
+            options.decode = mode;
+            assert!(crate::qwen4::draft_weights(&options).unwrap().is_none());
+        }
+        for mode in [DecodeMode::Auto, DecodeMode::Dflash2] {
+            options.decode = mode;
+            let error = crate::qwen4::draft_weights(&options).unwrap_err();
+            assert!(error.to_string().contains("config.json"));
+        }
+    }
 
     fn draft(session: &Session) -> Result<&DFlashSession> {
         let Session::Qwen4(state) = session else {
