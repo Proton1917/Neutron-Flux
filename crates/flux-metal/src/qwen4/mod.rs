@@ -33,6 +33,7 @@ use vision::Vision;
 use weights::{Embedding, Mapped};
 
 const WIDTH: usize = HIDDEN * STREAMS;
+const PLE_HISTORY_BYTES: usize = 32 * WIDTH * size_of::<f32>();
 const PLE_LAYER: usize = 1;
 
 #[derive(Clone, Copy)]
@@ -187,10 +188,14 @@ impl State {
             + self.deferred.as_ref().map_or(0, |v| v.data.len())
             + self.conv.len()
             + self.ple_history.len()
-            + self.kv.len() * (12 * 128 * 4 + self.tokens.len().div_ceil(PAGE_TOKENS) * 8)
+            + self
+                .kv
+                .iter()
+                .map(AttentionState::private_bytes)
+                .sum::<usize>()
             + self.tokens.capacity() * 4
             + self.draft.as_ref().map_or(0, DFlashSession::bytes)
-            + usize::from(self.mtp.is_some()) * WIDTH * 4
+            + self.mtp.as_ref().map_or(0, MtpState::private_bytes)
     }
 
     pub(crate) fn fork(&self, gpu: &Gpu) -> Result<Self> {
@@ -273,6 +278,15 @@ pub(crate) fn draft_weights(options: &Options) -> Result<Option<(PathBuf, usize)
     Ok(Some((path, file.len() as usize)))
 }
 
+pub(crate) fn kv_layout(options: &Options) -> flux_models::backend::KvLayout {
+    let layers = (0..LAYERS).filter(|&i| full_attention(i)).count()
+        + usize::from(options.decode == DecodeMode::Mtp);
+    flux_models::backend::KvLayout {
+        page_tokens: PAGE_TOKENS,
+        page_bytes: layers * attention::page_bytes(options.kv),
+    }
+}
+
 impl Qwen4 {
     pub(crate) fn load(root: &Path, gpu: Gpu, options: Options) -> Result<Self> {
         let model = Checkpoint::open(root)?;
@@ -283,10 +297,9 @@ impl Qwen4 {
         } else {
             draft.as_ref().map_or(0, |(_, bytes)| *bytes)
         };
-        let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count() + usize::from(use_mtp);
-        let kv_bytes = kv_layers
-            * options.context_length.div_ceil(PAGE_TOKENS)
-            * attention::page_bytes(options.kv);
+        let kv_bytes = kv_layout(&options)
+            .bytes_for(options.context_length)
+            .context("Qwen4 KV 字节数超出地址空间")?;
         let reserve =
             kv_bytes + options.ple_cache_bytes + (1 << 30) + options.chunk_size * (384 << 10);
         let required = model.stats.text - model.stats.embedding + extra;
@@ -458,6 +471,14 @@ impl Qwen4 {
         Ok(freed)
     }
 
+    pub(crate) fn session_base_bytes(&self) -> usize {
+        self.linear * (gdn::STATE_BYTES + gdn::HISTORY_BYTES)
+            + self.full * AttentionState::BASE_BYTES
+            + PLE_HISTORY_BYTES
+            + usize::from(self.mtp.is_some()) * MtpState::BASE_BYTES
+            + usize::from(self.draft.is_some()) * DFlashSession::BASE_BYTES
+    }
+
     pub(crate) fn session(&self) -> Result<State> {
         let kv = (0..self.full)
             .map(|_| AttentionState::new(&self.gpu, self.options.context_length, self.options.kv))
@@ -469,7 +490,7 @@ impl Qwen4 {
             recurrent: self.gpu.alloc(self.linear * gdn::STATE_BYTES)?,
             deferred: None,
             conv: self.gpu.alloc(self.linear * gdn::HISTORY_BYTES)?,
-            ple_history: self.gpu.alloc(32 * WIDTH * 4)?,
+            ple_history: self.gpu.alloc(PLE_HISTORY_BYTES)?,
             kv,
             draft: self
                 .draft

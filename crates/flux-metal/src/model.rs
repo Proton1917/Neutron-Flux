@@ -186,7 +186,8 @@ impl Model {
     pub fn session_base_bytes(&self) -> Option<usize> {
         match self {
             Self::Standard(model) => model.session_base_bytes(),
-            Self::Llama(_) | Self::Qwen4(_) => None,
+            Self::Llama(_) => Some(0),
+            Self::Qwen4(model) => Some(model.session_base_bytes()),
         }
     }
 

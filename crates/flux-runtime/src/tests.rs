@@ -246,6 +246,48 @@ fn options(decode: DecodeMode) -> Options {
 }
 
 #[test]
+fn registry_keeps_selection_and_worker_type_together() -> Result<()> {
+    use crate::Registration;
+    use flux_models::backend::{CUDA, METAL};
+    let dir = tempfile::tempdir()?;
+    write_tokenizer(dir.path())?;
+    let entries = [
+        Registration::new::<Counter<true>>(&METAL, || Ok(vec![]), |_, _, _, o| Ok(o), |_, _| None),
+        Registration::new::<Counter<false>>(&CUDA, || Ok(vec![]), |_, _, _, o| Ok(o), |_, _| None),
+    ];
+    let mut visited = Vec::new();
+    let selected = Registration::select(&entries, "auto", |entry| {
+        visited.push(entry.profile.name);
+        anyhow::ensure!(
+            entry
+                .profile
+                .supports_kv(flux_models::execution::KvFormat::Fp8),
+            "KV"
+        );
+        Ok(())
+    })?;
+    assert_eq!(visited, ["metal", "cuda"]);
+    let runtime = selected.load(dir.path(), options(DecodeMode::Plain))?;
+    assert_eq!(runtime.memory_budget().session_base_bytes, Some(8));
+    let manual = Registration::select(&entries, "metal", |_| unreachable!())?;
+    assert!(
+        manual
+            .load(dir.path(), options(DecodeMode::Plain))?
+            .memory_budget()
+            .session_base_bytes
+            .is_none()
+    );
+    assert!(Registration::select(&entries, "missing", |_| unreachable!()).is_err());
+    assert!(Registration::select(&[], "auto", |_| unreachable!()).is_err());
+    let failure = Registration::select(&entries, "auto", |_| anyhow::bail!("busy"))
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(failure.contains("metal (busy)") && failure.contains("cuda (busy)"));
+    Ok(())
+}
+
+#[test]
 fn active_jobs_fit_private_state_and_one_kv_page() {
     let limits = Limits {
         requests: 512,
@@ -275,9 +317,20 @@ fn worker_uses_cache_budget_only_when_backend_opts_in() -> Result<()> {
         config.ple_cache_bytes = 4096 - available;
         let runtime = Runtime::load_with::<Counter<false>>(dir.path(), config.clone())?;
         assert_eq!(runtime.active_limit(), expected);
+        let b = runtime.memory_budget();
+        assert_eq!(b.active_limit, expected);
+        assert_eq!(b.allocated_bytes, 0);
+        assert_eq!(b.admission_bytes, Some(available));
+        assert_eq!(b.session_base_bytes, Some(8));
+        assert_eq!(b.context_kv_bytes, 4096);
+        assert_eq!(b.kv.bytes_for(4), Some(16));
+        assert_eq!(b.kv.bytes_for(5), Some(32));
+        assert_eq!(b.kv.bytes_for(usize::MAX), None);
     }
     let fixed = Runtime::load_with::<Counter<true>>(dir.path(), config)?;
     assert_eq!(fixed.active_limit(), 2);
+    assert_eq!(fixed.memory_budget().admission_bytes, None);
+    assert_eq!(fixed.memory_budget().session_base_bytes, None);
     Ok(())
 }
 

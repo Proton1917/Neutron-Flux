@@ -14,6 +14,8 @@
 | Metal 通用 Qwen | 已接入 Qwen2、Qwen3、Qwen3 MoE 和 Qwen3.5 系列文本推理。[Apple 虚拟化 GPU](METAL.md#通用-qwen-文本推理)已通过合成算子与三套 MLX 稠密权重的跨页分叉测试。后续验证完整 MoE 权重和实体设备上的吞吐量。 |
 | RTX 5090 | [32 GB 单卡验收](BENCHMARKS.md#rtx-5090)覆盖 Qwen4 Unbound MLX 4bit 与 Qwen3.8 NVFP4。两者都通过真实权重加载、短代码续写和分页验证。长输出的普通解码与 MTP 存在分歧，Qwen3.8 部分 FP32 参考检查未通过 |
 | 设备与配置 | `nflux devices` 与 `nflux inspect` 已在 Apple M4 Pro 和 RTX 5090 上验证，分别报告设备、模型和参数组合。CUDA 12.8 和 13.2 均完成构建和条件图重放 |
+| 后端选择与会话预算 | `--backend auto`、显式选择、加载前 KV 估算和加载后并发预算已在 M4 Pro 核对。多候选选择通过独立测试后端验证。Linux 侧新增 Rust 接口已做交叉类型检查，仍需在 CUDA 设备上复测 |
+| 跨平台数值检查 | Metal 和 CUDA 测试共用 [logits 比较](../validation/logits.rs)。[生成对照](../validation/README.md#生成序列对照)支持离线逐 ID 比较，实际跨设备差异单列 |
 | 后续平台 | 昇腾 950PR 已预留设备标识，推理能力保持关闭。多卡拓扑已有 `ParallelConfig`，跨设备执行仍需实现与验收 |
 
 ## 新后端验收

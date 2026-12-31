@@ -27,6 +27,25 @@ nflux inspect --model "$MODEL" --kv bf16 --decode mtp
 
 在 CUDA 主机上，用 `CUDA_VISIBLE_DEVICES='' nflux devices` 检查不可用原因。再用相同环境运行 `inspect`，验证 `compatibility.model_compatible` 保持原值、`device_available` 和 `compatible` 均为假。Qwen4 MoE 在 CUDA 上请求 `--kv fp8` 时，设备可以正常可用，模型检查应拒绝该选项。在 Metal 上核对系统默认设备和统一内存信息。检查通过后用 `nflux run` 实际加载。
 
+## 生成序列对照
+
+用同一份权重、分词器、输入文件、基准 ID 和长度顺序运行两份语料基准。以下示例在同一设备对比普通解码和 MTP，也可以使用不同设备各自生成的结果。基准 ID 只标记输入前缀，复测时仍需确保语料与检查点相同。
+
+```sh
+mkdir -p .work
+for decode in plain mtp; do
+    nflux bench --backend auto --model "$MODEL" --suite corpus --decode "$decode" \
+        --kv bf16 --context-length 4096 --chunk-size 1024 --lengths 256,1024 \
+        --input-file crates/flux-cuda/kernels/network.cuh --output-tokens 64 \
+        --benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b > ".work/$decode.json"
+done
+python3 -B validation/compare_generations.py .work/plain.json .work/mtp.json
+```
+
+[比较程序](compare_generations.py)按执行顺序核对 KV 格式、分块、上下文、基准标识、实际输入输出数量和空缓存状态。退出码 0 表示所有输出相同，1 表示有分歧并给出首个不同位置和词元，2 表示报告缺失或条件不可比较。位置从 1 开始。生成相同不等于中间状态也相同，还需运行跨页、分叉和部分提交测试。
+
+[逐行数值比较](logits.rs)用于 Metal 与 CUDA 的设备测试，检查行数、词表宽度、非有限值、首选词及最坏相对 L2。每个调用方保留原有的精度门槛。Metal 的跨页 MTP 测试逐值核对普通步骤和验证块，另将预检页布局及空会话预算同真实设备缓冲区核对。
+
 ## 共享运行时
 
 在仓库根目录分别执行以下命令。第一条检查模型与后端选项的组合，第二条关掉 `flux-runtime` 的默认 `native` 特性，用确定性测试后端运行请求。两条命令均可在没有 CUDA 或 Metal SDK 的环境中单独运行。

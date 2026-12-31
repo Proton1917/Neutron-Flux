@@ -1,5 +1,8 @@
 #![cfg(target_os = "macos")]
 
+#[path = "../../../validation/logits.rs"]
+mod logits;
+
 use std::{env, path::PathBuf};
 
 use anyhow::{Context, Result, ensure};
@@ -26,6 +29,12 @@ fn verified_rows_and_partial_commit_match_single_steps() -> Result<()> {
     let width = model.draft_width();
     let split = model.page_tokens() - 2;
     let mut prefix = model.new_session()?;
+    assert_eq!(model.session_base_bytes(), Some(prefix.private_bytes()));
+    let (_, inventory) = flux_models::ModelInfo::inspect(&root)?;
+    let layout = flux_metal::kv_layout(&inventory, model.options()).unwrap();
+    assert_eq!(layout.page_tokens, model.page_tokens());
+    assert_eq!(layout.page_bytes, model.kv_page_bytes());
+    drop(inventory);
     while prefix.len() < split {
         let end = (prefix.len() + model.options().chunk_size).min(split);
         model.prefill(&mut prefix, &input[..split], end, Output::None)?;
@@ -42,18 +51,11 @@ fn verified_rows_and_partial_commit_match_single_steps() -> Result<()> {
     for count in 2..=width {
         let mut branch = model.fork(&prefix)?;
         let result = model.verify(&mut branch, &continuation[..count], Output::All)?;
-        ensure!(result.logits.len() == count, "验证块没有返回所有行");
-        for (row, (left, right)) in expected.iter().zip(&result.logits).enumerate() {
-            let difference = left
-                .iter()
-                .zip(right)
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0, f32::max);
-            ensure!(
-                left == right,
-                "块长 {count} 的第 {row} 行与单步计算有差异，最大绝对误差 {difference}"
-            );
-        }
+        let report = logits::compare(&result.logits, expected[..count].iter().map(Vec::as_slice))?;
+        ensure!(
+            result.logits == expected[..count],
+            "块长 {count} 的验证结果与单步不同，{report:?}"
+        );
         model.commit(&mut branch, count - 1)?;
         let last = model.forward(&mut branch, &continuation[count - 1..count], Output::Last)?;
         ensure!(

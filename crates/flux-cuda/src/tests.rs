@@ -1,3 +1,6 @@
+#[path = "../../../validation/logits.rs"]
+mod logits;
+
 use super::*;
 use safetensors::SafeTensors;
 use std::{env, fs, path::PathBuf};
@@ -226,21 +229,14 @@ fn compare_reference() -> Result<()> {
         let expected = data.tensor("logits")?;
         let values: &[f32] = bytemuck::try_cast_slice(expected.data())?;
         ensure!(values.len() == ids.len() * VOCAB, "CPU logits 形状有误");
-        let mut correct = 0;
-        let mut max_error = 0f32;
-        let mut worst_relative = 0f64;
-        for (got, reference) in actual.logits.iter().zip(values.as_chunks::<VOCAB>().0) {
-            correct += usize::from(winner(got) == winner(reference));
-            let mut error = 0.;
-            let mut norm = 0.;
-            for (&a, &b) in got.iter().zip(reference) {
-                ensure!(a.is_finite() && b.is_finite(), "logit 含有异常值");
-                error += f64::from(a - b).powi(2);
-                norm += f64::from(b).powi(2);
-                max_error = max_error.max((a - b).abs());
-            }
-            worst_relative = worst_relative.max((error / norm).sqrt());
-        }
+        ensure!(
+            expected.dtype() == Dtype::F32 && expected.shape() == [ids.len(), VOCAB],
+            "参考 logits 需要 [输入长度, 词表宽度] 的 FP32 张量"
+        );
+        let report = logits::compare(&actual.logits, values.chunks_exact(VOCAB))?;
+        let correct = report.matching_top1;
+        let max_error = report.max_abs;
+        let worst_relative = report.max_relative_l2;
         println!(
             "{path:?}: routes {matched}/{}, argmax {correct}/{}, last {}, max_abs {max_error:.7}, max_relative_l2 {worst_relative:.7}",
             LAYERS * ids.len(),
@@ -751,30 +747,23 @@ fn standard_model_batch_and_reference() -> Result<()> {
             .iter()
             .map(|&id| u32::try_from(id))
             .collect::<Result<_, _>>()?;
-        let expected: &[f32] = bytemuck::try_cast_slice(data.tensor("logits")?.data())?;
+        let logits = data.tensor("logits")?;
+        let &[rows, vocab] = logits.shape() else {
+            bail!("参考 logits 需要二维张量");
+        };
+        ensure!(
+            logits.dtype() == Dtype::F32 && rows == ids.len() && vocab > 0 && rows > 0,
+            "参考 logits 形状或数据类型无效"
+        );
+        let expected: &[f32] = bytemuck::try_cast_slice(logits.data())?;
         let mut s = model.new_session()?;
         let got = model.forward(&mut s, &ids, Output::All)?;
-        let vocab = expected.len() / ids.len();
-        let mut exact = 0usize;
-        let mut worst_rel = 0f64;
-        let mut non_finite = 0usize;
-        for (g, e) in got.logits.iter().zip(expected.chunks_exact(vocab)) {
-            exact += usize::from(winner(g) == winner(e));
-            let mut err2 = 0.0;
-            let mut norm2 = 0.0;
-            for (&a, &b) in g.iter().zip(e) {
-                if !a.is_finite() {
-                    non_finite += 1;
-                }
-                err2 += f64::from(a - b).powi(2);
-                norm2 += f64::from(b).powi(2);
-            }
-            worst_rel = worst_rel.max((err2 / norm2).sqrt());
-        }
+        let report = logits::compare(&got.logits, expected.chunks_exact(vocab))?;
+        let exact = report.matching_top1;
+        let worst_rel = report.max_relative_l2;
         println!(
-            "Standard ref ({} tokens, kv={kv:?}): argmax {exact}/{}, max_rel_l2 {worst_rel:.6}, non_finite {non_finite}",
-            ids.len(),
-            ids.len()
+            "Standard ref ({rows} tokens, kv={kv:?}): argmax {exact}/{rows}, max_rel_l2 {worst_rel:.6}, first_mismatch {:?}",
+            report.first_mismatch,
         );
         let max_rel = if kv == flux_models::execution::KvFormat::Fp8 {
             0.15
@@ -782,8 +771,8 @@ fn standard_model_batch_and_reference() -> Result<()> {
             0.08
         };
         ensure!(
-            non_finite == 0 && exact * 100 >= ids.len() * 95 && worst_rel < max_rel,
-            "Standard 模型与参考 logits 偏差过大: argmax={exact}/{}, rel={worst_rel:.6}, non_finite={non_finite}",
+            exact * 100 >= ids.len() * 95 && worst_rel < max_rel,
+            "Standard 模型与参考 logits 偏差过大: argmax={exact}/{}, rel={worst_rel:.6}",
             ids.len()
         );
     }

@@ -29,6 +29,12 @@ pub(super) struct MtpState {
 }
 
 impl MtpState {
+    pub(super) const BASE_BYTES: usize = WIDTH * size_of::<f32>() + AttentionState::BASE_BYTES;
+
+    pub(super) fn private_bytes(&self) -> usize {
+        self.previous.len() + self.kv.private_bytes()
+    }
+
     pub fn position(&self) -> usize {
         self.kv.len() + 1
     }

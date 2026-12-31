@@ -67,7 +67,7 @@ impl ModelInfo {
     pub fn inspect(root: &Path) -> Result<(Self, Inventory)> {
         let (info, gguf) = Self::read(root)?;
         let inventory = match gguf {
-            Some(stats) => Inventory::gguf(stats),
+            Some(gguf) => gguf,
             None => Inventory::safetensors(root, info.architecture)?,
         };
         Ok((info, inventory))
@@ -77,7 +77,7 @@ impl ModelInfo {
         Ok(Self::read(root)?.0)
     }
 
-    fn read(root: &Path) -> Result<(Self, Option<WeightStats>)> {
+    fn read(root: &Path) -> Result<(Self, Option<Inventory>)> {
         if let Some(gguf_path) = crate::gguf::resolve_gguf_path(root) {
             let gguf = crate::gguf::GgufFile::open(&gguf_path)?;
             let c = &gguf.config;
@@ -108,7 +108,7 @@ impl ModelInfo {
                     mtp_num_hidden_layers: 0,
                 },
             };
-            return Ok((info, Some(gguf.stats)));
+            return Ok((info, Some(Inventory::gguf(gguf.stats, gguf.config))));
         }
         let path = root.join("config.json");
         let config: serde_json::Value = serde_json::from_slice(

@@ -12,6 +12,15 @@ use flux_models::{
 use crate::backend::{Memory, Model, Session};
 use crate::executor::{Backend, Limits, MemoryPolicy, SessionState};
 
+/// The platform adapter is the first entry for backwards compatibility.
+/// Further adapters can register independent worker types on the same target.
+pub static COMPILED_BACKENDS: &[crate::Registration] = &[crate::Registration::new::<Model>(
+    &crate::backend::BACKEND,
+    crate::backend::devices,
+    inspect_options,
+    crate::backend::kv_layout,
+)];
+
 /// Inspect the checkpoint with the native loader's option and layout rules.
 /// This does not create a model, a device context or a session.
 pub fn inspect_options(
@@ -61,7 +70,6 @@ impl MemoryPolicy for Model {
         Some(Model::session_base_bytes(self))
     }
 
-    #[cfg(target_os = "linux")]
     fn kv_write_lookback(&self) -> usize {
         // The native MTP layer's KV positions lag the trunk by one token.
         usize::from(Model::options(self).decode == flux_models::execution::DecodeMode::Mtp)
@@ -103,6 +111,7 @@ impl MemoryPolicy for Model {
 
 impl Backend for Model {
     type Session = Session;
+    const NAME: &'static str = crate::backend::BACKEND.name;
 
     #[cfg(target_os = "linux")]
     const GREEDY_PREFILL: bool = true;

@@ -42,7 +42,7 @@ nflux devices
 
 `nflux backends` 无需打开权重或初始化 GPU，以 JSON 输出当前构建的[能力表](#后端支持)。`nflux devices` 列出当前进程可见的设备、默认设备、内存信息和不可用的原因。
 
-用 `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` 核对本地检查点。`compatibility` 分别报告模型配置与设备可用性，列出请求参数、实际解析结果和不兼容原因。脚本可读取 `compatibility.compatible`。检查时不预留会话内存，实际可用上下文和并发还取决于加载后的剩余空间。
+用 `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` 核对本地检查点。`compatibility` 分别报告模型配置与设备可用性，列出请求参数、实际解析结果和不兼容原因。脚本可读取 `compatibility.compatible`。页布局已知时，`memory_estimate` 提供 KV 容量估算。加载后的实际[内存预算](docs/MEMORY.md#查看内存预算)见 `run --stats`。检查时不预留会话内存，实际可用上下文和并发还取决于加载后的剩余空间。
 
 将 `MODEL` 指向本机模型目录。权重分片、索引、配置与分词器放在一起。引擎从 `config.json` 读取模型架构，推理时无需安装 Python 或 MLX。
 
@@ -126,7 +126,7 @@ print(answer.output_text)
 
 ### 后端支持
 
-`nflux backends` 返回一个 JSON 数组。`name` 是当前构建接受的 `--backend` 值，`ple` 列出稀疏嵌入的读取方式。每条 `models` 记录把模型架构与可用的 `--kv` 和 `--decode` 选项对应起来。
+`nflux backends` 返回一个 JSON 数组。默认 `--backend auto` 在启动时选择兼容的执行器。显式指定 `name` 中的后端时不回退。`ple` 列出稀疏嵌入的读取方式。每条 `models` 记录把模型架构与可用的 `--kv` 和 `--decode` 选项对应起来。
 
 | 平台与后端 | 模型架构 | KV 缓存 | 解码器 |
 | --- | --- | --- | --- |

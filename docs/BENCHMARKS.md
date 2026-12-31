@@ -100,6 +100,12 @@ Qwen3.8 的验证块按单步存储格式更新 GDN 和卷积历史后，三种�
 
 粗体为未通过项。重复句取 `The quick brown fox jumps over the lazy dog. ` 重复 128 次后的前缀。父提交和原 PR 已有超限。对 512 位置另做三版复测，采用计时选法的旧程序得到 BF16 497/512、0.497047，FP8 507/512、0.540752。启用固定顺序候选后即出现表中的较大误差，随后增加解码优化和向量解包没有改变这两项读数。选择固定候选提高了跨进程复现性，在这组输入上有精度回退。单块保留未舍入的 K/V 并做双项 FP16 补偿，可将 512 位置的误差降到 0.001191，但拆成两个 256 位置块再从真实页回读后，BF16 和 FP8 仍为 0.217787、0.329942。该候选与 `NFLUX_CUDA_LT_PAD=1` 均未设为默认路径。
 
+### 与 Apple M4 Pro 的逐词对照
+
+2026-12-31，M4 Pro 48 GB，使用同一版本 Qwen4 Unbound MLX 4bit、`network.cuh` 语料和前述基准 ID。BF16 KV、贪心、4,096 上下文、1,024 分块、空缓存，交替输入 256 和 1,024 个位置各两次，分别生成 64 个 token。Metal 的普通与 MTP 输出在两档都逐词一致。与 RTX 5090 已记录的同模式输出比较，1,024 档 64/64 相同，256 档 33/64 相同，首个差异在第 26 个输出，CUDA 为 6228、Metal 为 9495。后端注册与预算调整前后的 Metal 结果均一致。
+
+在 M4 Pro 上另用 2,049 位置的 BF16 MTP 和 2,048 位置的 INT8 普通解码核对 KV 布局。`inspect` 预估的逻辑容量与加载后的布局一致，分别为 95,158,272 和 22,609,920 字节。此处按配置容量计算，不代表实际请求分配的峰值。
+
 ## NVIDIA G4
 
 Colab G4，单块 RTX PRO 6000 Blackwell Server Edition，驱动 580.82.07，CUDA 13.0.88，Rust 1.96。模型是 [Qwen4-35B-A3B-Unbound by nokeep，MLX 4bit v1.4](https://huggingface.co/nokeepai/Qwen4-35B-A3B-Unbound-MLX-4bit/tree/f9b932ee7645d037399fa11764d252feceec9bef)，原生 MTP、BF16 KV、1,024 行分块、262,144 个上下文位置。所有速率均为单路。CUDA 运行时和构建方法见 [CUDA](CUDA.md)。

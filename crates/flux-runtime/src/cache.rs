@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::executor::{Backend, SessionState};
+use crate::executor::{Backend, MemoryBudget, SessionState};
 use crate::radix::RadixTree;
 use anyhow::{Context, Result};
 use flux_models::execution::{Options, Output};
@@ -222,20 +222,45 @@ impl<B: Backend> PrefixCache<B> {
         prompt
     }
 
-    /// Estimate one private session and one writable KV page per active job.
-    /// Admission still accounts for the actual prompt and planned output.
-    pub(crate) fn active_limit(&self, model: &RefCell<B>) -> Result<usize> {
-        let Some(base) = model.borrow().session_base_bytes() else {
-            return Ok(B::LIMITS.active);
+    pub(crate) fn memory_budget(&self, model: &B) -> Result<MemoryBudget> {
+        let allocated_bytes = model.allocated_bytes();
+        let session_base_bytes = model.session_base_bytes();
+        let admission_bytes = session_base_bytes
+            .map(|_| self.remaining(model, allocated_bytes))
+            .transpose()?;
+        let active_limit = match session_base_bytes.zip(admission_bytes) {
+            Some((base, available)) => {
+                B::LIMITS.active_for_budget(available, base, self.page_bytes)
+            }
+            None => B::LIMITS.active,
         };
-        Ok(B::LIMITS.active_for_budget(self.available(model)?, base, self.page_bytes))
+        let kv = flux_models::backend::KvLayout {
+            page_tokens: self.page_tokens,
+            page_bytes: self.page_bytes,
+        };
+        Ok(MemoryBudget {
+            recommended_bytes: model.recommended_bytes(),
+            allocated_bytes,
+            ple_cache_bytes: model.options().ple_cache_bytes,
+            session_base_bytes,
+            kv,
+            context_kv_bytes: kv
+                .bytes_for(model.options().context_length)
+                .context("上下文 KV 字节数超出地址空间")?,
+            admission_bytes,
+            active_limit,
+        })
+    }
+
+    fn remaining(&self, model: &B, allocated: usize) -> Result<usize> {
+        Ok(model
+            .kv_headroom(allocated)?
+            .min(self.limit.saturating_sub(allocated)))
     }
 
     fn available(&self, model: &RefCell<B>) -> Result<usize> {
         let model = model.borrow();
-        let allocated = model.allocated_bytes();
-        let headroom = model.kv_headroom(allocated)?;
-        Ok(headroom.min(self.limit.saturating_sub(allocated)))
+        self.remaining(&model, model.allocated_bytes())
     }
 
     async fn wait_pressure_green(model: &RefCell<B>, job: &Job) -> Result<()> {
@@ -344,7 +369,14 @@ impl<B: Backend> PrefixCache<B> {
                 while cache.len() > usize::from(cached != 0) && cache.evict_lru(protected) {}
                 Self::wait_pressure_green(model, job).await?;
             }
-            let additional = self.reserved.get() + pages * self.page_bytes;
+            let reservation = pages
+                .checked_mul(self.page_bytes)
+                .context("单次 KV 预留超出地址空间")?;
+            let additional = self
+                .reserved
+                .get()
+                .checked_add(reservation)
+                .context("并发 KV 预留超出地址空间")?;
             let mut available = self.available(model)?;
             while cache.len() > usize::from(cached != 0)
                 && available < additional
@@ -357,8 +389,7 @@ impl<B: Backend> PrefixCache<B> {
             }
             if available >= additional {
                 metrics.queue_seconds = start.duration_since(job.start).as_secs_f64();
-                self.reserved
-                    .update(|bytes| bytes + pages * self.page_bytes);
+                self.reserved.update(|bytes| bytes + reservation);
                 break Active {
                     session: Some(session),
                     logits,

@@ -182,6 +182,8 @@ pub(crate) struct DFlashSession {
 }
 
 impl DFlashSession {
+    pub(super) const BASE_BYTES: usize = LAYERS * 2 * WINDOW * KV_WIDTH * size_of::<u16>();
+
     pub(super) fn bytes(&self) -> usize {
         self.prefix
             .iter()

@@ -4,15 +4,17 @@
 
 `flux-server` 将 HTTP 和 Pro 推理请求交给 `flux-runtime`。工作线程持有模型，负责请求调度、采样和停止条件。会话通过分叉共享已有前缀，独立推进后续状态。`flux-bench` 通过实际推理入口计时。
 
-启用默认的 `native` 特性时，`flux_runtime::backend` 按编译目标导出一个后端。macOS 的 [`flux-metal`](METAL.md) 使用 Apple 统一内存和按需映射。Linux 的 [`flux-cuda`](CUDA.md) 在显存中保存分页 KV 和模型状态，通过 CUDA Graphs 重放短批次。两者共用 `flux_models::execution` 的解码选项、验证块和输出类型。
+启用默认的 `native` 特性时，原生适配层在 `COMPILED_BACKENDS` 中登记本次构建提供的执行器。`flux_runtime::backend` 保留平台默认实现的导出。macOS 的 [`flux-metal`](METAL.md) 使用 Apple 统一内存和按需映射。Linux 的 [`flux-cuda`](CUDA.md) 在显存中保存分页 KV 和模型状态，通过 CUDA Graphs 重放短批次。两者共用 `flux_models::execution` 的解码选项、验证块和输出类型。
 
 后端按 Prefill、Decode、Verify 和会话分支定义计算边界。权重布局、调度粒度和内存分配由设备后端决定。
 
 ## 后端能力与模型加载
 
-内置后端通过 [`BackendProfile`](../crates/flux-models/src/backend.rs) 声明名称、PLE 读取方式和一组 `ModelSupport`。每种模型架构只出现一次。首个 PLE 模式为 CLI 默认值。`nflux backends` 以 JSON 输出这份[能力表](../README.zh-CN.md#后端支持)，无需模型目录或设备初始化。`--backend` 只接受当前构建的后端名。
+内置后端通过 [`BackendProfile`](../crates/flux-models/src/backend.rs) 声明名称、PLE 读取方式和一组 `ModelSupport`。每种模型架构只出现一次。首个 PLE 模式为 CLI 默认值。`nflux backends` 以 JSON 输出这份[能力表](../README.zh-CN.md#后端支持)，无需模型目录或设备初始化。`--backend` 接受 `auto` 或能力表中的名称。
 
-`run`、`serve` 和 `bench` 从 `flux_runtime::backend::BACKEND` 读取命令行可选值。加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
+`run`、`serve`、`inspect` 和 `bench` 共用[后端注册表](../crates/flux-runtime/src/registry.rs)。默认 `--backend auto` 按注册顺序检查模型配置、权重布局与默认设备，选择第一个满足条件的执行器。只有一个候选时，命令直接交给该后端检查，避免重复解析检查点。显式指定后端时不回退。当前生产构建在 macOS 上登记 Metal，在 Linux 上登记 CUDA。多候选选择已通过测试后端验证，尚未在同一主机并用多个硬件后端。
+
+加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`--decode auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
 `nflux devices` 通过各原生后端的 `devices()` 返回 [DeviceReport](../crates/flux-models/src/backend.rs)。Metal 通过 registry ID 标记系统默认设备，报告统一内存的推荐工作集和单缓冲上限。CUDA 按进程可见序号枚举，查询当前设备可用显存时不切换设备。无法直接查询的数值保留为 `null`。
 
@@ -24,7 +26,7 @@ Metal 的 [Standard 文本路径](METAL.md#通用-qwen-文本推理)与 CUDA 共
 
 ## 接入新的计算后端
 
-`Runtime` 保留统一的请求队列和 `Engine` 接口。内置路径 `Runtime::load` 调用 `Runtime::load_with::<flux_runtime::backend::Model>`。工作线程内部的 `Worker<B>`、前缀缓存、批处理和解码循环按具体后端类型编译。模型和会话在工作线程内创建与销毁，因此可以持有仅在该线程有效的设备句柄。每个后端可以自行融合算子、重放计算图或管理显存。
+`Runtime` 保留统一的请求队列和 `Engine` 接口。内置路径 `Runtime::load` 选定注册项后，通过一次函数指针调用进入 `Runtime::load_with::<B>`。工作线程内部的 `Worker<B>`、前缀缓存、批处理和解码循环按具体后端类型编译。模型和会话在工作线程内创建与销毁，因此可以持有仅在该线程有效的设备句柄。每个后端可以自行融合算子、重放计算图或管理显存。
 
 新后端可以在独立 crate 中依赖 `flux-runtime`，设置 `default-features = false` 以跳过内置 Metal 和 CUDA 依赖。应用通过 `Runtime::load_with::<MyModel>(root, options)?` 选择实现。Cargo 会合并同一次构建中对同一依赖启用的特性。独立测试后端时应只构建目标包。
 
@@ -40,7 +42,7 @@ Metal 的 [Standard 文本路径](METAL.md#通用-qwen-文本推理)与 CUDA 共
 
 先实现单路普通解码，再按需启用批处理、投机解码和视觉输入。批处理按传入的会话顺序逐一返回结果。投机验证为锚点和每个候选各返回一行，提交时仅保留被接受的路径。共享运行时在批量结果数不匹配时通知整批请求，验证结果缺行时向当前请求返回错误。
 
-接入官方 `nflux` 时，参照 [Cargo 特性](../crates/flux-runtime/Cargo.toml)、[后端导出](../crates/flux-runtime/src/lib.rs)和[原生适配](../crates/flux-runtime/src/native.rs)接入目标平台，并让 [CLI](../crates/neutron-flux/src/main.rs) 与基准读取新后端导出的 `BACKEND`。独立应用可直接使用 `Runtime::load_with`。
+接入官方 `nflux` 时，参照 [Cargo 特性](../crates/flux-runtime/Cargo.toml)、[后端导出](../crates/flux-runtime/src/lib.rs)和[原生适配](../crates/flux-runtime/src/native.rs)接入目标平台，为具体模型类型调用 `Registration::new::<B>`，绑定能力表、设备枚举、检查点预检和 KV 布局。将该项加入 `COMPILED_BACKENDS`，[CLI](../crates/neutron-flux/src/main.rs) 和基准按同一份注册信息选择执行器。独立应用可直接使用 `Runtime::load_with`。
 
 [测试后端](../crates/flux-runtime/src/tests.rs) 使用一个小型词表和确定性输出，覆盖请求、前缀复用、投机验证、内存压力恢复和批量返回。可以单独运行以下测试。
 

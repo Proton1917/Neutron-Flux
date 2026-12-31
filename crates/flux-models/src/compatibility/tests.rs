@@ -130,7 +130,11 @@ fn metal_llama_reuses_the_mlx_configuration_check() -> Result<()> {
         .unwrap_err();
     assert_eq!(loader_error.to_string(), inspect_error.to_string());
     inventory.resolve_for(&dir.0, &info, plain.clone(), &CUDA, BackendKind::Cuda)?;
-    let gguf = Inventory::gguf(WeightStats::default());
+    let gguf = Inventory::gguf(
+        WeightStats::default(),
+        inventory.standard_config().unwrap().clone(),
+    );
+    assert_eq!(gguf.standard_config().unwrap().num_full_attn_layers(), 1);
     gguf.resolve_for(&dir.0, &info, plain.clone(), &CUDA, BackendKind::Cuda)?;
     assert!(
         gguf.resolve_for(&dir.0, &info, plain, &METAL, BackendKind::Metal)

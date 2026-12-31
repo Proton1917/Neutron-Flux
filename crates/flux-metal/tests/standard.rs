@@ -229,6 +229,10 @@ mod gpu {
         for mlx in [false, true] {
             let dir = fixture(mlx)?;
             let mut model = load(&dir.0)?;
+            let (_, inventory) = ModelInfo::inspect(&dir.0)?;
+            let layout = flux_metal::kv_layout(&inventory, model.options()).unwrap();
+            assert_eq!(layout.page_tokens, model.page_tokens());
+            assert_eq!(layout.page_bytes, model.kv_page_bytes());
             assert_eq!(model.page_tokens(), 128);
             let mut a = model.new_session()?;
             let mut ids: Vec<u32> = (0..127).map(|i| u32::from(i % 7 == 2)).collect();

@@ -23,6 +23,23 @@ pub use model::{Model, Session};
 
 pub const KIND: BackendKind = BackendKind::Metal;
 
+/// Prefill and decode share the same physical page layout.
+pub fn kv_layout(
+    inventory: &Inventory,
+    options: &Options,
+) -> Option<flux_models::backend::KvLayout> {
+    let Some(c) = inventory.standard_config() else {
+        return Some(qwen4::kv_layout(options));
+    };
+    flux_models::backend::KvLayout::dense(
+        llama::PAGE,
+        c.num_full_attn_layers(),
+        c.num_key_value_heads,
+        c.head_dim,
+        options.kv,
+    )
+}
+
 /// Apply the loader's Metal layout checks to an already resolved checkpoint.
 pub fn check_layout(
     root: &Path,

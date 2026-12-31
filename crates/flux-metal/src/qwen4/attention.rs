@@ -124,6 +124,12 @@ impl AttentionScratch {
 }
 
 impl AttentionState {
+    pub(super) const BASE_BYTES: usize = HISTORY_BYTES + size_of::<u64>();
+
+    pub(super) fn private_bytes(&self) -> usize {
+        self.history.len() + self.page_table.len()
+    }
+
     pub(crate) fn new(gpu: &Gpu, context: usize, format: KvFormat) -> Result<Self> {
         Ok(Self {
             context,

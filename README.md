@@ -42,7 +42,7 @@ Use `release` for profiling with source line information. For distribution, run 
 
 `nflux backends` prints the [backend profile](#backend-support) as JSON without opening a checkpoint or initializing a GPU. `nflux devices` lists devices visible to this process, the default device, memory information and any availability errors.
 
-Use `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` to check a local checkpoint. The `compatibility` object reports the model and device checks separately, the requested and resolved options, and any rejection reasons. A successful check does not reserve memory for a session. Inspect `compatibility.compatible` before starting inference.
+Use `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` to check a local checkpoint. The `compatibility` object reports the model and device checks separately, the requested and resolved options, and any rejection reasons. The `memory_estimate` object shows the logical KV capacity when the page layout is known. Use `run --stats` to see the [memory budget](docs/MEMORY.md) after loading. A successful check does not reserve memory for a session. Inspect `compatibility.compatible` before starting inference.
 
 Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuration and tokenizer together. The architecture comes from `config.json`. Inference runs without Python or the MLX runtime.
 
@@ -126,7 +126,7 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 
 ### Backend support
 
-`nflux backends` returns a JSON array. The `name` field gives the value this build accepts for `--backend`. The `ple` field lists sparse embedding read modes. Each entry in `models` maps architectures to valid `--kv` and `--decode` choices.
+`nflux backends` returns a JSON array. The `name` field identifies a compiled backend. The default `--backend auto` selects a compatible executor at startup. An explicit name pins the executor. The `ple` field lists sparse embedding read modes. Each entry in `models` maps architectures to valid `--kv` and `--decode` choices.
 
 | Platform and backend | Architecture | KV cache | Decoders |
 | --- | --- | --- | --- |

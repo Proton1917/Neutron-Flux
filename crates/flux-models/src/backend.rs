@@ -6,6 +6,50 @@ use crate::execution::{DecodeMode, KvFormat, Options};
 use crate::ple::PleMode;
 use crate::{Architecture, ModelInfo};
 
+/// Logical bytes for one layer stack of KV pages. A zero-byte page is valid
+/// for a recurrent-only model. A zero token count cannot describe a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct KvLayout {
+    pub page_tokens: usize,
+    pub page_bytes: usize,
+}
+
+impl KvLayout {
+    /// K and V are stored separately. Eight-bit layouts use one FP32 scale
+    /// per token, head and projection. Extra sparse indices are backend-owned.
+    pub fn dense(
+        page_tokens: usize,
+        layers: usize,
+        heads: usize,
+        head_dim: usize,
+        kv: KvFormat,
+    ) -> Option<Self> {
+        if page_tokens == 0 || heads == 0 || head_dim == 0 {
+            return None;
+        }
+        let stride = match kv {
+            KvFormat::Bf16 => head_dim.checked_mul(size_of::<u16>())?,
+            KvFormat::Int8 | KvFormat::Fp8 => head_dim.checked_add(size_of::<f32>())?,
+        };
+        let page_bytes = [2, page_tokens, layers, heads, stride]
+            .into_iter()
+            .try_fold(1usize, usize::checked_mul)?;
+        Some(Self {
+            page_tokens,
+            page_bytes,
+        })
+    }
+
+    pub fn bytes_for(self, tokens: usize) -> Option<usize> {
+        if self.page_tokens == 0 {
+            return None;
+        }
+        tokens
+            .div_ceil(self.page_tokens)
+            .checked_mul(self.page_bytes)
+    }
+}
+
 /// One device visible to the process. Availability is the result of the
 /// backend probe. Checkpoint and execution options are evaluated separately.
 #[derive(Debug, serde::Serialize)]
@@ -20,6 +64,22 @@ pub struct DeviceReport {
     pub recommended_bytes: Option<u64>,
     pub max_buffer_bytes: Option<u64>,
     pub details: serde_json::Value,
+}
+
+impl DeviceReport {
+    pub fn default_available(devices: &[Self]) -> Result<&Self> {
+        anyhow::ensure!(!devices.is_empty(), "当前进程没有可见设备");
+        let device = devices
+            .iter()
+            .find(|d| d.is_default)
+            .ok_or_else(|| anyhow::anyhow!("当前后端未选择默认设备"))?;
+        anyhow::ensure!(
+            device.available,
+            "{}",
+            device.reason.as_deref().unwrap_or("默认设备不可用")
+        );
+        Ok(device)
+    }
 }
 
 /// A compiled executor's contract. The first PLE mode is its default.
@@ -252,5 +312,31 @@ impl BackendCapabilities {
             BackendKind::Cuda => CUDA.model(arch).is_some(),
             BackendKind::Ascend => false,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn page_geometry_includes_both_projections_and_quantized_scales() {
+        let bf = KvLayout::dense(256, 17, 4, 256, KvFormat::Bf16).unwrap();
+        assert_eq!(bf.page_bytes, 17 << 20);
+        assert_eq!(bf.bytes_for(0), Some(0));
+        assert_eq!(bf.bytes_for(257), Some(34 << 20));
+        assert_eq!(bf.bytes_for(usize::MAX), None);
+        for kv in [KvFormat::Int8, KvFormat::Fp8] {
+            let q = KvLayout::dense(128, 3, 2, 64, kv).unwrap();
+            assert_eq!(q.page_bytes, 128 * 3 * 2 * 2 * 68);
+        }
+        assert_eq!(
+            KvLayout::dense(128, 0, 1, 64, KvFormat::Bf16)
+                .unwrap()
+                .page_bytes,
+            0
+        );
+        assert!(KvLayout::dense(0, 2, 1, 64, KvFormat::Bf16).is_none());
+        assert!(KvLayout::dense(1, usize::MAX, 2, 64, KvFormat::Bf16).is_none());
     }
 }

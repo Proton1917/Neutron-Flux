@@ -10,8 +10,11 @@ use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use flux_core::{Delta, Event, GenerateRequest, Sampling};
 use flux_models::{ModelInfo, backend::DeviceReport, ple::PleMode, text::Tokenizer};
-use flux_runtime::Runtime;
-use flux_runtime::backend::{BACKEND, DecodeMode, KvFormat, Options, devices};
+use flux_models::{
+    backend::BackendProfile,
+    execution::{DecodeMode, KvFormat, Options},
+};
+use flux_runtime::{COMPILED_BACKENDS, Registration, Runtime};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 
@@ -126,7 +129,9 @@ fn kv_parser(inspect: bool) -> impl TypedValueParser<Value = KvFormat> {
     choices(
         [KvFormat::Bf16, KvFormat::Int8, KvFormat::Fp8]
             .into_iter()
-            .filter(move |&kv| inspect || BACKEND.supports_kv(kv)),
+            .filter(move |&kv| {
+                inspect || COMPILED_BACKENDS.iter().any(|b| b.profile.supports_kv(kv))
+            }),
         kv_name,
     )
 }
@@ -140,7 +145,13 @@ fn decode_parser(inspect: bool) -> impl TypedValueParser<Value = DecodeMode> {
             DecodeMode::Auto,
         ]
         .into_iter()
-        .filter(move |&mode| inspect || mode == DecodeMode::Auto || BACKEND.supports_decoder(mode)),
+        .filter(move |&mode| {
+            inspect
+                || mode == DecodeMode::Auto
+                || COMPILED_BACKENDS
+                    .iter()
+                    .any(|b| b.profile.supports_decoder(mode))
+        }),
         decode_name,
     )
 }
@@ -149,22 +160,36 @@ fn ple_parser(inspect: bool) -> impl TypedValueParser<Value = PleMode> {
     choices(
         [PleMode::Direct, PleMode::Mmap]
             .into_iter()
-            .filter(move |mode| inspect || BACKEND.ple_modes.contains(mode)),
+            .filter(move |mode| {
+                inspect
+                    || COMPILED_BACKENDS
+                        .iter()
+                        .any(|b| b.profile.ple_modes.contains(mode))
+            }),
         ple_name,
     )
 }
 
 fn backends() -> Value {
-    let models: Vec<_> = BACKEND.models.iter().map(|model| json!({
-        "architectures": model.architectures.iter().map(|arch| format!("{arch:?}")).collect::<Vec<_>>(),
-        "kv": model.kv_formats.iter().copied().map(kv_name).collect::<Vec<_>>(),
-        "decoders": model.decoders.iter().copied().map(decode_name).collect::<Vec<_>>(),
-    })).collect();
-    json!([{
-        "name": BACKEND.name,
-        "ple": BACKEND.ple_modes.iter().copied().map(ple_name).collect::<Vec<_>>(),
-        "models": models,
-    }])
+    Value::Array(COMPILED_BACKENDS.iter().map(|entry| {
+        let profile = entry.profile;
+        let models: Vec<_> = profile.models.iter().map(|model| json!({
+            "architectures": model.architectures.iter().map(|arch| format!("{arch:?}")).collect::<Vec<_>>(),
+            "kv": model.kv_formats.iter().copied().map(kv_name).collect::<Vec<_>>(),
+            "decoders": model.decoders.iter().copied().map(decode_name).collect::<Vec<_>>(),
+        })).collect();
+        json!({
+            "name": profile.name,
+            "ple": profile.ple_modes.iter().copied().map(ple_name).collect::<Vec<_>>(),
+            "models": models,
+        })
+    }).collect())
+}
+
+fn backend_parser() -> PossibleValuesParser {
+    PossibleValuesParser::new(
+        std::iter::once("auto").chain(COMPILED_BACKENDS.iter().map(|b| b.profile.name)),
+    )
 }
 
 // Inspection accepts known options across profiles so a rejected combination
@@ -173,16 +198,17 @@ fn backends() -> Value {
 struct Config<const INSPECT: bool = false> {
     #[arg(long)]
     model: PathBuf,
-    #[arg(long = "backend", default_value = BACKEND.name, value_parser = [BACKEND.name])]
-    _backend: String,
+    /// 自动选择适配模型和设备的已编译后端，显式指定时不回退
+    #[arg(long, default_value = "auto", value_parser = backend_parser())]
+    backend: String,
     #[arg(long, value_parser=clap::value_parser!(u32).range(2..))]
     context_length: Option<u32>,
     #[arg(long, default_value_t = Options::default().chunk_size)]
     chunk_size: usize,
     #[arg(long, default_value = "bf16", value_parser = kv_parser(INSPECT))]
     kv: KvFormat,
-    #[arg(long, default_value = ple_name(BACKEND.ple_modes[0]), value_parser = ple_parser(INSPECT))]
-    ple: PleMode,
+    #[arg(long, value_parser = ple_parser(INSPECT))]
+    ple: Option<PleMode>,
     /// 默认自动选择。完整基准未指定此项时依次测量所有可用方式
     #[arg(long, value_parser = decode_parser(INSPECT))]
     decode: Option<DecodeMode>,
@@ -192,12 +218,23 @@ struct Config<const INSPECT: bool = false> {
 }
 
 impl<const INSPECT: bool> Config<INSPECT> {
-    fn options(&self) -> Options {
+    fn selected(&self) -> Result<&'static Registration> {
+        Registration::select(COMPILED_BACKENDS, &self.backend, |backend| {
+            backend.eligible(&self.model, self.options(backend.profile))
+        })
+    }
+
+    fn load(&self) -> Result<Runtime> {
+        let backend = self.selected()?;
+        backend.load(&self.model, self.options(backend.profile))
+    }
+
+    fn options(&self, profile: &BackendProfile) -> Options {
         Options {
             context_length: self.context_length.unwrap_or(0) as usize,
             chunk_size: self.chunk_size,
             kv: self.kv,
-            ple_mode: self.ple,
+            ple_mode: self.ple.unwrap_or(profile.ple_modes[0]),
             decode: self.decode.unwrap_or(DecodeMode::Auto),
             draft: self.draft.clone(),
             ..Options::default()
@@ -236,12 +273,9 @@ impl Devices {
                 };
             }
         };
-        let reason = match items.iter().find(|d| d.is_default) {
-            Some(d) if d.available => None,
-            Some(d) => Some(d.reason.clone().unwrap_or_else(|| "默认设备不可用".into())),
-            None if items.is_empty() => Some("当前进程没有可见设备".into()),
-            None => Some("当前后端未选择默认设备".into()),
-        };
+        let reason = DeviceReport::default_available(&items)
+            .err()
+            .map(|e| e.to_string());
         Self { items, reason }
     }
 
@@ -249,9 +283,9 @@ impl Devices {
         self.items.iter().find(|d| d.is_default)
     }
 
-    fn report(&self) -> Value {
+    fn report(&self, profile: &BackendProfile) -> Value {
         json!({
-            "backend": BACKEND.name,
+            "backend": profile.name,
             "available": self.reason.is_none(),
             "default_device": self.selected().map(|d| d.index),
             "reason": self.reason,
@@ -293,12 +327,22 @@ fn inspect(config: &Config<true>) -> Result<()> {
     let start = Instant::now();
     let root = &config.model;
     let (metadata, mut inventory) = ModelInfo::inspect(root)?;
-    let requested = config.options();
-    let resolved =
-        flux_runtime::inspect_options(root, &metadata, &mut inventory, requested.clone());
+    let backend = config.selected()?;
+    let profile = backend.profile;
+    let requested = config.options(profile);
+    let resolved = (backend.inspect)(root, &metadata, &mut inventory, requested.clone());
+    let memory_estimate = resolved.as_ref().ok().map(|options| {
+        let kv = (backend.kv_layout)(&inventory, options);
+        json!({
+            "ple_cache_bytes": options.ple_cache_bytes,
+            "page_tokens": kv.map(|v| v.page_tokens),
+            "page_bytes": kv.map(|v| v.page_bytes),
+            "context_kv_bytes": kv.and_then(|v| v.bytes_for(options.context_length)),
+        })
+    });
     let tokenizer = Tokenizer::open(root)?;
     let prompt = tokenizer.chat(&[json!({"role":"user","content":"你好"})], &[], false)?;
-    let detected = Devices::probe(devices());
+    let detected = Devices::probe((backend.devices)());
     let device = detected.selected();
     let draft = requested.draft_path(root)?;
     let stats = &inventory.stats;
@@ -309,9 +353,11 @@ fn inspect(config: &Config<true>) -> Result<()> {
         "payload_bytes": {"text":stats.text,"ple":stats.ple,"mtp":stats.mtp,"vision":stats.visual},
         "layers": metadata.text.num_hidden_layers, "max_context":metadata.text.max_position_embeddings,
         "tokenizer": {"vocabulary":tokenizer.vocab_size(), "hello_chat_ids":prompt},
-        "dflash2": (BACKEND.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
+        "dflash2": (profile.can_decode(&metadata, DecodeMode::Dflash2) && draft.join("model.safetensors").is_file()).then_some(draft),
         "has_mtp":inventory.has_mtp,
-        "backend":BACKEND.name,
+        "requested_backend": config.backend,
+        "backend":profile.name,
+        "memory_estimate":memory_estimate,
         "device":device.map(|d| &d.name),
         "device_index":device.map(|d| d.index),
         "recommended_bytes":device.and_then(|d| d.recommended_bytes),
@@ -320,7 +366,7 @@ fn inspect(config: &Config<true>) -> Result<()> {
         "inspect_ms": start.elapsed().as_secs_f64() * 1e3
     });
     if let Some(d) = device {
-        report[BACKEND.name] = d.details.clone();
+        report[profile.name] = d.details.clone();
     }
     println!("{}", serde_json::to_string_pretty(&report)?);
     Ok(())
@@ -370,7 +416,9 @@ async fn turn(
     writeln!(stdout)?;
     let metrics = report.await?;
     if stats && let Some(u) = usage {
-        eprintln!("{}", flux_bench::summary(&metrics, &u));
+        let mut report = flux_bench::summary(&metrics, &u);
+        report["memory_budget"] = flux_bench::memory_budget(runtime);
+        eprintln!("{report}");
     }
     messages.push(json!({"role":"assistant","content":text,"reasoning_content":reason}));
     Ok(())
@@ -384,10 +432,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Devices => {
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&Devices::probe(devices()).report())?
-            );
+            let mut reports = COMPILED_BACKENDS
+                .iter()
+                .map(|b| Devices::probe((b.devices)()).report(b.profile))
+                .collect::<Vec<_>>();
+            let report = if reports.len() == 1 {
+                reports.remove(0)
+            } else {
+                json!({"backends": reports})
+            };
+            println!("{}", serde_json::to_string_pretty(&report)?);
             Ok(())
         }
         Command::Inspect { config } => inspect(&config),
@@ -400,7 +454,7 @@ async fn main() -> Result<()> {
             stats,
         } => {
             let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
-            let runtime = Runtime::load(&config.model, config.options())?;
+            let runtime = config.load()?;
             if stats {
                 eprintln!(
                     "load {:.3} s · {:?} · {:?} KV",
@@ -466,7 +520,7 @@ async fn main() -> Result<()> {
             let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
             let id = served_model_name.unwrap_or(ModelInfo::open(&config.model)?.id);
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-            let runtime = Runtime::load(&config.model, config.options())?;
+            let runtime = config.load()?;
             eprintln!(
                 "{id} · http://{} · {:.3} s · {:?} · {:?} KV · active_limit={}",
                 listener.local_addr()?,
@@ -475,6 +529,12 @@ async fn main() -> Result<()> {
                 runtime.options().kv,
                 runtime.active_limit()
             );
+            if stats {
+                eprintln!(
+                    "{}",
+                    json!({"memory_budget":flux_bench::memory_budget(&runtime)})
+                );
+            }
             flux_server::serve(
                 listener,
                 Arc::new(runtime),
@@ -497,6 +557,8 @@ async fn main() -> Result<()> {
         } => {
             #[cfg(target_os = "linux")]
             let _ = trace_output;
+            let backend = config.selected()?;
+            let profile = backend.profile;
             let model = &config.model;
             let monitor = flux_bench::memory::Monitor::start()?;
             let lengths = if lengths.is_empty() && !matches!(suite, Suite::Full) {
@@ -516,17 +578,17 @@ async fn main() -> Result<()> {
                 }
                 Suite::Full => {
                     let metadata = ModelInfo::open(model)?;
-                    let mut options = config.options();
+                    let mut options = config.options(profile);
                     let mut modes = vec![if config.decode.is_none() {
                         DecodeMode::Plain
                     } else {
                         options.decode
                     }];
                     if config.decode.is_none() {
-                        if BACKEND.can_decode(&metadata, DecodeMode::Mtp) {
+                        if profile.can_decode(&metadata, DecodeMode::Mtp) {
                             modes.push(DecodeMode::Mtp);
                         }
-                        if BACKEND.can_decode(&metadata, DecodeMode::Dflash2)
+                        if profile.can_decode(&metadata, DecodeMode::Dflash2)
                             && options.draft_path(model)?.join("config.json").is_file()
                         {
                             modes.push(DecodeMode::Dflash2);
@@ -537,7 +599,7 @@ async fn main() -> Result<()> {
                     for mode in modes {
                         options.decode = mode;
                         let mode_monitor = flux_bench::memory::Monitor::start()?;
-                        let runtime = Runtime::load(model, options.clone())?;
+                        let runtime = backend.load(model, options.clone())?;
                         let mut report = flux_bench::full(
                             &runtime,
                             &lengths,
@@ -548,18 +610,19 @@ async fn main() -> Result<()> {
                         .await?;
                         report["decode"] =
                             json!(format!("{:?}", runtime.options().decode).to_lowercase());
+                        report["memory_budget"] = flux_bench::memory_budget(&runtime);
                         report["memory"] = mode_monitor.finish()?;
                         reports.push(report);
                     }
                     json!({"model":metadata.id, "kv":kv_name(config.kv), "chunk_size":options.chunk_size, "modes":reports})
                 }
                 Suite::Prefix => {
-                    let runtime = Runtime::load(model, config.options())?;
+                    let runtime = backend.load(model, config.options(profile))?;
                     flux_bench::prefix(&runtime, &lengths, output_tokens, input_file.as_deref())
                         .await?
                 }
                 Suite::Corpus => {
-                    let runtime = Runtime::load(model, config.options())?;
+                    let runtime = backend.load(model, config.options(profile))?;
                     flux_bench::continuation(
                         &runtime,
                         &lengths,
@@ -574,7 +637,7 @@ async fn main() -> Result<()> {
                     let (Some(input), Some(out)) = (input_file, trace_output) else {
                         anyhow::bail!("trace 需要 --input-file 和 --trace-output");
                     };
-                    flux_runtime::backend::Model::load(model, config.options())?
+                    flux_runtime::backend::Model::load(model, config.options(profile))?
                         .trace(&input, &out)?
                 }
                 #[cfg(target_os = "macos")]
@@ -584,9 +647,11 @@ async fn main() -> Result<()> {
                         None => include_str!("../../flux-runtime/src/cache.rs").to_owned(),
                     };
                     let tokens = Tokenizer::open(model)?.encode_ordinary(&text)?;
-                    flux_runtime::backend::Model::load(model, config.options())?.profile(&tokens)?
+                    flux_runtime::backend::Model::load(model, config.options(profile))?
+                        .profile(&tokens)?
                 }
             };
+            result["backend"] = json!(profile.name);
             result["memory"] = monitor.finish()?;
             println!("{}", serde_json::to_string_pretty(&result)?);
             Ok(())
@@ -597,6 +662,7 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use flux_runtime::backend::BACKEND;
 
     fn device(index: usize, active: bool) -> DeviceReport {
         DeviceReport {
@@ -620,14 +686,14 @@ mod tests {
             Command::Devices
         ));
         let list = Devices::probe(Ok(vec![device(0, false), device(2, true)]));
-        assert_eq!(list.report()["default_device"], 2);
-        assert_eq!(list.report()["available"], true);
+        assert_eq!(list.report(&BACKEND)["default_device"], 2);
+        assert_eq!(list.report(&BACKEND)["available"], true);
         let mut rejected = device(2, true);
         rejected.available = false;
         rejected.reason = Some("unsupported capability".into());
         let list = Devices::probe(Ok(vec![device(0, false), rejected]));
-        assert_eq!(list.report()["available"], false);
-        assert_eq!(list.report()["reason"], "unsupported capability");
+        assert_eq!(list.report(&BACKEND)["available"], false);
+        assert_eq!(list.report(&BACKEND)["reason"], "unsupported capability");
         assert!(Devices::probe(Ok(vec![device(1, false)])).reason.is_some());
     }
 
@@ -672,6 +738,7 @@ mod tests {
         for command in ["run", "serve", "bench"] {
             let parse =
                 |name| Cli::try_parse_from(["nflux", command, "--model", ".", "--backend", name]);
+            assert!(parse("auto").is_ok());
             assert!(parse(BACKEND.name).is_ok());
             assert!(parse("unavailable").is_err());
         }
@@ -689,14 +756,14 @@ mod tests {
         let Command::Run { config, .. } = parse(&[]).unwrap().command else {
             unreachable!()
         };
-        let defaults = config.options();
+        let defaults = config.options(&BACKEND);
         assert_eq!(defaults.ple_mode, BACKEND.ple_modes[0]);
         assert_eq!(defaults.kv, KvFormat::Bf16);
         assert_eq!(defaults.decode, DecodeMode::Auto);
         for kv in [KvFormat::Int8, KvFormat::Fp8] {
             assert_eq!(
                 parse(&["--kv", kv_name(kv)]).is_ok(),
-                BACKEND.supports_kv(kv)
+                COMPILED_BACKENDS.iter().any(|b| b.profile.supports_kv(kv))
             );
         }
         assert_eq!(

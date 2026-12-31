@@ -29,6 +29,25 @@ pub use flux_models::execution::{
 
 pub const KIND: flux_models::backend::BackendKind = flux_models::backend::BackendKind::Cuda;
 
+/// Standard pages use the geometry compiled into the CUDA backend. Sparse
+/// page size includes native index buffers, reported after model loading.
+pub fn kv_layout(
+    inventory: &flux_models::Inventory,
+    options: &Options,
+) -> Option<flux_models::backend::KvLayout> {
+    let c = inventory.standard_config()?;
+    let layers = c
+        .num_full_attn_layers()
+        .checked_add(usize::from(options.decode == DecodeMode::Mtp))?;
+    flux_models::backend::KvLayout::dense(
+        unsafe { ffi::nf_std_page_tokens() },
+        layers,
+        c.num_key_value_heads,
+        c.head_dim,
+        options.kv,
+    )
+}
+
 pub struct Memory {
     pub free: usize,
     pub total: usize,

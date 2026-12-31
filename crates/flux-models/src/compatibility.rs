@@ -21,18 +21,18 @@ pub struct Inventory {
 }
 
 enum Weights {
-    Gguf,
+    Gguf(Box<standard::Config>),
     Qwen4 { mlx: bool },
     Standard(Box<standard::Checkpoint>),
 }
 
 impl Inventory {
-    pub(crate) fn gguf(stats: WeightStats) -> Self {
+    pub(crate) fn gguf(stats: WeightStats, config: standard::Config) -> Self {
         Self {
             shards: 1,
             stats,
             has_mtp: false,
-            weights: Weights::Gguf,
+            weights: Weights::Gguf(Box::new(config)),
         }
     }
 
@@ -68,6 +68,15 @@ impl Inventory {
         })
     }
 
+    /// Dimensions read from the native tensor index or the GGUF header.
+    pub fn standard_config(&self) -> Option<&standard::Config> {
+        match &self.weights {
+            Weights::Standard(model) => Some(&model.config),
+            Weights::Gguf(config) => Some(config),
+            Weights::Qwen4 { .. } => None,
+        }
+    }
+
     /// Reuse the loader's layout checks without reopening all Safetensors shards.
     pub fn standard_mut(&mut self) -> Option<&mut standard::Checkpoint> {
         match &mut self.weights {
@@ -87,7 +96,7 @@ impl Inventory {
         let requested = options.decode;
         let mut options = options.resolve_for(root, info, backend)?;
         match (kind, &self.weights) {
-            (BackendKind::Metal, Weights::Gguf) => {
+            (BackendKind::Metal, Weights::Gguf(_)) => {
                 bail!("Metal 需要 Safetensors 模型目录，GGUF 请使用 CUDA 后端")
             }
             (BackendKind::Metal, Weights::Standard(_))

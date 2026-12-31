@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::executor::Backend;
+use crate::executor::{Backend, MemoryBudget};
 use anyhow::{Result, ensure};
 use flux_core::{Engine, EngineError, Event, GenerateRequest};
 use flux_models::execution::{Options, Output};
@@ -23,7 +23,7 @@ pub struct Runtime {
     supports_images: bool,
     options: Options,
     load_seconds: f64,
-    active_limit: usize,
+    memory_budget: MemoryBudget,
     sender: mpsc::UnboundedSender<Job>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -65,7 +65,10 @@ impl Job {
 impl Runtime {
     #[cfg(feature = "native")]
     pub fn load(root: &Path, options: Options) -> Result<Self> {
-        Self::load_with::<crate::backend::Model>(root, options)
+        let entry = crate::Registration::select(crate::COMPILED_BACKENDS, "auto", |backend| {
+            backend.eligible(root, options.clone())
+        })?;
+        entry.load(root, options)
     }
 
     /// Select the executor at compile time. Only requests and events cross
@@ -93,8 +96,7 @@ impl Runtime {
                             worker.tokenizer.clone(),
                             worker.options.clone(),
                             worker.model.borrow().vision_config().is_some(),
-                            // No jobs can acquire permits before the worker starts.
-                            worker.active.available_permits(),
+                            worker.budget,
                         );
                         if ready.send(Ok(info)).is_ok() {
                             scheduler
@@ -106,14 +108,14 @@ impl Runtime {
                     }
                 }
             })?;
-        let (tokenizer, options, supports_images, active_limit) =
+        let (tokenizer, options, supports_images, memory_budget) =
             loaded.recv().map_err(|_| EngineError::Unavailable)??;
         Ok(Self {
             tokenizer,
             supports_images,
             options,
             load_seconds: start.elapsed().as_secs_f64(),
-            active_limit,
+            memory_budget,
             sender,
             slots: Arc::new(Semaphore::new(limits.requests)),
             shutdown,
@@ -131,7 +133,11 @@ impl Runtime {
 
     /// Maximum active jobs selected at load time, including prefill.
     pub fn active_limit(&self) -> usize {
-        self.active_limit
+        self.memory_budget.active_limit
+    }
+
+    pub fn memory_budget(&self) -> &MemoryBudget {
+        &self.memory_budget
     }
 
     pub fn options(&self) -> &Options {
@@ -217,6 +223,7 @@ struct Worker<B: Backend> {
     options: Options,
     cache: PrefixCache<B>,
     active: Arc<Semaphore>,
+    budget: MemoryBudget,
 }
 
 impl<B: Backend> Worker<B> {
@@ -237,15 +244,16 @@ impl<B: Backend> Worker<B> {
             "后端返回的序列、分页或解码配置无效"
         );
         let cache = PrefixCache::new(&model, &options);
+        let budget = cache.memory_budget(&model)?;
         let model = Rc::new(RefCell::new(model));
-        let active_limit = cache.active_limit(&model)?;
         let worker = Self {
             model,
             batcher: Batcher::new(),
             tokenizer,
             options,
             cache,
-            active: Arc::new(Semaphore::new(active_limit)),
+            active: Arc::new(Semaphore::new(budget.active_limit)),
+            budget,
         };
         Ok((worker, scheduler))
     }
@@ -274,7 +282,7 @@ impl<B: Backend> Worker<B> {
             _ = cancel.cancelled() => {}
             _ = events.closed() => {}
             _ = async {
-                let mut metrics = Metrics::default();
+                let mut metrics = Metrics { backend: B::NAME, ..Metrics::default() };
                 let result = self.execute(&mut job, &mut metrics).await;
                 if job.cancel.is_cancelled() {
                     return;
