@@ -9,6 +9,7 @@ use tokio_util::sync::CancellationToken;
 use crate::{
     Metrics, Runtime,
     batch::Batcher,
+    cache::PrefixCache,
     executor::{Backend, Limits, MemoryPolicy, SessionState},
 };
 
@@ -65,6 +66,9 @@ impl<const M: bool, const SHORT: bool> MemoryPolicy for Counter<M, SHORT> {
     fn session_base_bytes(&self) -> Option<usize> {
         (!M).then_some(8)
     }
+    fn kv_write_lookback(&self) -> usize {
+        usize::from(self.options.decode == DecodeMode::Mtp)
+    }
     fn under_pressure(&self) -> Result<bool> {
         assert!(M, "fixed-residency backend was polled");
         Ok(self.pressure)
@@ -92,6 +96,7 @@ fn predict(tokens: &[u32]) -> Forward {
 
 impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
     type Session = State;
+    const GREEDY_PREFILL: bool = true;
     const LIMITS: Limits = Limits {
         requests: 4,
         active: 2,
@@ -134,6 +139,13 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
         assert!(session.len() < end);
         assert_eq!(session.0, tokens[..session.len()]);
         session.0.extend_from_slice(&tokens[session.len()..end]);
+        if let Output::Greedy(mask) = output {
+            assert_eq!(mask, [u32::MAX; 2]);
+            let mut result = predict(&tokens[end - 1..end]);
+            // A distinct synthetic time lets the test identify the selected head.
+            result.gpu_seconds = 0.125;
+            return Ok(result);
+        }
         let mut result = predict(&[]);
         if output != Output::None {
             assert_eq!(output, Output::Last);
@@ -248,6 +260,14 @@ fn worker_uses_cache_budget_only_when_backend_opts_in() -> Result<()> {
 }
 
 async fn run(runtime: &Runtime, tokens: &[u32]) -> Result<(Metrics, usize)> {
+    run_with_cache(runtime, tokens, true).await
+}
+
+async fn run_with_cache(
+    runtime: &Runtime,
+    tokens: &[u32],
+    cache: bool,
+) -> Result<(Metrics, usize)> {
     let request = GenerateRequest {
         raw_completion: true,
         max_tokens: 5,
@@ -260,7 +280,7 @@ async fn run(runtime: &Runtime, tokens: &[u32]) -> Result<(Metrics, usize)> {
     let (mut events, report) = runtime.profile(
         request,
         Some(tokens.to_vec()),
-        true,
+        cache,
         CancellationToken::new(),
     )?;
     while let Some(event) = events.recv().await {
@@ -272,6 +292,62 @@ async fn run(runtime: &Runtime, tokens: &[u32]) -> Result<(Metrics, usize)> {
         }
     }
     anyhow::bail!("missing finish event")
+}
+
+#[test]
+fn shared_kv_lookback_charges_the_preceding_page_only_at_the_boundary() -> Result<()> {
+    for mode in [DecodeMode::Plain, DecodeMode::Mtp] {
+        let model = Counter::<false>::load(Path::new("."), options(mode))?;
+        let cache = PrefixCache::new(&model, model.options());
+        assert_eq!(cache.first_shared_write(0), 0);
+        for offset in 1usize..=16 {
+            let last = (offset + 1).div_ceil(model.page_tokens());
+            let writes = last - cache.first_shared_write(offset);
+            let crosses = mode == DecodeMode::Mtp && offset.is_multiple_of(model.page_tokens());
+            assert_eq!(writes, if crosses { 2 } else { 1 });
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn snapshot_budget_includes_copy_on_the_next_append() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_tokenizer(dir.path())?;
+    for (mode, budget, expected) in [
+        (DecodeMode::Plain, 48, 4),
+        (DecodeMode::Mtp, 48, 0),
+        (DecodeMode::Mtp, 64, 4),
+    ] {
+        let mut config = options(mode);
+        // 16 private bytes and two future pages. The shifted writer also
+        // needs a 16-byte copy of the shared full page on the next step.
+        config.ple_cache_bytes = 4096 - budget;
+        let runtime = Runtime::load_with::<Counter<false>>(dir.path(), config)?;
+        run(&runtime, &[1, 2, 3, 4]).await?;
+        let (result, cached) = run(&runtime, &[1, 2, 3, 4, 2]).await?;
+        assert_eq!(cached, expected);
+        assert_eq!(result.tokens, [3, 4, 5, 6, 1]);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn greedy_prefill_keeps_reusable_logits_only_for_cached_requests() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    write_tokenizer(dir.path())?;
+    let runtime = Runtime::load_with::<Counter<false>>(dir.path(), options(DecodeMode::Plain))?;
+    let tokens = [1, 2, 3, 4];
+    let (direct, _) = run_with_cache(&runtime, &tokens, false).await?;
+    assert_eq!(direct.prefill_gpu_seconds, 0.125);
+    let (dense, cached) = run(&runtime, &tokens).await?;
+    assert_eq!(cached, 0);
+    assert_eq!(dense.prefill_gpu_seconds, 0.);
+    assert_eq!(direct.tokens, dense.tokens);
+    let (reused, cached) = run(&runtime, &tokens).await?;
+    assert_eq!(cached, tokens.len());
+    assert_eq!(direct.tokens, reused.tokens);
+    Ok(())
 }
 
 #[tokio::test]

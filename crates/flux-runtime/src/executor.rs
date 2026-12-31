@@ -54,6 +54,12 @@ pub trait MemoryPolicy {
         None
     }
 
+    /// How far a KV append may write back into the committed prefix, in tokens.
+    /// A fork must also copy any shared pages containing those positions.
+    fn kv_write_lookback(&self) -> usize {
+        0
+    }
+
     /// Headroom for KV growth may need to account for mapped, nonresident weights.
     fn kv_headroom(&self, _allocated: usize) -> Result<usize> {
         self.headroom()
@@ -78,6 +84,8 @@ pub trait MemoryPolicy {
 pub trait Backend: MemoryPolicy + Sized + 'static {
     type Session: SessionState;
     const LIMITS: Limits;
+    /// Prefill can return the last row's masked greedy token directly.
+    const GREEDY_PREFILL: bool = false;
 
     /// Resolve options against the checkpoint and backend before allocating.
     fn load(root: &Path, options: Options) -> Result<Self>;

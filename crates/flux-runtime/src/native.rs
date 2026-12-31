@@ -37,6 +37,12 @@ impl MemoryPolicy for Model {
         Some(Model::session_base_bytes(self))
     }
 
+    #[cfg(target_os = "linux")]
+    fn kv_write_lookback(&self) -> usize {
+        // The native MTP layer's KV positions lag the trunk by one token.
+        usize::from(Model::options(self).decode == flux_models::execution::DecodeMode::Mtp)
+    }
+
     #[cfg(target_os = "macos")]
     fn session_base_bytes(&self) -> Option<usize> {
         Model::session_base_bytes(self)
@@ -73,6 +79,9 @@ impl MemoryPolicy for Model {
 
 impl Backend for Model {
     type Session = Session;
+
+    #[cfg(target_os = "linux")]
+    const GREEDY_PREFILL: bool = true;
 
     #[cfg(target_os = "linux")]
     const LIMITS: Limits = Limits {

@@ -421,6 +421,7 @@ pub(crate) async fn generate<B: Backend>(
             let mut outcome = batcher
                 .step(model, &mut active.session, anchor, job.head, allow_spec)
                 .await?;
+            active.record_write();
             metrics.gpu_seconds += outcome.forward.gpu_seconds;
             if let Some(draft_tok) = outcome.accepted_draft {
                 metrics.drafted += 1;
@@ -460,6 +461,7 @@ pub(crate) async fn generate<B: Backend>(
             metrics.plain_steps += 1;
             (1, false)
         };
+        active.record_write();
         if let Some(plan) = &mut adaptive {
             plan.observe(
                 metrics.drafted - before,
