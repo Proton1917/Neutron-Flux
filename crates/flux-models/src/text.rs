@@ -280,7 +280,7 @@ impl Template {
 impl Tokenizer {
     pub fn reasoning_efforts(&self) -> &'static [&'static str] {
         match self {
-            Self::Qwen4(_) => &["none", "low", "high", "xhigh"],
+            Self::Qwen4(_) => Architecture::Qwen4Moe.reasoning_efforts(),
             Self::Template(_) => &[],
         }
     }
@@ -444,4 +444,23 @@ impl Decoder<'_> {
             }
         }
     }
+}
+
+#[test]
+fn chat_string_boundaries() -> Result<()> {
+    let source =
+        r#"{% set s = message|trim %}{{ s.startswith('<tag>') and s.endswith('</tag>') }}"#;
+    let env = chat_environment(source.to_owned())?;
+    let chat = env.get_template("chat")?;
+    for (message, expected) in [
+        ("  <tag>中文</tag> ", "True"),
+        ("<tag>text", "False"),
+        ("text</tag>", "False"),
+    ] {
+        assert_eq!(chat.render(context!(message => message))?, expected);
+    }
+    let unknown = chat_environment("{{ 'text'.unsupported() }}".into())?;
+    let err = unknown.get_template("chat")?.render(()).unwrap_err();
+    assert_eq!(err.kind(), minijinja::ErrorKind::UnknownMethod);
+    Ok(())
 }

@@ -1443,6 +1443,7 @@ dependencies = [
  "flux-models",
  "flux-runtime",
  "flux-server",
+ "libc",
  "serde_json",
  "tokio",
  "tokio-util",

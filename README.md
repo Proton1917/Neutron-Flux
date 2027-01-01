@@ -64,7 +64,9 @@ Omit `--prompt` for an interactive session. Use `/clear` to start a fresh conver
 nflux serve --model "$MODEL" --port 8080
 ```
 
-The server listens on loopback. Discover its model ID with the SDK, then stream a response.
+The server listens on loopback. Add `--on-demand` to load weights on the first inference request and release them along with the KV cache when the last job finishes. Health checks and model discovery keep the weights unloaded. [macOS socket activation](docs/API.md#按需加载) can also start the server on the first connection.
+
+Discover the model ID with the SDK, then stream a response.
 
 ```python
 from openai import OpenAI

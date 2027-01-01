@@ -93,27 +93,122 @@ impl Memory {
         self.available.saturating_sub(self.compressed + (1 << 30))
     }
 
-    pub(crate) fn weight_budget(required: usize, reserve: usize) -> Result<usize> {
-        // 连续卸载、加载大模型时，Metal 可能仍在归还上一实例固定的文件页。
-        let mut memory = Self::read()?;
+    pub(crate) fn mapped_headroom(&self, allocated: usize, wired_before: usize) -> usize {
+        // Metal 在两次提交之间可以归还映射页。系统原有的固定页不属于本模型。
+        let wired = self.wired.saturating_sub(wired_before);
+        self.headroom()
+            .saturating_sub(allocated.saturating_sub(wired))
+    }
+
+    pub(crate) fn weight_budget(minimum: usize, reserve: usize) -> Result<(usize, usize)> {
+        Self::read()?.wait_for_weights(minimum, reserve, || {
+            std::thread::sleep(Duration::from_millis(100));
+            Self::read()
+        })
+    }
+
+    fn wait_for_weights(
+        mut self,
+        minimum: usize,
+        reserve: usize,
+        mut poll: impl FnMut() -> Result<Self>,
+    ) -> Result<(usize, usize)> {
         let budget = |memory: &Self| {
             (memory.available * 3 / 5).min(memory.headroom().saturating_sub(reserve))
         };
         let mut stable = 0;
         for _ in 0..20 {
-            if memory.pressure != 1 || budget(&memory) >= required || stable == 6 {
+            if self.pressure != 1 || budget(&self) >= minimum || stable == 6 {
                 break;
             }
-            std::thread::sleep(Duration::from_millis(100));
-            let next = Self::read()?;
-            if memory.wired.saturating_sub(next.wired) >= 32 << 20 {
+            let next = poll()?;
+            // macOS 会缓存 host_statistics64 的读数。相同快照不能证明 Metal 已停止归还固定页。
+            if self.wired.saturating_sub(next.wired) >= 32 << 20 {
                 stable = 0;
-            } else {
+            } else if (
+                self.wired,
+                self.available,
+                self.compressed,
+                self.file_backed,
+            ) != (
+                next.wired,
+                next.available,
+                next.compressed,
+                next.file_backed,
+            ) {
                 stable += 1;
             }
-            memory = next;
+            self = next;
         }
-        ensure!(memory.pressure == 1, "系统内存压力较高，已暂停加载模型");
-        Ok(budget(&memory))
+        ensure!(self.pressure == 1, "系统内存压力较高，已暂停加载模型");
+        Ok((budget(&self), self.wired))
     }
+}
+
+#[test]
+fn idle_mappings_do_not_inflate_the_next_batch_budget() {
+    const GIB: usize = 1 << 30;
+    let mut memory = Memory {
+        pressure: 1,
+        available: 10 * GIB,
+        compressed: 4 * GIB,
+        file_backed: 0,
+        wired: 22 * GIB,
+        swap: 0,
+        footprint: 0,
+        peak_footprint: 0,
+    };
+    let prior = 4 * GIB;
+    let allocated = 18 * GIB;
+    assert_eq!(memory.mapped_headroom(allocated, prior), 5 * GIB);
+    // Metal 暂时归还 6 GiB，下一次提交仍需要全部模型页。
+    memory.wired -= 6 * GIB;
+    memory.available += 6 * GIB;
+    assert_eq!(memory.mapped_headroom(allocated, prior), 5 * GIB);
+    memory.compressed += 6 * GIB;
+    assert_eq!(memory.mapped_headroom(allocated, prior), 0);
+}
+
+#[test]
+fn cached_vm_samples_do_not_end_reload_early() -> Result<()> {
+    const GIB: usize = 1 << 30;
+    let busy = Memory {
+        pressure: 1,
+        available: 19 * GIB,
+        compressed: 10 * GIB,
+        file_backed: 12 * GIB,
+        wired: 19 * GIB,
+        swap: 0,
+        footprint: 0,
+        peak_footprint: 0,
+    };
+    let free = Memory {
+        available: 32 * GIB,
+        wired: 6 * GIB,
+        ..busy
+    };
+    let mut polls = 0;
+    let (budget, wired) = busy.wait_for_weights(2 * GIB, 8 * GIB, || {
+        polls += 1;
+        Ok(if polls <= 7 { busy } else { free })
+    })?;
+    assert_eq!(polls, 8);
+    assert_eq!(wired, free.wired);
+    assert!(budget >= 2 * GIB);
+
+    let mut polls = 0;
+    let (budget, _) = busy.wait_for_weights(2 * GIB, 8 * GIB, || {
+        polls += 1;
+        Ok(busy)
+    })?;
+    assert_eq!(polls, 20);
+    assert_eq!(budget, 0);
+    assert!(
+        busy.wait_for_weights(2 * GIB, 8 * GIB, || Ok(Memory {
+            pressure: 2,
+            ..free
+        }))
+        .is_err()
+    );
+    Ok(())
 }

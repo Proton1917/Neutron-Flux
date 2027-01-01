@@ -2,7 +2,10 @@ use anyhow::Result;
 use flux_models::qwen4::{EXPERT_WIDTH, EXPERTS, HIDDEN, TOP_K};
 use rayon::prelude::*;
 use safetensors::Dtype;
-use std::rc::Rc;
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use super::weights::{HostTensor, Mapped};
 use crate::dense::Matrix;
@@ -23,9 +26,18 @@ pub(super) fn routed_bytes(mlx: bool) -> usize {
     EXPERTS * 3 * (MATRIX_ELEMENTS / 2 + metadata)
 }
 
+#[derive(Clone, Copy, Default)]
+struct Slot {
+    layer: u64,
+    expert: usize,
+    last_used: u64,
+}
+
 pub(super) struct Staging {
     arena: Buffer,
     pool: rayon::ThreadPool,
+    slots: RefCell<[Slot; EXPERTS]>,
+    clock: Cell<u64>,
 }
 
 impl Staging {
@@ -41,23 +53,70 @@ impl Staging {
         Ok(Self {
             arena: gpu.alloc(routed_bytes(mlx))?,
             pool,
+            slots: RefCell::new([Slot::default(); EXPERTS]),
+            clock: Cell::new(0),
         })
     }
 
-    fn gather(&self, host: &[HostTensor], routes: &[u32], mlx: bool) {
-        let mut bits = [0u64; EXPERTS / 64];
+    fn gather(&self, table: &Buffer, host: &[HostTensor], routes: &[u32], mlx: bool) {
+        // 地址表在该模型内每层独有，移动专家权重时也保持不变。
+        let layer = table.resource_id();
+        let now = self.clock.get() + 1;
+        self.clock.set(now);
+        let mut slots = self.slots.borrow_mut();
+        let mut needed = [false; EXPERTS];
         for &index in routes {
-            bits[index as usize / 64] |= 1 << (index % 64);
+            needed[index as usize] = true;
+        }
+        // 先保护所有命中，再换出最久未使用的槽。单批至多有 EXPERTS 个不同的专家。
+        for slot in slots.iter_mut() {
+            if slot.last_used > 0 && slot.layer == layer && needed[slot.expert] {
+                slot.last_used = now;
+                needed[slot.expert] = false;
+            }
+        }
+        let mut copies = [None; EXPERTS];
+        for (expert, missing) in needed.into_iter().enumerate() {
+            if missing {
+                let (i, slot) = slots
+                    .iter_mut()
+                    .enumerate()
+                    .min_by_key(|(_, s)| s.last_used)
+                    .unwrap();
+                debug_assert!(slot.last_used < now);
+                *slot = Slot {
+                    layer,
+                    expert,
+                    last_used: now,
+                };
+                copies[i] = Some(expert);
+            }
+        }
+        // 每个专家的三个投影各有三个字段。表尾的共享专家保持原来的常驻地址。
+        let mut addresses = [[0u64; 9]; EXPERTS];
+        let base = self.arena.gpu_address();
+        let expert_bytes = self.arena.len() / EXPERTS;
+        let count = if mlx { EXPERTS } else { 1 };
+        for (i, slot) in slots.iter().enumerate().filter(|(_, s)| s.last_used == now) {
+            let mut address = base + (i * expert_bytes) as u64;
+            for (dst, source) in addresses[slot.expert].iter_mut().zip(host) {
+                *dst = address;
+                address += (source.data().len() / count) as u64;
+            }
+            debug_assert_eq!(address, base + ((i + 1) * expert_bytes) as u64);
+        }
+        table.write(&addresses);
+        if copies.iter().all(Option::is_none) {
+            return;
         }
         let pool = &self.pool;
-        let expert_bytes = self.arena.len() / EXPERTS;
         // 路由命令已完成。各线程只接收各自专家的独立字节区间，Metal 句柄留在调度线程。
         unsafe {
             self.arena.fill(|bytes| {
                 let selected: Vec<_> = bytes
                     .chunks_exact_mut(expert_bytes)
                     .enumerate()
-                    .filter(|(id, _)| bits[*id / 64] & (1 << (*id % 64)) != 0)
+                    .filter_map(|(i, output)| copies[i].map(|id| (id, output)))
                     .collect();
                 pool.install(|| {
                     selected.into_par_iter().for_each(|(id, output)| {
@@ -160,12 +219,12 @@ impl Moe {
         let mut address =
             |name: String, dtype, shape: &[usize], routed: bool| -> Result<(u64, usize)> {
                 let count = if routed && mlx { EXPERTS } else { 1 };
-                if let Some(arena) = staging.filter(|_| routed) {
+                if routed && staging.is_some() {
                     let source = weights.host(&name, dtype, shape)?;
-                    let ptr = arena.arena.gpu_address() + offset as u64;
                     offset += source.data().len() / count;
                     host.push(source);
-                    return Ok((ptr, arena.arena.len() / EXPERTS));
+                    // 暂存槽位由当轮路由决定，gather 完成后才有有效的设备地址。
+                    return Ok((0, 0));
                 }
                 let tensor = weights.get(&name, dtype, shape)?;
                 let ptr = tensor.gpu_address();
@@ -265,28 +324,19 @@ impl Moe {
     pub(super) fn place(&mut self, gpu: &Gpu, staging: Option<&Rc<Staging>>) -> Result<()> {
         // 仅在整个批次完成后更改地址。共享专家始终保留原地址和最后一项表记录。
         debug_assert!(self.mlx && !self.mtp && self.host.len() == 9);
-        let mut table = vec![[[0u64; 3]; 3]; EXPERTS];
+        let mut table = [[0u64; 9]; EXPERTS];
         let mut mapped = Vec::new();
-        let mut offset = 0;
-        for (field, source) in self.host.iter().enumerate() {
-            let size = source.data().len() / EXPERTS;
-            let (base, stride) = if let Some(staging) = staging {
-                (
-                    staging.arena.gpu_address() + offset as u64,
-                    staging.arena.len() / EXPERTS,
-                )
-            } else {
+        if staging.is_none() {
+            for (field, source) in self.host.iter().enumerate() {
+                let stride = source.data().len() / EXPERTS;
                 let buffer = source.bind(gpu)?;
                 let base = buffer.gpu_address();
+                for (id, entry) in table.iter_mut().enumerate() {
+                    entry[field] = base + (id * stride) as u64;
+                }
                 mapped.push(buffer);
-                (base, size)
-            };
-            for (id, entry) in table.iter_mut().enumerate() {
-                entry[field / 3][field % 3] = base + (id * stride) as u64;
             }
-            offset += size;
         }
-        debug_assert_eq!(offset * EXPERTS, routed_bytes(true));
         self.experts.write(&table);
         self.routed = mapped;
         self.staging = staging.cloned();
@@ -355,6 +405,7 @@ impl Moe {
         if let Some(staging) = &self.staging {
             gpu_time += enc.synchronize()?;
             staging.gather(
+                &self.experts,
                 &self.host,
                 &scratch.route_indices.read::<u32>(rows * TOP_K),
                 self.mlx,
@@ -423,4 +474,66 @@ impl Moe {
         );
         Ok(gpu_time)
     }
+}
+
+#[test]
+#[ignore = "需要 NEUTRON_FLUX_MODEL 指定真实的 MLX MoE 权重"]
+fn staged_experts_match_resident_after_slot_reuse() -> Result<()> {
+    use super::{Checkpoint, Embedding, TEXT};
+    use half::bf16;
+    use std::{env, path::PathBuf};
+
+    let root = PathBuf::from(env::var("NEUTRON_FLUX_MODEL")?);
+    let model = Checkpoint::open(&root)?;
+    let gpu = Gpu::new()?;
+    let mapped = Mapped::new(&gpu, &model, false, 2);
+    let staging = Rc::new(Staging::new(&gpu, true)?);
+    let mut layer = Moe::load(&gpu, &mapped, &format!("{TEXT}.layers.0.mlp"), false, None)?;
+    let other = Moe::load(&gpu, &mapped, &format!("{TEXT}.layers.1.mlp"), false, None)?;
+    let tokens = [101, 331, 508];
+    let n = tokens.len();
+    let raw = gpu.alloc(n * HIDDEN * 2)?;
+    Embedding::open(&model)?.gather(&tokens, &raw);
+    let input = gpu.alloc(n * HIDDEN * 4)?;
+    input.write(
+        &raw.read::<bf16>(n * HIDDEN)
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect::<Vec<_>>(),
+    );
+    let out = gpu.alloc(input.len())?;
+    let scratch = MoeScratch::new(&gpu, n)?;
+    let run = |layer: &Moe| -> Result<_> {
+        let mut enc = gpu.encoder()?;
+        layer.encode(&mut enc, &scratch, &input, &out, n)?;
+        enc.finish()?;
+        Ok((
+            scratch.route_indices.read::<u32>(n * TOP_K),
+            out.read::<f32>(n * HIDDEN),
+        ))
+    };
+    let expected = run(&layer)?;
+    layer.place(&gpu, Some(&staging))?;
+    assert_eq!(run(&layer)?, expected);
+    assert_eq!(run(&layer)?, expected);
+    // 只刷新一个专家，再让另一层填满其余槽位。下一批必须同时处理命中和重新换入。
+    staging.gather(&layer.experts, &layer.host, &expected.0[..1], true);
+    staging.gather(
+        &other.experts,
+        &other.host,
+        &(1..EXPERTS as u32).collect::<Vec<_>>(),
+        true,
+    );
+    let retained: Vec<_> = staging
+        .slots
+        .borrow()
+        .iter()
+        .filter(|s| s.layer == layer.experts.resource_id())
+        .map(|s| s.expert as u32)
+        .collect();
+    assert_eq!(retained, expected.0[..1]);
+    assert_eq!(run(&layer)?, expected);
+    layer.place(&gpu, None)?;
+    assert_eq!(run(&layer)?, expected);
+    Ok(())
 }

@@ -135,10 +135,14 @@ python -B validation/cuda_dispatch.py --experiment nvfp4-mtp --model "$MODEL" --
 
 ## Qwen4 文本前向参考计算
 
-在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
+在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令核对 MTP 词表分页、GPU Top-K 和历史匹配后的部分提交。第三条命令检查不同层覆盖同一专家暂存槽位后，路由和输出是否仍与常驻专家一致。第四条使用 1 至 8 行真实词嵌入，逐项比对 Gated DeltaNet 和全注意力合并前后的四个输入投影。第五条检查 GPU Top-K 对跨块并列值、屏蔽项和尾块的处理。最后一条只有在使用外置草稿时才需要，它会逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
 
 ```sh
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test verify -- --ignored
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib qwen4::mtp::tests -- --include-ignored --test-threads=1
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib staged_experts_match_resident_after_slot_reuse -- --ignored
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib joint_inputs_match_separate_projections -- --ignored
+cargo test --release --locked -p flux-metal --lib top_k_breaks_ties_across_tiles_and_masks_tail -- --ignored
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib dflash_full_commit_matches_single_step_cache -- --ignored
 ```
 
@@ -205,6 +209,8 @@ python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS" --p
 ```
 
 普通模式检查三处独立检索、两路并发共享、函数工具、断流后恢复、跨段联合提取和 `previous_response_id` 续答。Pro 模式要求两条探索路线和一次汇总的总输入量达到三份文档的规模，且至少复用一份文档的 token。实际共享量来自响应的 Usage 字段。
+
+对使用 `nflux serve --on-demand` 启动的独立服务，运行 `python -B validation/openai_sdk.py --on-demand --cases chat vision responses-tool cancel pro`。文字与图片续聊应返回正确内容，独立请求之间的 `cached_tokens` 应为零。并发请求仍可共享前缀。常驻服务省略 `--on-demand`，检查前缀复用。
 
 ## 图文输入
 

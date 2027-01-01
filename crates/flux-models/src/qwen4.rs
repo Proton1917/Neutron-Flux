@@ -29,6 +29,21 @@ struct Index {
     weight_map: HashMap<String, String>,
 }
 
+impl Index {
+    fn open(root: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(
+            root.join("model.safetensors.index.json"),
+        )?)?)
+    }
+}
+
+pub(crate) fn has_vision_weights(root: &Path) -> Result<bool> {
+    Ok(Index::open(root)?
+        .weight_map
+        .keys()
+        .any(|name| component(name) == Component::Vision))
+}
+
 #[derive(Deserialize)]
 struct IndexInfo {
     total_shards: Option<usize>,
@@ -197,8 +212,7 @@ impl Model {
     pub fn open(root: &Path) -> Result<Self> {
         let (eos, mlx) =
             check_config(root).with_context(|| format!("检查 {} 的模型配置", root.display()))?;
-        let index: Index =
-            serde_json::from_slice(&fs::read(root.join("model.safetensors.index.json"))?)?;
+        let index = Index::open(root)?;
         let files: BTreeSet<_> = index.weight_map.values().collect();
         ensure!(
             index

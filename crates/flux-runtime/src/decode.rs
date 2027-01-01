@@ -405,8 +405,12 @@ pub(crate) async fn generate<B: Backend>(
             tokio::task::yield_now().await;
         }
         job.check()?;
-        if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
-            active.relieve_pressure(model, job).await?;
+        if B::MANAGES_RESIDENCY {
+            if model.borrow().under_pressure()? {
+                active.relieve_pressure(model, job).await?;
+            } else {
+                active.balance_decode(model)?;
+            }
         }
         if job.request.clamp_max_tokens {
             let page_tokens = model.borrow().page_tokens();

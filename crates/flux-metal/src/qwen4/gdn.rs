@@ -66,14 +66,17 @@ impl Gdn {
         let n = batch.rows;
         let state = session.recurrent.range(layer * STATE_BYTES, STATE_BYTES);
         let history = session.conv.range(layer * HISTORY_BYTES, HISTORY_BYTES);
-        work.project(
+        work.project_inputs(
             enc,
-            &work.mixed,
             n,
-            &[(&self.qkv, &work.qkv), (&self.z, &work.z)],
+            [
+                (&self.qkv, &work.qkv),
+                (&self.z, &work.z),
+                (&self.a, &work.k),
+                (&self.b, &work.v),
+            ],
+            true,
         );
-        self.a.encode(enc, &work.mixed, &work.k, n);
-        self.b.encode(enc, &work.mixed, &work.v, n);
         let mut seconds = enc.mark("gdn_input", 0.)?;
         let offset = layer * Verification::STRIDE;
         let prior = session.deferred.as_ref().unwrap_or(&work.verify);

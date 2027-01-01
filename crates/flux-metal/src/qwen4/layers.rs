@@ -8,6 +8,110 @@ use crate::dense::Matrix;
 use crate::device::{Buffer, Encoder};
 
 impl Work {
+    fn prepare_projection(
+        &self,
+        enc: &Encoder<'_>,
+        input: &Buffer,
+        rows: usize,
+        inputs: usize,
+    ) -> Buffer {
+        // 分支混合已结束，可以复用门值缓冲区暂存重排后的输入和分组和。
+        let values = rows * inputs;
+        debug_assert!(inputs.is_multiple_of(2048) && self.gates.len() >= (values + values / 8) * 4);
+        let sums = self.gates.slice(values * 4);
+        enc.dispatch(
+            "affine4_prepare",
+            &[input, &self.gates, &sums],
+            &[],
+            [values / (8 * 256), 1, 1],
+            256,
+        );
+        sums
+    }
+
+    // GDN 的末两项是窄投影。完整注意力的四项都使用宽投影。
+    pub(super) fn project_inputs(
+        &self,
+        enc: &Encoder<'_>,
+        rows: usize,
+        projections: [(&Matrix, &Buffer); 4],
+        gates: bool,
+    ) {
+        let [(m0, y0), (m1, y1), (m2, y2), (m3, y3)] = projections;
+        if (1..=8).contains(&rows)
+            && let [Some(a0), Some(a1), Some(a2), Some(a3)] =
+                projections.map(|(m, _)| m.affine4_64())
+        {
+            let kernels = if gates {
+                [
+                    "gdn_inputs_one",
+                    "gdn_inputs_two",
+                    "gdn_inputs_three",
+                    "gdn_inputs_four",
+                ]
+            } else {
+                [
+                    "attn_inputs_one",
+                    "attn_inputs_two",
+                    "attn_inputs_three",
+                    "attn_inputs_four",
+                ]
+            };
+            let batch = match rows {
+                1 | 2 => rows,
+                3 | 5 | 6 => 3,
+                _ => 4,
+            };
+            let columns = if rows == 1 { 8 } else { 16 };
+            let widths = projections.map(|(m, _)| m.outputs);
+            let groups = if gates {
+                (widths[0] + widths[1]) / columns + (widths[2] + widths[3]) / 2
+            } else {
+                widths.iter().sum::<usize>() / columns
+            };
+            debug_assert!(
+                projections
+                    .iter()
+                    .all(|(m, _)| m.inputs == HIDDEN && m.outputs.is_multiple_of(columns))
+            );
+            let sums = (rows >= 3).then(|| self.prepare_projection(enc, &self.mixed, rows, HIDDEN));
+            let [n0, n1, n2, n3] = widths.map(|n| n as u32);
+            enc.dispatch(
+                kernels[batch - 1],
+                &[
+                    &m0.weight,
+                    &a0.scale,
+                    &a0.bias,
+                    y0,
+                    &m1.weight,
+                    &a1.scale,
+                    &a1.bias,
+                    y1,
+                    &m2.weight,
+                    &a2.scale,
+                    &a2.bias,
+                    y2,
+                    &m3.weight,
+                    &a3.scale,
+                    &a3.bias,
+                    y3,
+                    &self.mixed,
+                    &self.gates,
+                    sums.as_ref().unwrap_or(&self.gates),
+                ],
+                &[rows as u32, HIDDEN as u32, n0, n1, n2, n3],
+                [groups, rows.div_ceil(batch), 1],
+                128,
+            );
+        } else if gates {
+            self.project(enc, &self.mixed, rows, &projections[..2]);
+            m2.encode(enc, &self.mixed, y2, rows);
+            m3.encode(enc, &self.mixed, y3, rows);
+        } else {
+            self.project(enc, &self.mixed, rows, &projections);
+        }
+    }
+
     pub(super) fn project(
         &self,
         enc: &Encoder<'_>,
@@ -17,19 +121,7 @@ impl Work {
     ) {
         let inputs = projections[0].0.inputs;
         if (3..=8).contains(&rows) && projections.iter().all(|(m, _)| m.affine4_64().is_some()) {
-            // 分支混合已结束，可以复用门值缓冲区暂存重排后的输入和分组和。
-            let values = rows * inputs;
-            debug_assert!(
-                inputs.is_multiple_of(2048) && self.gates.len() >= (values + values / 8) * 4
-            );
-            let sums = self.gates.slice(values * 4);
-            enc.dispatch(
-                "affine4_prepare",
-                &[input, &self.gates, &sums],
-                &[],
-                [values / (8 * 256), 1, 1],
-                256,
-            );
+            let sums = self.prepare_projection(enc, input, rows, inputs);
             let (kernel, batch, columns) = match rows {
                 3 | 5 | 6 => ("affine4_prepared_three", 3, 4),
                 _ => ("affine4_prepared_four", 4, 2),
@@ -418,7 +510,11 @@ impl FullAttention {
             (&self.v, &work.v),
             (&self.index, &work.index),
         ];
-        work.project(enc, &work.mixed, n, &projections[usize::from(cache_only)..]);
+        if cache_only {
+            work.project(enc, &work.mixed, n, &projections[1..]);
+        } else {
+            work.project_inputs(enc, n, projections, false);
+        }
         state.encode(
             enc,
             &work.attention,
@@ -438,4 +534,88 @@ impl FullAttention {
             work.project(enc, &work.core, n, &[(&self.out, &work.block)]);
         }
     }
+}
+
+#[test]
+#[ignore = "需要 NEUTRON_FLUX_MODEL 指定 MLX 4bit 检查点"]
+fn joint_inputs_match_separate_projections() -> Result<()> {
+    use super::{Checkpoint, Embedding, TEXT};
+    use crate::device::Gpu;
+    use half::bf16;
+    use std::{env, path::PathBuf};
+
+    let model = Checkpoint::open(&PathBuf::from(env::var("NEUTRON_FLUX_MODEL")?))?;
+    let gpu = Gpu::new()?;
+    let mapped = Mapped::new(&gpu, &model, false, 0);
+    let work = Work::new(&gpu, 8, 512, 1, false)?;
+    Embedding::open(&model)?.gather(&[101, 331, 508, 1025, 1955, 318, 50, 765], &work.embeddings);
+    work.mixed.write(
+        &work
+            .embeddings
+            .read::<bf16>(8 * HIDDEN)
+            .into_iter()
+            .map(bf16::to_f32)
+            .collect::<Vec<_>>(),
+    );
+    for (layer, fields, gates) in [
+        (
+            "0.linear_attn",
+            [
+                ("in_proj_qkv", WIDTH),
+                ("in_proj_z", 4096),
+                ("in_proj_a", 32),
+                ("in_proj_b", 32),
+            ],
+            true,
+        ),
+        (
+            "3.self_attn",
+            [
+                ("q_proj", 8192),
+                ("k_proj", 512),
+                ("v_proj", 512),
+                ("indexer.index_qk_proj", 640),
+            ],
+            false,
+        ),
+    ] {
+        let [m0, m1, m2, m3] = fields.map(|(name, width)| {
+            mapped.matrix(&format!("{TEXT}.layers.{layer}.{name}"), width, HIDDEN)
+        });
+        let matrices = [m0?, m1?, m2?, m3?];
+        assert!(matrices.iter().all(|m| m.affine4_64().is_some()));
+        let outputs = if gates {
+            [&work.qkv, &work.z, &work.k, &work.v]
+        } else {
+            [&work.qkv, &work.k, &work.v, &work.index]
+        };
+        let projections = std::array::from_fn(|i| (&matrices[i], outputs[i]));
+        for rows in 1..=8 {
+            let enc = gpu.encoder()?;
+            if gates {
+                work.project(&enc, &work.mixed, rows, &projections[..2]);
+                for (m, y) in &projections[2..] {
+                    m.encode(&enc, &work.mixed, y, rows);
+                }
+            } else {
+                work.project(&enc, &work.mixed, rows, &projections);
+            }
+            enc.finish()?;
+            let reference = projections.map(|(m, y)| {
+                let values = y.read::<f32>(rows * m.outputs);
+                y.write(&vec![f32::NAN; values.len()]);
+                values
+            });
+            let enc = gpu.encoder()?;
+            work.project_inputs(&enc, rows, projections, gates);
+            enc.finish()?;
+            for ((_, y), values) in projections.iter().zip(reference) {
+                assert!(
+                    y.read::<f32>(values.len()) == values,
+                    "{layer} 的 {rows} 行投影不同"
+                );
+            }
+        }
+    }
+    Ok(())
 }

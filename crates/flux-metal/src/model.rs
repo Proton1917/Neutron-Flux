@@ -114,6 +114,16 @@ impl Model {
         }
     }
 
+    pub fn kv_headroom(&self, allocated: usize) -> Result<usize> {
+        let memory = Memory::read()?;
+        ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
+        let wired_before = match self {
+            Self::Qwen4(model) => model.wired_before,
+            Self::Llama(_) | Self::Standard(_) => 0,
+        };
+        Ok(memory.mapped_headroom(allocated, wired_before))
+    }
+
     pub fn balance_memory(
         &mut self,
         headroom: usize,

@@ -131,6 +131,9 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
         output: Output,
     ) -> Result<Forward> {
         assert!(!self.pressure);
+        if M && session.is_empty() {
+            assert!(self.balances > 0, "missing initial weight placement");
+        }
         assert!(session.len() < end);
         assert_eq!(session.0, tokens[..session.len()]);
         session.0.extend_from_slice(&tokens[session.len()..end]);
@@ -145,7 +148,7 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
     }
     fn forward(&mut self, session: &mut State, tokens: &[u32], _: Output) -> Result<Forward> {
         if M {
-            assert!(self.balances > 0);
+            assert!(self.balances >= 2, "missing post-prefill adjustment");
         }
         session.0.extend_from_slice(tokens);
         Ok(predict(tokens))

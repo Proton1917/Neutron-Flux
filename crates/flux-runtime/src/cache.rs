@@ -72,6 +72,7 @@ pub(crate) struct PrefixCache<B: Backend> {
     context_pages: usize,
     limit: usize,
     reserved: Cell<usize>,
+    last_balance: Cell<Instant>,
     released: Notify,
 }
 
@@ -102,6 +103,22 @@ impl<B: Backend> Active<'_, B> {
     }
     pub(crate) async fn relieve_pressure(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
         self.owner.relieve_pressure(model, job).await
+    }
+
+    pub(crate) fn balance_decode(&self, model: &RefCell<B>) -> Result<()> {
+        // 多条解码任务共用一次调整。预填充持锁期间，尚未分配的提示页也需要预算。
+        let cache = self.owner;
+        if cache.last_balance.get().elapsed() < Duration::from_millis(100)
+            || cache.snapshots.try_lock().is_err()
+        {
+            return Ok(());
+        }
+        let available = cache.available(model)?;
+        model
+            .borrow_mut()
+            .balance_memory(available, cache.reserved.get(), true)?;
+        cache.last_balance.set(Instant::now());
+        Ok(())
     }
 
     pub(crate) async fn ensure_page_headroom(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
@@ -143,6 +160,7 @@ impl<B: Backend> PrefixCache<B> {
                 .recommended_bytes()
                 .saturating_sub(options.ple_cache_bytes),
             reserved: Cell::new(0),
+            last_balance: Cell::new(Instant::now()),
             released: Notify::new(),
         }
     }
@@ -424,8 +442,8 @@ impl<B: Backend> PrefixCache<B> {
             while !cache.is_empty() && available < remaining && cache.evict_lru(None) {
                 available = self.available(model)?;
             }
-            if B::MANAGES_RESIDENCY && offset > cached {
-                // 第一批真正提交后再评估常驻权重。路由表只在批次间切换。
+            if B::MANAGES_RESIDENCY && (offset > cached || (offset == 0 && !has_pending_images)) {
+                // 首次文本提交前已经知道实际的提示及输出预算。图像请求先让编码器释放临时缓冲。
                 model.borrow_mut().balance_memory(
                     available,
                     remaining,
@@ -525,6 +543,9 @@ impl<B: Backend> PrefixCache<B> {
         let future_decode_pages =
             total_pages.saturating_sub(tokens.len().div_ceil(self.page_tokens));
         active.shrink_reservation(future_decode_pages * self.page_bytes);
+        if B::MANAGES_RESIDENCY {
+            self.last_balance.set(Instant::now());
+        }
         metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
         metrics.prefill_gpu_seconds = metrics.gpu_seconds;
         Ok(active)

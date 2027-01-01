@@ -73,17 +73,17 @@ def execute(name, arguments):
     return str(math.isqrt(params["number"]))
 
 
-def chat_multiturn(client, model):
+def chat_multiturn(client, model, on_demand):
     messages = [{"role": "user", "content": "请只回答阿拉伯数字。13 乘 17 等于几？"}]
     reply, first = chat(client, model, messages)
     assert "221" in reply["content"]
     messages.extend([reply, {"role": "user", "content": "再加 9，仍只回答数字。"}])
     second, usage = chat(client, model, messages)
     assert "230" in second["content"]
-    assert usage.prompt_tokens_details.cached_tokens == first.prompt_tokens
+    assert usage.prompt_tokens_details.cached_tokens == (0 if on_demand else first.prompt_tokens)
 
 
-def vision(client, model):
+def vision(client, model, on_demand):
     # 两张 README 插图使用相同画布，检查缓存能否区分图像占位符完全相同的请求。
     assets = Path(__file__).resolve().parents[1] / "docs" / "assets"
 
@@ -116,7 +116,7 @@ def vision(client, model):
         ]}],
     )
     assert "258551" in followup.output_text.replace(",", "")
-    assert followup.usage.input_tokens_details.cached_tokens == second_usage.prompt_tokens
+    assert followup.usage.input_tokens_details.cached_tokens == (0 if on_demand else second_usage.prompt_tokens)
     result = client.responses.create(
         model=model, temperature=0, max_output_tokens=64, previous_response_id=followup.id,
         input=[{"role": "user", "content": [
@@ -127,7 +127,10 @@ def vision(client, model):
     # overdefense: allow 记录追加图片后的实际回答与前缀缓存命中量
     print("New image", result.output_text, result.usage, flush=True)
     assert "neutron flux" in result.output_text.lower()
-    assert result.usage.input_tokens_details.cached_tokens >= followup.usage.input_tokens
+    if on_demand:
+        assert result.usage.input_tokens_details.cached_tokens == 0
+    else:
+        assert result.usage.input_tokens_details.cached_tokens >= followup.usage.input_tokens
 
 
 def chat_tool(client, model, extra):
@@ -201,6 +204,7 @@ def cancel(client, model):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--on-demand", action="store_true", help="检查按需加载服务在独立请求之间释放 KV 缓存")
     parser.add_argument("--cases", nargs="+", choices=("chat", "vision", "chat-tool", "responses-tool", "cancel", "pro", "pro-chat-tool", "pro-responses-tool"),
                         default=["chat", "chat-tool", "responses-tool", "cancel", "pro", "pro-chat-tool", "pro-responses-tool"])
     args = parser.parse_args()
@@ -217,9 +221,9 @@ def main():
             # overdefense: allow 标明当前 SDK 请求所属的验证场景
             print(case, flush=True)
             if case == "chat":
-                chat_multiturn(client, model)
+                chat_multiturn(client, model, args.on_demand)
             elif case == "vision":
-                vision(client, model)
+                vision(client, model, args.on_demand)
             elif case.endswith("chat-tool"):
                 chat_tool(client, model, pro if case.startswith("pro") else {})
             elif case.endswith("responses-tool"):
