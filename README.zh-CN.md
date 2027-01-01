@@ -67,7 +67,9 @@ nflux run --model "$MODEL" --prompt '1+1 等于几？只回答数字。' --stats
 nflux serve --model "$MODEL" --port 8080
 ```
 
-服务监听本机回环地址。在另一个终端用 OpenAI SDK 读取服务公布的模型 ID，再发起流式请求。
+服务监听本机回环地址。加上 `--on-demand` 后，首次推理才加载权重，最后一个任务结束后释放权重和 KV 缓存。健康检查与模型查询不会加载权重。macOS 还可以[在首次连接时启动服务](docs/API.md#按需加载)。
+
+在另一个终端用 OpenAI SDK 读取服务公布的模型 ID，再发起流式请求。
 
 ```python
 from openai import OpenAI

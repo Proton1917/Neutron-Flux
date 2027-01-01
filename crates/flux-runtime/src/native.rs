@@ -85,12 +85,7 @@ impl MemoryPolicy for Model {
 
     #[cfg(target_os = "macos")]
     fn kv_headroom(&self, allocated: usize) -> Result<usize> {
-        let memory = Memory::read()?;
-        anyhow::ensure!(memory.pressure == 1, "系统内存压力较高，无法分配新缓存页");
-        // Metal may release mapped pages while idle. Budget for their return.
-        Ok(memory
-            .headroom()
-            .saturating_sub(allocated.saturating_sub(memory.wired)))
+        Model::kv_headroom(self, allocated)
     }
 
     #[cfg(target_os = "macos")]

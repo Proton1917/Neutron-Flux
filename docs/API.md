@@ -38,6 +38,18 @@ Chat 函数定义放在 `tools[].function`，结果作为含 `tool_call_id` 的 
 
 完整的两套 SDK 示例见 [validation/openai_sdk.py](../validation/openai_sdk.py)。启动服务后运行 `python -B validation/openai_sdk.py`，需要安装 OpenAI Python SDK 和 HTTPX。
 
+## 按需加载
+
+默认情况下，`nflux serve` 在启动时加载模型，并在请求之间保留前缀缓存。需要为其他程序腾出内存时，可以运行以下命令。
+
+```sh
+nflux serve --model "$MODEL" --on-demand
+```
+
+`/healthz` 与 `/v1/models` 使用启动时读取的模型元数据。首次推理会加载分词器和权重，并发任务共享同一份模型。最后一个推理任务结束或取消后，引擎释放模型、图像特征和 KV 缓存。下一次独立请求需要重新加载模型并处理提示。Responses 的历史记录由 HTTP 服务单独保管，进程存活期间仍可用 `previous_response_id` 续聊。
+
+在 macOS 上，用户级 LaunchAgent 可以将本机端口交给 `launchd` 监听。将 `--launchd-socket http` 加入 `nflux serve` 的启动参数，在 plist 的 `Sockets` 下配置同名的 `http` 字典，将 `SockNodeName` 设为 `127.0.0.1`、`SockFamily` 设为 `IPv4`、`SockServiceName` 设为与 `--port` 一致的端口（默认 `8080`）。省略 `RunAtLoad` 和 `KeepAlive`，客户端首次连接时，系统会启动服务并移交监听端口。此选项控制进程启动时机，配合 `--on-demand` 使用即可让目录同步只读取元数据。
+
 ## 图片输入
 
 `GET /v1/models` 列出当前检查点的输入类型、上下文长度和推理档位。支持图像的模型在 `capabilities` 与 `architecture.input_modalities` 中列出 `image`。客户端可从 `reasoning.efforts` 读取可选值。当前 Qwen4 适配器提供 `none`、`low`、`high` 和 `xhigh`。

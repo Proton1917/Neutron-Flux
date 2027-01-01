@@ -8,7 +8,7 @@ use std::{
 use anyhow::Result;
 use clap::builder::{PossibleValuesParser, TypedValueParser};
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use flux_core::{Delta, Event, GenerateRequest, Sampling};
+use flux_core::{Delta, Engine, Event, GenerateRequest, Sampling};
 use flux_models::{ModelInfo, backend::DeviceReport, ple::PleMode, text::Tokenizer};
 use flux_models::{
     backend::BackendProfile,
@@ -17,6 +17,9 @@ use flux_models::{
 use flux_runtime::{COMPILED_BACKENDS, Registration, Runtime};
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
+
+#[cfg(target_os = "macos")]
+mod launchd;
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +66,13 @@ enum Command {
         port: u16,
         #[arg(long)]
         served_model_name: Option<String>,
+        /// 首次推理时加载模型，最后一个任务结束后释放权重和 KV 缓存
+        #[arg(long)]
+        on_demand: bool,
+        /// 接管 macOS launchd 的同名回环监听端口
+        #[cfg(target_os = "macos")]
+        #[arg(long)]
+        launchd_socket: Option<String>,
         /// 正常退出时报告服务期间的内存和交换空间峰值
         #[arg(long)]
         stats: bool,
@@ -515,32 +525,46 @@ async fn main() -> Result<()> {
             config,
             port,
             served_model_name,
+            on_demand,
+            #[cfg(target_os = "macos")]
+            launchd_socket,
             stats,
         } => {
             let monitor = stats.then(flux_bench::memory::Monitor::start).transpose()?;
-            let id = served_model_name.unwrap_or(ModelInfo::open(&config.model)?.id);
+            let info = ModelInfo::open(&config.model)?;
+            let id = served_model_name.unwrap_or_else(|| info.id.clone());
+            #[cfg(target_os = "macos")]
+            let listener = match launchd_socket {
+                Some(name) => launchd::listener(&name, port)?,
+                None => tokio::net::TcpListener::bind(("127.0.0.1", port)).await?,
+            };
+            #[cfg(not(target_os = "macos"))]
             let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-            let runtime = config.load()?;
-            eprintln!(
-                "{id} · http://{} · {:.3} s · {:?} · {:?} KV · active_limit={}",
-                listener.local_addr()?,
-                runtime.load_seconds(),
-                runtime.options().decode,
-                runtime.options().kv,
-                runtime.active_limit()
-            );
-            if stats {
+            let addr = listener.local_addr()?;
+            let engine: Arc<dyn Engine> = if on_demand {
+                let backend = config.selected()?;
+                let engine =
+                    backend.on_demand(&config.model, config.options(backend.profile), &info)?;
+                eprintln!("{id} · http://{addr} · 按需加载");
+                Arc::new(engine)
+            } else {
+                let runtime = config.load()?;
                 eprintln!(
-                    "{}",
-                    json!({"memory_budget":flux_bench::memory_budget(&runtime)})
+                    "{id} · http://{addr} · {:.3} s · {:?} · {:?} KV · active_limit={}",
+                    runtime.load_seconds(),
+                    runtime.options().decode,
+                    runtime.options().kv,
+                    runtime.active_limit()
                 );
-            }
-            flux_server::serve(
-                listener,
-                Arc::new(runtime),
-                flux_server::ServerConfig::new(id),
-            )
-            .await?;
+                if stats {
+                    eprintln!(
+                        "{}",
+                        json!({"memory_budget":flux_bench::memory_budget(&runtime)})
+                    );
+                }
+                Arc::new(runtime)
+            };
+            flux_server::serve(listener, engine, flux_server::ServerConfig::new(id)).await?;
             if let Some(monitor) = monitor {
                 eprintln!("{}", monitor.finish()?);
             }

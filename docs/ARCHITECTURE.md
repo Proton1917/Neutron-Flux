@@ -14,6 +14,8 @@
 
 `run`、`serve`、`inspect` 和 `bench` 共用[后端注册表](../crates/flux-runtime/src/registry.rs)。默认 `--backend auto` 按注册顺序检查模型配置、权重布局与默认设备，选择第一个满足条件的执行器。只有一个候选时，命令直接交给该后端检查，避免重复解析检查点。显式指定后端时不回退。当前生产构建在 macOS 上登记 Metal，在 Linux 上登记 CUDA。多候选选择已通过测试后端验证，尚未在同一主机并用多个硬件后端。
 
+`serve --on-demand` 同样在启动时选定后端。`Registration::on_demand` 按该后端的能力表检查配置，首次推理时才创建对应的 `Worker<B>`。并发任务共享模型，最后一个任务结束后释放权重与会话缓存。后续请求沿用同一注册项，重新加载时仍将原始解码选项交给后端。
+
 加载时，`BackendProfile::prepare` 读取模型架构并校验具体组合。例如 CUDA 的标准模型可以使用 FP8 KV，Qwen4 MoE 路径要求 BF16 KV。`--decode auto` 根据模型元数据和后端支持选择解码器。Metal 显式指定外部草稿时保留自适应深度。
 
 `nflux devices` 通过各原生后端的 `devices()` 返回 [DeviceReport](../crates/flux-models/src/backend.rs)。Metal 通过 registry ID 标记系统默认设备，报告统一内存的推荐工作集和单缓冲上限。CUDA 按进程可见序号枚举，查询当前设备可用显存时不切换设备。无法直接查询的数值保留为 `null`。

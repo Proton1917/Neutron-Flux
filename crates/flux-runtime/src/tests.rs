@@ -136,6 +136,9 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
         output: Output,
     ) -> Result<Forward> {
         assert!(!self.pressure);
+        if M && session.is_empty() {
+            assert!(self.balances > 0, "missing initial weight placement");
+        }
         assert!(session.len() < end);
         assert_eq!(session.0, tokens[..session.len()]);
         session.0.extend_from_slice(&tokens[session.len()..end]);
@@ -157,7 +160,7 @@ impl<const M: bool, const SHORT: bool> Backend for Counter<M, SHORT> {
     }
     fn forward(&mut self, session: &mut State, tokens: &[u32], _: Output) -> Result<Forward> {
         if M {
-            assert!(self.balances > 0);
+            assert!(self.balances >= 2, "missing post-prefill adjustment");
         }
         session.0.extend_from_slice(tokens);
         Ok(predict(tokens))
@@ -284,6 +287,67 @@ fn registry_keeps_selection_and_worker_type_together() -> Result<()> {
         .unwrap()
         .to_string();
     assert!(failure.contains("metal (busy)") && failure.contains("cuda (busy)"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn on_demand_uses_registered_worker_and_reloads_after_idle() -> Result<()> {
+    use crate::Registration;
+    use flux_core::Engine;
+    use flux_models::{ModelInfo, backend::CUDA, execution::KvFormat, ple::PleMode};
+
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    write_tokenizer(root)?;
+    std::fs::write(
+        root.join("config.json"),
+        r#"{"model_type":"qwen3_5_text","hidden_size":8,"num_hidden_layers":1,
+            "vocab_size":8,"max_position_embeddings":1024,"eos_token_id":7,
+            "mtp_num_hidden_layers":1}"#,
+    )?;
+    let info = ModelInfo::open(root)?;
+    // The profile allows FP8 and advertises MTP. This worker can only finish
+    // a request if Auto reaches the loader instead of forcing verification.
+    let entry = Registration::new::<Counter<false, true>>(
+        &CUDA,
+        || Ok(vec![]),
+        |_, _, _, o| Ok(o),
+        |_, _| None,
+    );
+    let config = Options {
+        kv: KvFormat::Fp8,
+        ple_mode: PleMode::Mmap,
+        ..options(DecodeMode::Auto)
+    };
+    let tokenizer = root.join("tokenizer.json");
+    let vocab = std::fs::read(&tokenizer)?;
+    std::fs::remove_file(&tokenizer)?;
+    let engine = entry.on_demand(root, config, &info)?;
+    assert_eq!(engine.context_length(), 1024);
+    let request = GenerateRequest {
+        messages: vec![serde_json::json!({"role":"user","content":"a"})],
+        max_tokens: 3,
+        sampling: Sampling {
+            temperature: 0.,
+            ..Sampling::default()
+        },
+        ..GenerateRequest::default()
+    };
+    for _ in 0..2 {
+        std::fs::write(&tokenizer, &vocab)?;
+        let mut events = engine.generate(request.clone(), CancellationToken::new())?;
+        let mut finished = false;
+        while let Some(event) = events.recv().await {
+            if let Event::Finished { usage, .. } = event? {
+                assert_eq!((usage.completion_tokens, usage.cached_tokens), (3, 0));
+                finished = true;
+            }
+        }
+        assert!(finished);
+        std::fs::remove_file(&tokenizer)?;
+        let mut events = engine.generate(request.clone(), CancellationToken::new())?;
+        assert!(events.recv().await.unwrap().is_err());
+    }
     Ok(())
 }
 

@@ -16,6 +16,13 @@ pub enum Architecture {
 }
 
 impl Architecture {
+    pub fn reasoning_efforts(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen4Moe => &["none", "low", "high", "xhigh"],
+            _ => &[],
+        }
+    }
+
     pub fn is_standard(self) -> bool {
         matches!(
             self,
@@ -44,6 +51,13 @@ pub struct ModelInfo {
 }
 
 impl ModelInfo {
+    /// 目录查询只检查配置和张量索引，不打开权重分片。
+    pub fn supports_images(&self, root: &Path) -> Result<bool> {
+        Ok(self.architecture == Architecture::Qwen4Moe
+            && crate::qwen4::has_vision_weights(root)?
+            && crate::vision::VisionConfig::open(root)?.is_some())
+    }
+
     pub fn supports_dflash2(&self) -> bool {
         self.architecture == Architecture::Qwen4Moe
     }

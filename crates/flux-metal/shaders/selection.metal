@@ -149,42 +149,30 @@ kernel void topk_tiles(device const float *logits [[buffer(0)]],
                        uint2 group [[threadgroup_position_in_grid]],
                        uint lane [[thread_index_in_simdgroup]]) {
     uint row = group.y;
-    uint first = group.x * 512;
+    uint first = group.x * 512 + lane;
     device const float *src = logits + row * p.vocab;
     float vals[16];
-    uint ids[16];
-    Best cur = {-INFINITY, UINT_MAX};
-    uint cur_i = 0;
     #pragma unroll
     for (uint j = 0; j < 16; ++j) {
-        uint tok = first + j * 32 + lane;
+        uint tok = first + j * 32;
         bool valid = tok < p.vocab && tok != p.mask0 && tok != p.mask1;
-        float v = valid ? src[tok] : -INFINITY;
-        uint id = valid ? tok : UINT_MAX;
-        vals[j] = v;
-        ids[j] = id;
-        if (v > cur.score || (v == cur.score && id < cur.token)) {
-            cur = {v, id};
-            cur_i = j;
-        }
+        vals[j] = valid ? src[tok] : -INFINITY;
     }
     device Best *out = tiles + (row * p.blocks + group.x) * p.k;
     for (uint r = 0; r < p.k; ++r) {
+        // 词元编号由 lane 和槽位决定。按升序扫描，分数相同保留较早的项。
+        Best cur = {-INFINITY, UINT_MAX};
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            if (vals[j] > cur.score) {
+                cur = {vals[j], first + j * 32};
+            }
+        }
         Best win = reduce_best(cur);
         if (lane == 0) out[r] = win;
-        if (cur.token == win.token && win.token != UINT_MAX) {
-            vals[cur_i] = -INFINITY;
-            ids[cur_i] = UINT_MAX;
-            cur = {-INFINITY, UINT_MAX};
-            #pragma unroll
-            for (uint j = 0; j < 16; ++j) {
-                float v = vals[j];
-                uint id = ids[j];
-                if (v > cur.score || (v == cur.score && id < cur.token)) {
-                    cur = {v, id};
-                    cur_i = j;
-                }
-            }
+        #pragma unroll
+        for (uint j = 0; j < 16; ++j) {
+            if (win.token == first + j * 32) vals[j] = -INFINITY;
         }
     }
 }
