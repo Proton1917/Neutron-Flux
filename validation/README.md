@@ -154,6 +154,8 @@ nvcc -std=c++17 -O2 -arch=native validation/cuda_draft_loop.cu \
 
 ## CUDA 分页与投影补齐
 
+[分页注意力数值验证](PAGED_ATTENTION.md)涵盖独立 FP64 参考、原生页与残差逐字节核对、相同 token 的多次前向、逐层比较与性能对照。
+
 Qwen4 的 8 位路由投影保留原始仿射参数和双段输入。用 Qwen4-35B-A3B-Unbound MLX 4-bit v1.4 对照首层 256 个位置的专家集合。参考程序用 FP32 计算前序激活，再以 FP64 计算路由分数，并记录第八名和第九名的差值。
 
 ```sh

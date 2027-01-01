@@ -920,3 +920,36 @@ fn standard_model_batch_and_reference() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "真实权重检查分页边界的分叉隔离、历史回读和同路径逐位复现"]
+fn standard_kv_fork_isolation() -> Result<()> {
+    let (mut model, path) = standard_fixture()?;
+    let page = model.page_tokens();
+    let ids = flux_models::text::Tokenizer::open(&path)?
+        .encode_ordinary("Check that two requests sharing a prefix can take different paths.")?;
+    ensure!(ids.len() >= 4);
+    let prefix: Vec<_> = ids.iter().copied().cycle().take(page - 1).collect();
+    let mut parent = model.new_session()?;
+    let mut independent = model.new_session()?;
+    ensure!(parent.private_bytes() == model.session_base_bytes());
+    model.forward(&mut parent, &prefix, Output::None)?;
+    model.forward(&mut independent, &prefix, Output::None)?;
+    let mut child = model.fork(&parent)?;
+    // Both branches write the last slot of the first page and enter the next.
+    model.forward(&mut child, &ids[..2], Output::None)?;
+    model.forward(&mut parent, &ids[2..4], Output::None)?;
+    model.forward(&mut independent, &ids[..2], Output::None)?;
+    let actual = model.forward(&mut child, &ids[..1], Output::Last)?;
+    let expected = model.forward(&mut independent, &ids[..1], Output::Last)?;
+    let a = &actual.logits[0];
+    let b = &expected.logits[0];
+    ensure!(!a.is_empty() && a.len() == b.len());
+    ensure!(
+        a.iter()
+            .zip(b)
+            .all(|(x, y)| x.is_finite() && x.to_bits() == y.to_bits()),
+        "分叉与独立执行的跨页续写结果不同"
+    );
+    Ok(())
+}
