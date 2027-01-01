@@ -1043,6 +1043,9 @@ struct Moe {
           gate_s(w.matrix(s + ".shared_expert.gate_proj", 512, Hidden)),
           up_s(w.matrix(s + ".shared_expert.up_proj", 512, Hidden)),
           down_s(w.matrix(s + ".shared_expert.down_proj", Hidden, 512)) {
+        // Rounding the activation and the router to FP16 can swap the last
+        // selected expert with the first rejected one on long prompts.
+        router.packed_only = router.pw && router.bits == 8;
         require(gate.bits == 4 && up.bits == 4 && down.bits == 4 && gate.group == 64 && up.group == 64 &&
                     down.group == 64 && gate.pw && up.pw && down.pw,
                 "路由专家需要 G64 的 4 位 affine 权重");

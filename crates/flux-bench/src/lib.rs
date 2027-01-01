@@ -18,7 +18,7 @@ use flux_core::Usage;
 use flux_metal::Gpu;
 #[cfg(target_os = "macos")]
 use flux_models::{Architecture, ModelInfo, tokenizer::Tokenizer};
-use flux_runtime::Metrics;
+use flux_runtime::{Metrics, Runtime};
 use serde_json::{Value, json};
 #[cfg(target_os = "macos")]
 use std::path::Path;
@@ -46,12 +46,23 @@ pub fn components(root: &Path, ple_only: bool) -> Result<Value> {
     }
 }
 
+pub fn memory_budget(runtime: &Runtime) -> Value {
+    let b = runtime.memory_budget();
+    json!({
+        "recommended_bytes": b.recommended_bytes,
+        "allocated_bytes": b.allocated_bytes,
+        "ple_cache_bytes": b.ple_cache_bytes,
+        "session_base_bytes": b.session_base_bytes,
+        "page_tokens": b.kv.page_tokens,
+        "page_bytes": b.kv.page_bytes,
+        "context_kv_bytes": b.context_kv_bytes,
+        "admission_bytes": b.admission_bytes,
+        "active_limit": b.active_limit,
+    })
+}
+
 pub fn summary(m: &Metrics, usage: &Usage) -> Value {
-    let device_bytes = if cfg!(target_os = "linux") {
-        "cuda_bytes"
-    } else {
-        "metal_bytes"
-    };
+    let device_bytes = format!("{}_bytes", m.backend);
     let new_input = usage.prompt_tokens - usage.cached_tokens;
     let duration = if m.output_tokens > 1 {
         m.token_seconds[m.output_tokens - 1] - m.token_seconds[0]
@@ -64,7 +75,7 @@ pub fn summary(m: &Metrics, usage: &Usage) -> Value {
         .collect();
     intervals.sort_by(f64::total_cmp);
     json!({
-        "input":usage.prompt_tokens,"cached":usage.cached_tokens,"output":m.output_tokens,
+        "backend":m.backend,"input":usage.prompt_tokens,"cached":usage.cached_tokens,"output":m.output_tokens,
         "prefill_s":m.prefill_seconds,"ttft_s":m.first_token_seconds,
         "prefill_tps":(new_input>0 && m.prefill_seconds>0.0).then(|| new_input as f64/m.prefill_seconds),
         "decode_tps":(duration>0.0).then(|| (m.output_tokens-1) as f64/duration),

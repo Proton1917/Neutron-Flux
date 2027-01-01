@@ -201,12 +201,11 @@ impl<B: Backend> Batcher<B> {
 
             if !active_tickets.is_empty() {
                 let b = active_tickets.len();
-                let (can_spec, ctx_limit) = {
+                let (max_spec_batch, ctx_limit) = {
                     let m = model.borrow();
-                    (m.supports_batched_mtp(), m.options().context_length)
+                    (m.max_spec_batch(), m.options().context_length)
                 };
-                let use_batched_mtp = can_spec
-                    && (2..=16).contains(&b)
+                let use_batched_mtp = (2..=max_spec_batch).contains(&b)
                     && heads.iter().all(|h| matches!(h, Head::Greedy(_)))
                     && allow_spec.iter().any(|&ok| ok)
                     && sessions

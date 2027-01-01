@@ -1,3 +1,6 @@
+#[path = "../../../validation/logits.rs"]
+mod logits;
+
 use super::*;
 use safetensors::SafeTensors;
 use std::{env, fs, path::PathBuf};
@@ -138,6 +141,52 @@ fn sampled_candidates() -> Result<()> {
 }
 
 #[test]
+#[ignore = "使用 validation/qwen4_router_reference.py 生成的 Qwen4 首层路由参考"]
+fn compare_first_layer_router() -> Result<()> {
+    const ROWS: usize = 256;
+    let path = env::var_os("NEUTRON_FLUX_ROUTER_REFERENCE")
+        .context("set NEUTRON_FLUX_ROUTER_REFERENCE")?;
+    let bytes = fs::read(path)?;
+    let data = SafeTensors::deserialize(&bytes)?;
+    let input = data.tensor("input_ids")?;
+    let selected = data.tensor("layers.0.route_indices")?;
+    let margin = data.tensor("layers.0.route_margin")?;
+    ensure!(
+        input.dtype() == Dtype::I64
+            && input.shape() == [ROWS]
+            && selected.dtype() == Dtype::I64
+            && selected.shape() == [ROWS, TOP_K]
+            && margin.dtype() == Dtype::F64
+            && margin.shape() == [ROWS],
+        "Qwen4 首层路由参考的形状或精度有误"
+    );
+    let ids = bytemuck::try_cast_slice::<_, i64>(input.data())?
+        .iter()
+        .map(|&id| u32::try_from(id))
+        .collect::<Result<Vec<_>, _>>()?;
+    let expected: &[[i64; TOP_K]] = bytemuck::try_cast_slice(selected.data())?;
+    let gaps: &[f64] = bytemuck::try_cast_slice(margin.data())?;
+    let mut model = model()?;
+    let mut session = model.new_session()?;
+    let mut routes = vec![0; LAYERS * ids.len() * TOP_K];
+    model.run_with_routes(&mut session, &ids, Output::None, &mut routes)?;
+    let first = routes[..ROWS * TOP_K].as_chunks::<TOP_K>().0;
+    for (row, (want, got)) in expected.iter().zip(first).enumerate() {
+        let mut actual = got.map(i64::from);
+        let mut reference = *want;
+        actual.sort_unstable();
+        reference.sort_unstable();
+        ensure!(
+            actual == reference,
+            "首层第 {row} 行路由不一致，CPU {want:?}，CUDA {got:?}，FP64 边距 {}",
+            gaps[row]
+        );
+    }
+    println!("首层 Top-{TOP_K} 路由一致，共 {} 个位置", ids.len());
+    Ok(())
+}
+
+#[test]
 #[ignore = "使用真实检查点和 validation/qwen4_reference.py 的 CPU 参考文件"]
 fn compare_reference() -> Result<()> {
     let mut model = model()?;
@@ -180,21 +229,14 @@ fn compare_reference() -> Result<()> {
         let expected = data.tensor("logits")?;
         let values: &[f32] = bytemuck::try_cast_slice(expected.data())?;
         ensure!(values.len() == ids.len() * VOCAB, "CPU logits 形状有误");
-        let mut correct = 0;
-        let mut max_error = 0f32;
-        let mut worst_relative = 0f64;
-        for (got, reference) in actual.logits.iter().zip(values.as_chunks::<VOCAB>().0) {
-            correct += usize::from(winner(got) == winner(reference));
-            let mut error = 0.;
-            let mut norm = 0.;
-            for (&a, &b) in got.iter().zip(reference) {
-                ensure!(a.is_finite() && b.is_finite(), "logit 含有异常值");
-                error += f64::from(a - b).powi(2);
-                norm += f64::from(b).powi(2);
-                max_error = max_error.max((a - b).abs());
-            }
-            worst_relative = worst_relative.max((error / norm).sqrt());
-        }
+        ensure!(
+            expected.dtype() == Dtype::F32 && expected.shape() == [ids.len(), VOCAB],
+            "参考 logits 需要 [输入长度, 词表宽度] 的 FP32 张量"
+        );
+        let report = logits::compare(&actual.logits, values.chunks_exact(VOCAB))?;
+        let correct = report.matching_top1;
+        let max_error = report.max_abs;
+        let worst_relative = report.max_relative_l2;
         println!(
             "{path:?}: routes {matched}/{}, argmax {correct}/{}, last {}, max_abs {max_error:.7}, max_relative_l2 {worst_relative:.7}",
             LAYERS * ids.len(),
@@ -514,6 +556,47 @@ fn batch_decode_matches_single_steps() -> Result<()> {
 }
 
 #[test]
+#[ignore = "用真实 Qwen4 检查点核对小工作区的批内 MTP 容量"]
+fn batched_mtp_small_workspace() -> Result<()> {
+    let root = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
+    let mut model = Model::load(
+        &root,
+        Options {
+            decode: DecodeMode::Mtp,
+            context_length: 128,
+            chunk_size: 8,
+            ..Options::default()
+        },
+    )?;
+    assert_eq!(model.max_spec_batch(), 4);
+    let mut base = model.new_session()?;
+    let tokens = flux_models::text::Tokenizer::open(&root)?.encode_ordinary("Hello world")?;
+    let mask = [u32::MAX; 2];
+    let anchor = model
+        .prefill(&mut base, &tokens, tokens.len(), Output::Greedy(mask))?
+        .greedy[0];
+    let mut sessions = (0..5)
+        .map(|_| model.fork(&base))
+        .collect::<Result<Vec<_>>>()?;
+    let mut refs = sessions.iter_mut().collect::<Vec<_>>();
+    assert!(
+        model
+            .speculate_batch_greedy(&mut refs, &[anchor; 5], &[mask; 5], &[true; 5])
+            .is_err()
+    );
+    assert!(refs.iter().all(|s| s.len() == base.len()));
+    let (steps, _) =
+        model.speculate_batch_greedy(&mut refs[..4], &[anchor; 4], &[mask; 4], &[false; 4])?;
+    let expected = model.forward(&mut base, &[anchor], Output::Greedy(mask))?;
+    assert_eq!(steps.len(), 4);
+    for (draft, result) in steps {
+        assert_eq!(draft, None);
+        assert_eq!(result.greedy, expected.greedy);
+    }
+    Ok(())
+}
+
+#[test]
 #[ignore = "用真实检查点核对中小并发批内 1 步 MTP（含同批内部分接受、部分拒绝混合场景）与串行贪心解码逐词一致"]
 fn batched_mtp_matches_single_steps() -> Result<()> {
     let mut model = model()?;
@@ -576,15 +659,13 @@ fn batched_mtp_matches_single_steps() -> Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "用任意 Llama/Qwen2/Qwen3/Qwen3-MoE 权重验证单步解码、异构并发批解码及可选 PyTorch 参考对照"]
-fn standard_model_batch_and_reference() -> Result<()> {
+fn standard_fixture() -> Result<(Model, PathBuf)> {
     let path = PathBuf::from(env::var_os("NEUTRON_FLUX_MODEL").context("set NEUTRON_FLUX_MODEL")?);
     let kv = match env::var("NEUTRON_FLUX_KV").as_deref() {
         Ok("fp8") => flux_models::execution::KvFormat::Fp8,
         _ => flux_models::execution::KvFormat::Bf16,
     };
-    let mut model = Model::load(
+    let model = Model::load(
         &path,
         Options {
             decode: DecodeMode::Auto,
@@ -593,6 +674,72 @@ fn standard_model_batch_and_reference() -> Result<()> {
             ..Options::default()
         },
     )?;
+    Ok((model, path))
+}
+
+#[test]
+#[ignore = "用标准模型真实权重核对跨页、异长批次和 CUDA Graph 分片切换"]
+fn standard_page_decode_graph() -> Result<()> {
+    let (mut model, path) = standard_fixture()?;
+    let tokenizer = flux_models::text::Tokenizer::open(&path)?;
+    let ids = tokenizer
+        .encode_ordinary("Compare the output of the two inference paths. ")?
+        .into_iter()
+        .cycle()
+        .take(258)
+        .collect::<Vec<_>>();
+    let page = model.page_tokens();
+    let mut boundaries = vec![page, 64, 128, 256];
+    boundaries.sort_unstable();
+    boundaries.dedup();
+    for boundary in boundaries {
+        let mut short = model.new_session()?;
+        let mut long = model.new_session()?;
+        model.prefill(&mut short, &ids, 15, Output::None)?;
+        model.prefill(&mut long, &ids, boundary - 1, Output::None)?;
+        let mut ref_short = model.fork(&short)?;
+        let mut ref_long = model.fork(&long)?;
+        for step in 0..3 {
+            let tokens = [ids[short.len()], ids[long.len()]];
+            // Dense host output forces eager execution with the same batch geometry.
+            let (expected, _) = model.forward_batch(
+                &mut [&mut ref_short, &mut ref_long],
+                &tokens,
+                &[Output::Last; 2],
+            )?;
+            // On replay, mask the eager winner to exercise dynamic slot data.
+            let masks: [u32; 2] = std::array::from_fn(|r| {
+                if step == 2 {
+                    winner(&expected[r].logits[0]) as u32
+                } else {
+                    u32::MAX
+                }
+            });
+            let heads = masks.map(|mask| Output::Greedy([mask, u32::MAX]));
+            let (got, _) = model.forward_batch(&mut [&mut short, &mut long], &tokens, &heads)?;
+            for (r, mask) in masks.into_iter().enumerate() {
+                let logits = &expected[r].logits[0];
+                let id = got[r].greedy[0];
+                ensure!(logits.iter().all(|x| x.is_finite()), "非有限参考输出");
+                ensure!(
+                    id != mask
+                        && logits
+                            .iter()
+                            .enumerate()
+                            .all(|(i, &v)| i as u32 == mask || v <= logits[id as usize]),
+                    "page={page} boundary={boundary} step={step} row={r} 图重放与直接执行不一致"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "用任意 Llama/Qwen2/Qwen3/Qwen3-MoE 权重验证单步解码、异构并发批解码及可选 PyTorch 参考对照"]
+fn standard_model_batch_and_reference() -> Result<()> {
+    let (mut model, path) = standard_fixture()?;
+    let kv = model.options().kv;
     if let Some(ref_path) = env::var_os("NEUTRON_FLUX_STD_REFERENCE") {
         let bytes = fs::read(&ref_path)?;
         let data = SafeTensors::deserialize(&bytes)?;
@@ -600,30 +747,23 @@ fn standard_model_batch_and_reference() -> Result<()> {
             .iter()
             .map(|&id| u32::try_from(id))
             .collect::<Result<_, _>>()?;
-        let expected: &[f32] = bytemuck::try_cast_slice(data.tensor("logits")?.data())?;
+        let logits = data.tensor("logits")?;
+        let &[rows, vocab] = logits.shape() else {
+            bail!("参考 logits 需要二维张量");
+        };
+        ensure!(
+            logits.dtype() == Dtype::F32 && rows == ids.len() && vocab > 0 && rows > 0,
+            "参考 logits 形状或数据类型无效"
+        );
+        let expected: &[f32] = bytemuck::try_cast_slice(logits.data())?;
         let mut s = model.new_session()?;
         let got = model.forward(&mut s, &ids, Output::All)?;
-        let vocab = expected.len() / ids.len();
-        let mut exact = 0usize;
-        let mut worst_rel = 0f64;
-        let mut non_finite = 0usize;
-        for (g, e) in got.logits.iter().zip(expected.chunks_exact(vocab)) {
-            exact += usize::from(winner(g) == winner(e));
-            let mut err2 = 0.0;
-            let mut norm2 = 0.0;
-            for (&a, &b) in g.iter().zip(e) {
-                if !a.is_finite() {
-                    non_finite += 1;
-                }
-                err2 += f64::from(a - b).powi(2);
-                norm2 += f64::from(b).powi(2);
-            }
-            worst_rel = worst_rel.max((err2 / norm2).sqrt());
-        }
+        let report = logits::compare(&got.logits, expected.chunks_exact(vocab))?;
+        let exact = report.matching_top1;
+        let worst_rel = report.max_relative_l2;
         println!(
-            "Standard ref ({} tokens, kv={kv:?}): argmax {exact}/{}, max_rel_l2 {worst_rel:.6}, non_finite {non_finite}",
-            ids.len(),
-            ids.len()
+            "Standard ref ({rows} tokens, kv={kv:?}): argmax {exact}/{rows}, max_rel_l2 {worst_rel:.6}, first_mismatch {:?}",
+            report.first_mismatch,
         );
         let max_rel = if kv == flux_models::execution::KvFormat::Fp8 {
             0.15
@@ -631,8 +771,8 @@ fn standard_model_batch_and_reference() -> Result<()> {
             0.08
         };
         ensure!(
-            non_finite == 0 && exact * 100 >= ids.len() * 95 && worst_rel < max_rel,
-            "Standard 模型与参考 logits 偏差过大: argmax={exact}/{}, rel={worst_rel:.6}, non_finite={non_finite}",
+            exact * 100 >= ids.len() * 95 && worst_rel < max_rel,
+            "Standard 模型与参考 logits 偏差过大: argmax={exact}/{}, rel={worst_rel:.6}",
             ids.len()
         );
     }
@@ -766,15 +906,16 @@ fn standard_model_batch_and_reference() -> Result<()> {
                 got.push(replacement.unwrap_or(ver.greedy[cnt]));
             }
         }
-        println!(
-            "Standard MTP parity: {}/{} tokens exact, rounds={rounds}, drafted={drafted_total}, accepted_drafts={accepted_drafts}, avg_tok/round={:.2}",
-            got.len(),
-            expected.len(),
-            (got.len() - 1) as f64 / rounds as f64
-        );
+        let matched = got.iter().zip(&expected).filter(|(a, b)| a == b).count();
         ensure!(
             got == expected,
-            "Standard MTP 贪心输出与普通解码不一致:\n got={got:?}\n exp={expected:?}"
+            "Standard MTP 贪心输出与普通解码不一致，{matched}/{} 个位置匹配\n got={got:?}\n exp={expected:?}",
+            expected.len()
+        );
+        println!(
+            "Standard MTP parity: {matched}/{} tokens exact, rounds={rounds}, drafted={drafted_total}, accepted_drafts={accepted_drafts}, avg_tok/round={:.2}",
+            expected.len(),
+            (got.len() - 1) as f64 / rounds as f64
         );
     }
     Ok(())

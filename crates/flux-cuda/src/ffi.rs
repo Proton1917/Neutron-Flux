@@ -5,7 +5,7 @@ use std::ffi::{CStr, c_char, c_void};
 type Error = *const c_char;
 type Handle = *mut c_void;
 
-// Shared with kernels/dispatch.h. Filled once by nf_device on the inference thread.
+// Shared with kernels/dispatch.h. Computed once on the inference thread.
 #[repr(C)]
 #[derive(Default)]
 pub(super) struct DeviceCaps {
@@ -13,6 +13,24 @@ pub(super) struct DeviceCaps {
     pub sm_count: i32,
     pub l2_bytes: i32,
     pub baseline: i32,
+}
+
+// Shared with kernels/model.cu. cudaDeviceProp itself varies by toolkit.
+#[repr(C)]
+#[derive(Default)]
+pub(super) struct DeviceProperties {
+    pub total_bytes: usize,
+    pub shared_per_block: usize,
+    pub shared_per_block_optin: usize,
+    pub shared_per_sm: usize,
+    pub major: i32,
+    pub minor: i32,
+    pub sm_count: i32,
+    pub l2_bytes: i32,
+    pub threads_per_block: i32,
+    pub threads_per_sm: i32,
+    pub warp_size: i32,
+    pub prohibited: i32,
 }
 
 #[repr(C)]
@@ -70,7 +88,18 @@ pub(super) fn check(error: Error) -> Result<()> {
 
 unsafe extern "C" {
     pub(super) fn nf_memory(free: *mut usize, total: *mut usize) -> Error;
-    pub(super) fn nf_device(name: *mut c_char, len: usize, caps: *mut DeviceCaps) -> Error;
+    pub(super) fn nf_device_count(
+        count: *mut i32,
+        driver_cuda: *mut i32,
+        runtime: *mut i32,
+    ) -> Error;
+    pub(super) fn nf_current_device(index: *mut i32) -> Error;
+    pub(super) fn nf_device_properties(
+        index: i32,
+        name: *mut c_char,
+        len: usize,
+        properties: *mut DeviceProperties,
+    ) -> Error;
     pub(super) fn nf_create(
         out: *mut Handle,
         context: usize,
@@ -230,6 +259,7 @@ unsafe extern "C" {
     pub(super) fn nf_allocated_bytes() -> usize;
     pub(super) fn nf_page_tokens() -> usize;
     pub(super) fn nf_page_bytes(model: Handle) -> usize;
+    pub(super) fn nf_max_spec_batch(model: Handle) -> usize;
     pub(super) fn nf_session_base_bytes(model: Handle) -> usize;
     pub(super) fn nf_private_bytes(state: Handle) -> usize;
 

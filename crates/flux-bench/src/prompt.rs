@@ -12,6 +12,7 @@ fn report(runtime: &Runtime, records: Vec<Value>) -> Value {
     let options = runtime.options();
     json!({
         "load_s":runtime.load_seconds(),
+        "memory_budget":super::memory_budget(runtime),
         "decode":format!("{:?}",options.decode).to_lowercase(),
         "kv":format!("{:?}",options.kv).to_lowercase(),
         "chunk_size":options.chunk_size,

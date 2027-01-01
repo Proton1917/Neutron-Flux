@@ -13,6 +13,8 @@ BENCHMARK_ID = "3b3ba19b-a662-4d83-9339-6a365328364b"
 METRICS = ("prefill_tps", "decode_tps", "ttft_s")
 EXPERIMENTS = {
     "dispatch": ("baseline", "auto"),
+    "replay": ("first", "second", "third", "fourth"),
+    "lt-pad": ("baseline", "padded"),
     "nvfp4-lt": ("baseline", "tuned"),
     "nvfp4-mtp": ("baseline", "fixed5"),
 }
@@ -76,6 +78,10 @@ def measure(args, mode, env, expected_tokens):
         raise ValueError(f"{mode} returned an unexpected number of measurements")
 
     trials = experiment_log(mode, lines)
+    padded = {int(line.removeprefix("nflux:lt-pad ")) for line in lines if line.startswith("nflux:lt-pad ")}
+    expected = set(args.lengths) if mode == "padded" else set()
+    if padded != expected:
+        raise ValueError(f"{mode}: Lt padding ran for {sorted(padded)}, expected {sorted(expected)}")
     metrics = METRICS
     if args.experiment == "nvfp4-mtp":
         metrics += ("drafted_per_round", "acceptance_rate", "tokens_per_round",
@@ -135,6 +141,10 @@ def main():
         parser.error("provide distinct positive input lengths")
     if args.repeats < 1 or args.output_tokens < 2 or not 1 <= args.chunk_size <= 4096:
         parser.error("requires repeats >= 1, output tokens >= 2 and chunk size in 1..4096")
+    if args.experiment == "lt-pad":
+        if any(n > args.chunk_size or not 16 <= n < 128 or n % 16 == 0 or (-n % 16) * 8 > n
+               for n in args.lengths):
+            parser.error("lt-pad requires eligible single-chunk lengths such as 31,47,63,95,127")
     if args.experiment == "nvfp4-lt":
         if args.chunk_size % 16 or any(min(n, args.chunk_size) < 512 or min(n, args.chunk_size) % 16
                                        for n in args.lengths):
@@ -160,6 +170,7 @@ def main():
     for mode in EXPERIMENTS[args.experiment]:
         dispatch = mode if args.experiment == "dispatch" else "auto"
         env = dict(os.environ, NFLUX_CUDA_DISPATCH=dispatch,
+                   NFLUX_CUDA_LT_PAD="1" if mode == "padded" else "0",
                    NFLUX_NVFP4_LT_TUNE="1" if mode == "tuned" else "0",
                    NFLUX_NVFP4_MTP_FIXED5="1" if mode == "fixed5" else "0")
         info, _ = run(mode, env, [args.nflux, "inspect", "--model", args.model])

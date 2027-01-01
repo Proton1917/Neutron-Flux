@@ -1,0 +1,153 @@
+diff --git a/crates/flux-cuda/build.rs b/crates/flux-cuda/build.rs
+--- a/crates/flux-cuda/build.rs
++++ b/crates/flux-cuda/build.rs
+@@ -150,6 +150,7 @@
+     println!("cargo:rustc-link-lib=static=nflux_cuda");
+     println!("cargo:rustc-link-lib=dylib=cublas");
+     println!("cargo:rustc-link-lib=dylib=cublasLt");
++    println!("cargo:rustc-link-lib=dylib=cuda");
+     println!("cargo:rustc-link-lib=dylib=cudart");
+     println!("cargo:rustc-link-lib=dylib=stdc++");
+ }
+diff --git a/crates/flux-cuda/kernels/device.cuh b/crates/flux-cuda/kernels/device.cuh
+--- a/crates/flux-cuda/kernels/device.cuh
++++ b/crates/flux-cuda/kernels/device.cuh
+@@ -3,6 +3,7 @@
+ #include "dispatch.h"
+ #include "graph_cache.h"
+ #include <bitset>
++#include <cuda.h>
+ #include <cuda_runtime.h>
+ #include <cuda_bf16.h>
+ #include <cublas_v2.h>
+@@ -133,6 +134,47 @@
+     check(cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+     return {major, minor, optin_smem};
+ }
++
++struct RustKernels {
++    enum Slot { SplitOne, SplitMany, LinearOne, LinearMany, Gate, Fp8, Multi, Count };
++    static constexpr const char *names[Count] = {
++        "collapse_splits_1", "collapse_splits_8", "gemv_ordered_1", "gemv_ordered_8",
++        "gate_siblings", "fp8_aligned", "multi_aligned"};
++    CUmodule module = nullptr;
++    CUfunction functions[Count]{};
++    std::bitset<Count> reported;
++
++    static void check_driver(CUresult result) {
++        if (result == CUDA_SUCCESS)
++            return;
++        const char *message = nullptr;
++        cuGetErrorString(result, &message);
++        throw std::runtime_error(message ? message : "CUDA driver failure");
++    }
++    RustKernels() {
++        const char *path = std::getenv("NFLUX_RUST_MODULE");
++        if (!path || !*path)
++            return;
++        check_driver(cuModuleLoad(&module, path));
++        try {
++            for (int i = 0; i < Count; ++i)
++                check_driver(cuModuleGetFunction(&functions[i], module, names[i]));
++        } catch (...) {
++            cuModuleUnload(module);
++            throw;
++        }
++    }
++    ~RustKernels() { if (module) cuModuleUnload(module); }
++
++    template <class... Args> void run(Slot slot, cudaStream_t stream, int blocks, int threads, Args... args) {
++        void *params[] = {&args...};
++        check_driver(cuLaunchKernel(functions[slot], blocks, 1, 1, threads, 1, 1, 0, stream, params, nullptr));
++        if (!reported[slot]) {
++            std::fprintf(stderr, "nflux:simt %s\n", names[slot]);
++            reported.set(slot);
++        }
++    }
++};
+
+ struct Device {
+     const Dispatch dispatch;
+@@ -162,6 +204,7 @@
+     bool fp8_blk_w8a8;
+     bool lt_pad = false;
+     std::bitset<128> lt_pad_reported;
++    RustKernels rust;
+
+     explicit Device(DeviceCaps caps)
+         : dispatch(caps), limits(kernel_limits(caps.major)), stream(caps.major >= 9), aux(caps.major >= 9),
+diff --git a/crates/flux-cuda/kernels/recurrent.cuh b/crates/flux-cuda/kernels/recurrent.cuh
+--- a/crates/flux-cuda/kernels/recurrent.cuh
++++ b/crates/flux-cuda/kernels/recurrent.cuh
+@@ -701,6 +701,12 @@
+         if (n <= DraftWidth && allow_split8 && output.pw) {
+             launch_pdl(dim3(32, n), 128, gpu.stream, gdn_gate_pack, (const float *)raw,
+                        (const float *)gate, norm, xp, gsum);
++            if (gpu.rust.module && output.bits == 4 && output.cols % 512 == 0 && output.rows % 16 == 0) {
++                auto kernel = n == 1 ? RustKernels::SplitOne : RustKernels::SplitMany;
++                gpu.rust.run(kernel, gpu.stream.value, output.rows / 16, 1024,
++                             output.pw, output.psb, xp, gsum, y, output.rows, output.cols, n);
++                return false;
++            }
+             linear_out_split8(gpu, output, raw, split_part, xp, gsum, n, true);
+             return true;
+         }
+diff --git a/crates/flux-cuda/kernels/linear.cuh b/crates/flux-cuda/kernels/linear.cuh
+--- a/crates/flux-cuda/kernels/linear.cuh
++++ b/crates/flux-cuda/kernels/linear.cuh
+@@ -6530,6 +6530,12 @@
+                 else
+                     launch_pdl(tiles, 128, gpu.stream, gemv_fp8_rm_mma<4, true>, w, (const uint4 *)xp, ot, n);
+             } else {
++                if (gpu.rust.module && gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048 &&
++                    w.cols % 128 == 0 && w.rows % 16 == 0) {
++                    gpu.rust.run(RustKernels::Fp8, gpu.stream.value, tiles, 256, w.lt_w, w.fp8_blk_s,
++                                 xp, ot, w.rows, w.cols, n, w.fp8_w_scale, 0);
++                    continue;
++                }
+                 if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048 && w.cols % 128 == 0 &&
+                     w.rows % 16 == 0)
+                     launch_pdl(tiles, 256, gpu.stream, gemv_fp8_rm_mma<8, false, true>, w, (const uint4 *)xp, ot, n);
+@@ -6962,6 +6968,13 @@
+                 else
+                     gemv_g32_k16<4, false, false><<<tiles, 128, 0, gpu.stream>>>(w, xp, gsum, out, count);
+             }
++            return;
++        }
++        if (gpu.rust.module && w.bits == 4 && w.cols % 256 == 0 && w.cols / 64 <= 64 &&
++            w.cols >= 2048 && w.rows % 16 == 0 && !gpu.dispatch.wide_packed(tiles) && tiles <= gpu.dispatch.split2_ctas) {
++            auto kernel = count == 1 ? RustKernels::LinearOne : RustKernels::LinearMany;
++            gpu.rust.run(kernel, gpu.stream.value, tiles, 1024, w.pw, w.psb, xp, gsum, out,
++                         w.rows, w.cols, count);
+             return;
+         }
+         if (w.cols <= 256) {
+@@ -7786,6 +7799,15 @@
+             else
+                 launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, true>, mm, (const uint4 *)xp, n);
+         } else {
++            if (gpu.rust.module && !gpu.dispatch.wide_multi(total_tiles) &&
++                count == 3 && cols % 128 == 0 && !((mats[0].rows | mats[1].rows | mats[2].rows) & 15)) {
++                gpu.rust.run(RustKernels::Multi, gpu.stream.value, total_tiles, 128,
++                             mats[0].lt_w, mats[0].fp8_blk_s, mats[1].lt_w, mats[1].fp8_blk_s,
++                             mats[2].lt_w, mats[2].fp8_blk_s, xp, outs[0], outs[1], outs[2],
++                             mats[0].rows, mats[1].rows, mats[2].rows, cols, n,
++                             mats[0].fp8_w_scale, mats[1].fp8_w_scale, mats[2].fp8_w_scale, 0);
++                return true;
++            }
+             if (cols % 128 == 0 && !((mm.m[0].rows | mm.m[1].rows | mm.m[2].rows) & 15) &&
+                 !(gpu.dispatch.wide_multi(total_tiles) && cols >= 2048))
+                 launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, false, true>, mm, (const uint4 *)xp, n);
+@@ -7866,6 +7888,12 @@
+             }
+             prepare_x_k16<<<gate.cols / 64, 128, 0, gpu.stream>>>(x, xp, gsum, gate.cols, n);
+             int tiles = (gate.rows + 15) / 16;
++            if (gpu.rust.module && gate.bits == 5 && gate.cols % 256 == 0 && gate.rows % 16 == 0) {
++                gpu.rust.run(RustKernels::Gate, gpu.stream.value, tiles, 256, gate.lt_w, gate.lt_sw,
++                             up.lt_w, up.lt_sw, xp, out, gate.rows, gate.cols, n,
++                             gate.global_scale, up.global_scale, 0);
++                return true;
++            }
+             if (gate.bits == 10)
+                 launch_pdl(tiles, 128, gpu.stream, gemv_gate_up_swiglu_fp4_rm_mma<4, true>, gate, up,
+                            (const uint4 *)xp, out, n);

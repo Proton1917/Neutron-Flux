@@ -55,6 +55,19 @@ impl Default for Options {
 }
 
 impl Options {
+    /// Reconcile the resolved decoder with the Standard checkpoint tensor table.
+    /// Only automatic selection may fall back when a declared head is absent.
+    pub fn check_standard_mtp(&mut self, requested: DecodeMode, has_mtp: bool) -> Result<()> {
+        if self.decode == DecodeMode::Mtp && !has_mtp {
+            ensure!(
+                requested == DecodeMode::Auto,
+                "检查点缺少 MTP 预测头权重 mtp.fc.weight"
+            );
+            self.decode = DecodeMode::Plain;
+        }
+        Ok(())
+    }
+
     pub fn draft_path(&self, root: &Path) -> Result<PathBuf> {
         match &self.draft {
             Some(path) => Ok(path.clone()),

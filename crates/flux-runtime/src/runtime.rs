@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
-use crate::executor::Backend;
+use crate::executor::{Backend, Limits, MemoryBudget};
 use anyhow::{Result, ensure};
 use flux_core::{Engine, EngineError, Event, GenerateRequest};
 use flux_models::execution::{Options, Output};
 use flux_models::text::Tokenizer;
+use flux_models::{ModelInfo, backend::BackendProfile};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::LocalSet;
 use tokio_util::sync::CancellationToken;
@@ -23,7 +24,18 @@ pub struct Runtime {
     supports_images: bool,
     options: Options,
     load_seconds: f64,
-    active_limit: usize,
+    memory_budget: MemoryBudget,
+    queue: Queue,
+}
+
+pub(crate) struct OnDemand {
+    context_length: usize,
+    supports_images: bool,
+    reasoning_efforts: &'static [&'static str],
+    queue: Queue,
+}
+
+struct Queue {
     sender: mpsc::UnboundedSender<Job>,
     slots: Arc<Semaphore>,
     shutdown: CancellationToken,
@@ -64,60 +76,94 @@ impl Job {
 
 impl Runtime {
     #[cfg(feature = "native")]
+    fn select(root: &Path, options: &Options) -> Result<&'static crate::Registration> {
+        crate::Registration::select(crate::COMPILED_BACKENDS, "auto", |backend| {
+            backend.eligible(root, options.clone())
+        })
+    }
+
+    #[cfg(feature = "native")]
     pub fn load(root: &Path, options: Options) -> Result<Self> {
-        Self::load_with::<crate::backend::Model>(root, options)
+        Self::select(root, &options)?.load(root, options)
     }
 
     /// Select the executor at compile time. Only requests and events cross
     /// threads, so the worker can own non-Send device handles and sessions.
     pub fn load_with<B: Backend>(root: &Path, options: Options) -> Result<Self> {
-        let limits = B::LIMITS;
-        ensure!(
-            (1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
-                && (1..=limits.requests).contains(&limits.active),
-            "后端请求和活跃任务上限无效"
-        );
         let start = Instant::now();
         let root = root.to_owned();
-        let (sender, receiver) = mpsc::unbounded_channel();
         let (ready, loaded) = std::sync::mpsc::sync_channel(1);
-        let shutdown = CancellationToken::new();
-        let stop = shutdown.clone();
-        let worker = thread::Builder::new()
-            .name("flux-inference".into())
-            .spawn(move || {
-                let result = Worker::<B>::load(&root, options);
-                match result {
-                    Ok((worker, scheduler)) => {
-                        let info = (
-                            worker.tokenizer.clone(),
-                            worker.options.clone(),
-                            worker.model.borrow().vision_config().is_some(),
-                            // No jobs can acquire permits before the worker starts.
-                            worker.active.available_permits(),
-                        );
-                        if ready.send(Ok(info)).is_ok() {
-                            scheduler
-                                .block_on(LocalSet::new().run_until(worker.run(receiver, stop)));
-                        }
-                    }
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
+        let queue = Queue::start(B::LIMITS, move |jobs, stop| async move {
+            match Worker::<B>::load(&root, options) {
+                Ok(worker) => {
+                    let info = (
+                        worker.tokenizer.clone(),
+                        worker.options.clone(),
+                        worker.model.borrow().vision_config().is_some(),
+                        worker.budget,
+                    );
+                    if ready.send(Ok(info)).is_ok() {
+                        Worker::run(jobs, stop, || Ok(Rc::clone(&worker))).await;
                     }
                 }
-            })?;
-        let (tokenizer, options, supports_images, active_limit) =
+                Err(error) => {
+                    let _ = ready.send(Err(error));
+                }
+            }
+        })?;
+        let (tokenizer, options, supports_images, memory_budget) =
             loaded.recv().map_err(|_| EngineError::Unavailable)??;
         Ok(Self {
             tokenizer,
             supports_images,
             options,
             load_seconds: start.elapsed().as_secs_f64(),
-            active_limit,
-            sender,
-            slots: Arc::new(Semaphore::new(limits.requests)),
-            shutdown,
-            worker: Some(worker),
+            memory_budget,
+            queue,
+        })
+    }
+
+    /// 在推理线程中按请求加载模型。并发会话共享同一份权重。
+    #[cfg(feature = "native")]
+    pub fn on_demand(
+        root: &Path,
+        options: Options,
+        info: &ModelInfo,
+    ) -> Result<impl Engine + use<>> {
+        Self::select(root, &options)?.on_demand(root, options, info)
+    }
+
+    pub(crate) fn on_demand_with<B: Backend>(
+        root: &Path,
+        options: Options,
+        info: &ModelInfo,
+        profile: &BackendProfile,
+    ) -> Result<OnDemand> {
+        // 目录查询只需上下文上限。加载器仍须区分自动选择与显式指定的 MTP。
+        let context_length = options
+            .clone()
+            .resolve_for(root, info, profile)?
+            .context_length;
+        let supports_images = info.supports_images(root)?;
+        let root = root.to_owned();
+        let queue = Queue::start(B::LIMITS, move |jobs, stop| async move {
+            // 队列只留弱引用。最后一个任务完成或取消时，权重和 KV 随 Worker 一起释放。
+            let mut current = std::rc::Weak::new();
+            Worker::run(jobs, stop, || {
+                if let Some(worker) = current.upgrade() {
+                    return Ok(worker);
+                }
+                let worker = Worker::<B>::load(&root, options.clone())?;
+                current = Rc::downgrade(&worker);
+                Ok(worker)
+            })
+            .await;
+        })?;
+        Ok(OnDemand {
+            context_length,
+            supports_images,
+            reasoning_efforts: info.architecture.reasoning_efforts(),
+            queue,
         })
     }
 
@@ -131,7 +177,11 @@ impl Runtime {
 
     /// Maximum active jobs selected at load time, including prefill.
     pub fn active_limit(&self) -> usize {
-        self.active_limit
+        self.memory_budget.active_limit
+    }
+
+    pub fn memory_budget(&self) -> &MemoryBudget {
+        &self.memory_budget
     }
 
     pub fn options(&self) -> &Options {
@@ -146,8 +196,39 @@ impl Runtime {
         cancel: CancellationToken,
     ) -> Result<(Events, oneshot::Receiver<Metrics>)> {
         let (tx, rx) = oneshot::channel();
-        let events = self.enqueue(request, prompt, cache, cancel, Some(tx))?;
+        let events = self
+            .queue
+            .enqueue(request, prompt, cache, cancel, Some(tx))?;
         Ok((events, rx))
+    }
+}
+
+impl Queue {
+    fn start<F: Future<Output = ()>>(
+        limits: Limits,
+        run: impl FnOnce(mpsc::UnboundedReceiver<Job>, CancellationToken) -> F + Send + 'static,
+    ) -> Result<Self> {
+        ensure!(
+            (1..=Semaphore::MAX_PERMITS).contains(&limits.requests)
+                && (1..=limits.requests).contains(&limits.active),
+            "后端请求和活跃任务上限无效"
+        );
+        let scheduler = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .max_blocking_threads(limits.active.min(16))
+            .build()?;
+        let (sender, receiver) = mpsc::unbounded_channel();
+        let shutdown = CancellationToken::new();
+        let stop = shutdown.clone();
+        let worker = thread::Builder::new()
+            .name("flux-inference".into())
+            .spawn(move || scheduler.block_on(LocalSet::new().run_until(run(receiver, stop))))?;
+        Ok(Self {
+            sender,
+            slots: Arc::new(Semaphore::new(limits.requests)),
+            shutdown,
+            worker: Some(worker),
+        })
     }
 
     fn enqueue(
@@ -166,7 +247,7 @@ impl Runtime {
             .map_err(|_| EngineError::Busy)?;
         let (events, rx) = mpsc::channel(EVENT_BUFFER);
         let job = Job {
-            head: decode::output_head(&request, &self.tokenizer),
+            head: Output::Last,
             request,
             raw_prompt,
             cache,
@@ -197,11 +278,29 @@ impl Engine for Runtime {
     }
 
     fn generate(&self, request: GenerateRequest, cancel: CancellationToken) -> Result<Events> {
-        self.enqueue(request, None, true, cancel, None)
+        self.queue.enqueue(request, None, true, cancel, None)
     }
 }
 
-impl Drop for Runtime {
+impl Engine for OnDemand {
+    fn supports_images(&self) -> bool {
+        self.supports_images
+    }
+
+    fn reasoning_efforts(&self) -> &'static [&'static str] {
+        self.reasoning_efforts
+    }
+
+    fn context_length(&self) -> usize {
+        self.context_length
+    }
+
+    fn generate(&self, request: GenerateRequest, cancel: CancellationToken) -> Result<Events> {
+        self.queue.enqueue(request, None, true, cancel, None)
+    }
+}
+
+impl Drop for Queue {
     fn drop(&mut self) {
         self.shutdown.cancel();
         if let Some(worker) = self.worker.take() {
@@ -217,16 +316,23 @@ struct Worker<B: Backend> {
     options: Options,
     cache: PrefixCache<B>,
     active: Arc<Semaphore>,
+    budget: MemoryBudget,
 }
 
 impl<B: Backend> Worker<B> {
-    fn load(root: &Path, options: Options) -> Result<(Self, tokio::runtime::Runtime)> {
-        let scheduler = tokio::runtime::Builder::new_current_thread()
-            .enable_time()
-            .max_blocking_threads(B::LIMITS.active.min(16))
-            .build()?;
-        let tokenizer = Arc::new(Tokenizer::open(root)?);
-        let model = B::load(root, options)?;
+    fn load(root: &Path, options: Options) -> Result<Rc<Self>> {
+        // 分词器只读取检查点的文本元数据，可以和设备初始化并行。
+        // 模型和会话始终留在推理线程，最后一个任务结束时仍可一起释放。
+        let (tokenizer, model) = thread::scope(|scope| -> Result<_> {
+            let tokenizer = thread::Builder::new()
+                .name("flux-tokenizer".into())
+                .spawn_scoped(scope, || Tokenizer::open(root))?;
+            let model = B::load(root, options);
+            let tokenizer = tokenizer
+                .join()
+                .map_err(|_| anyhow::anyhow!("分词器初始化线程异常退出"))??;
+            Ok((Arc::new(tokenizer), model?))
+        })?;
         let options = model.options().clone();
         ensure!(
             options.chunk_size > 0
@@ -237,28 +343,42 @@ impl<B: Backend> Worker<B> {
             "后端返回的序列、分页或解码配置无效"
         );
         let cache = PrefixCache::new(&model, &options);
+        let budget = cache.memory_budget(&model)?;
         let model = Rc::new(RefCell::new(model));
-        let active_limit = cache.active_limit(&model)?;
         let worker = Self {
             model,
             batcher: Batcher::new(),
             tokenizer,
             options,
             cache,
-            active: Arc::new(Semaphore::new(active_limit)),
+            active: Arc::new(Semaphore::new(budget.active_limit)),
+            budget,
         };
-        Ok((worker, scheduler))
+        Ok(Rc::new(worker))
     }
 
-    async fn run(self, mut jobs: mpsc::UnboundedReceiver<Job>, shutdown: CancellationToken) {
-        let worker = Rc::new(self);
+    async fn run(
+        mut jobs: mpsc::UnboundedReceiver<Job>,
+        shutdown: CancellationToken,
+        mut acquire: impl FnMut() -> Result<Rc<Self>>,
+    ) {
         loop {
             tokio::select! {
                 biased;
                 _ = shutdown.cancelled() => break,
                 job = jobs.recv() => {
-                    let Some(job) = job else { break };
-                    let worker = worker.clone();
+                    let Some(mut job) = job else { break };
+                    if job.check().is_err() {
+                        continue;
+                    }
+                    let worker = match acquire() {
+                        Ok(worker) => worker,
+                        Err(error) => {
+                            let _ = job.events.try_send(Err(error));
+                            continue;
+                        }
+                    };
+                    job.head = decode::output_head(&job.request, &worker.tokenizer);
                     tokio::task::spawn_local(async move { worker.dispatch(job).await });
                 }
             }
@@ -274,7 +394,7 @@ impl<B: Backend> Worker<B> {
             _ = cancel.cancelled() => {}
             _ = events.closed() => {}
             _ = async {
-                let mut metrics = Metrics::default();
+                let mut metrics = Metrics { backend: B::NAME, ..Metrics::default() };
                 let result = self.execute(&mut job, &mut metrics).await;
                 if job.cancel.is_cancelled() {
                     return;

@@ -29,6 +29,21 @@ struct Index {
     weight_map: HashMap<String, String>,
 }
 
+impl Index {
+    fn open(root: &Path) -> Result<Self> {
+        Ok(serde_json::from_slice(&fs::read(
+            root.join("model.safetensors.index.json"),
+        )?)?)
+    }
+}
+
+pub(crate) fn has_vision_weights(root: &Path) -> Result<bool> {
+    Ok(Index::open(root)?
+        .weight_map
+        .keys()
+        .any(|name| component(name) == Component::Vision))
+}
+
 #[derive(Deserialize)]
 struct IndexInfo {
     total_shards: Option<usize>,
@@ -193,12 +208,18 @@ pub fn full_attention(layer: usize) -> bool {
     (layer + 1).is_multiple_of(4)
 }
 
+pub fn prepare_cuda(options: &mut crate::execution::Options, mlx: bool) -> Result<()> {
+    ensure!(mlx, "CUDA 后端需要 MLX affine 量化权重");
+    // 每批的 QSA 分数矩阵按上下文容量分配。
+    options.chunk_size = options.chunk_size.min(2048);
+    Ok(())
+}
+
 impl Model {
     pub fn open(root: &Path) -> Result<Self> {
         let (eos, mlx) =
             check_config(root).with_context(|| format!("检查 {} 的模型配置", root.display()))?;
-        let index: Index =
-            serde_json::from_slice(&fs::read(root.join("model.safetensors.index.json"))?)?;
+        let index = Index::open(root)?;
         let files: BTreeSet<_> = index.weight_map.values().collect();
         ensure!(
             index

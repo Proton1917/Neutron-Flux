@@ -1,6 +1,8 @@
 #pragma once
 
 #include "dispatch.h"
+#include "graph_cache.h"
+#include <bitset>
 #include <cuda_runtime.h>
 #include <cuda_bf16.h>
 #include <cublas_v2.h>
@@ -14,9 +16,17 @@
 #include <memory>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+// FP4 vector scaling requires both the conversion header and cuBLASLt 12.8.
+#if __has_include(<cuda_fp4.h>) && (CUBLAS_VER_MAJOR > 12 || (CUBLAS_VER_MAJOR == 12 && CUBLAS_VER_MINOR >= 8))
+#define NFLUX_CUDA_HAS_FP4_LT 1
+#else
+#define NFLUX_CUDA_HAS_FP4_LT 0
+#endif
 
 namespace flux {
 using bf16 = __nv_bfloat16;
@@ -116,8 +126,18 @@ struct LtAlgoKeyHash {
     }
 };
 
+inline KernelLimits kernel_limits(int major) {
+    int device, minor, optin_smem;
+    check(cudaGetDevice(&device));
+    check(cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, device));
+    check(cudaDeviceGetAttribute(&optin_smem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+    return {major, minor, optin_smem};
+}
+
 struct Device {
     const Dispatch dispatch;
+    const KernelLimits limits;
+    const bool fp4_lt_available = NFLUX_CUDA_HAS_FP4_LT && limits.fp4_lt();
     std::unordered_map<LtAlgoKey, cublasLtMatmulAlgo_t, LtAlgoKeyHash> lt_algorithms;
     bool nvfp4_lt_tune = false;
     bool m37_smem_ready = false;
@@ -140,12 +160,15 @@ struct Device {
     bool fast_moe_f16;
     int gdn_state_mode; // 0=FP32, 1=BF16, 2=INT8(默认，实测 1K/4K 128/128 逐 token 一致且省近半显存)
     bool fp8_blk_w8a8;
+    bool lt_pad = false;
+    std::bitset<128> lt_pad_reported;
 
     explicit Device(DeviceCaps caps)
-        : dispatch(caps), stream(caps.major >= 9), aux(caps.major >= 9),
+        : dispatch(caps), limits(kernel_limits(caps.major)), stream(caps.major >= 9), aux(caps.major >= 9),
           blas_ws(64 * 1024 * 1024), scratch_w16(ScratchW16Elems * sizeof(uint16_t)),
           scratch_x16(ScratchX16Elems * sizeof(uint16_t)), scratch_w4(ScratchW4Bytes),
-          scratch_sw4(ScratchSW4Bytes), scratch_x4(ScratchX4Bytes), scratch_sx4(ScratchSX4Bytes),
+          scratch_sw4(fp4_lt_available ? ScratchSW4Bytes : 0),
+          scratch_x4(ScratchX4Bytes), scratch_sx4(ScratchSX4Bytes),
           lt_scales(64), cublas_min_count(65), fp8_cublas_min_count(16), fp4_lt_min_count(16),
           fast_moe_f16(false), gdn_state_mode(2), fp8_blk_w8a8(true) {
         float init_lt[8] = {0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f, 0.f};
@@ -162,6 +185,9 @@ struct Device {
         }
         if (const char *env = std::getenv("NFLUX_FP4_LT_MIN_N")) {
             fp4_lt_min_count = std::atoi(env);
+        }
+        if (const char *env = std::getenv("NFLUX_CUDA_LT_PAD")) {
+            lt_pad = env[0] == '1' && env[1] == '\0';
         }
         if (const char *env = std::getenv("NFLUX_FAST_MOE_F16")) {
             fast_moe_f16 = std::atoi(env) != 0;
@@ -250,7 +276,16 @@ struct DraftLoopGraph {
                 np.conditional.type = cudaGraphCondTypeWhile;
                 np.conditional.size = 1;
                 cudaGraphNode_t cnode = nullptr;
-                check(cudaGraphAddNode(&cnode, outer, nullptr, nullptr, 0, &np));
+                // The root node has no incoming edges. Some headers require
+                // an explicit dependency-data pointer before the edge count.
+                auto add_root = [&](auto add_node) {
+                    if constexpr (std::is_invocable_v<decltype(add_node), cudaGraphNode_t *, cudaGraph_t,
+                                                      std::nullptr_t, size_t, cudaGraphNodeParams *>)
+                        return add_node(&cnode, outer, nullptr, 0, &np);
+                    else
+                        return add_node(&cnode, outer, nullptr, nullptr, 0, &np);
+                };
+                check(add_root(cudaGraphAddNode));
                 cudaGraph_t body = np.conditional.phGraph_out[0];
                 check(cudaStreamBeginCaptureToGraph(gpu.stream, body, nullptr, nullptr, 0,
                                                     cudaStreamCaptureModeThreadLocal));

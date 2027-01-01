@@ -27,7 +27,7 @@ Both the G4 and a 48 GiB M4 Pro processed **262,016 input tokens and generated 1
 Use Rust 1.90 or newer. Cargo builds one native backend into `nflux` for the target platform.
 
 * **Apple Silicon** requires an Xcode installation that supports Metal 3.2. If `xcrun metal --version` reports a missing component, run `xcodebuild -downloadComponent MetalToolchain`.
-* **Linux with NVIDIA** requires the CUDA toolkit, cuBLAS and a supported C++17 host compiler. We tested CUDA 13 on an RTX PRO 6000 Blackwell Server Edition. Set `CUDA_HOME` if the toolkit lives outside `/usr/local/cuda`. When building without a visible GPU, set `NFLUX_CUDA_ARCH` to the target architecture, such as `sm_120`.
+* **Linux with NVIDIA** requires the CUDA toolkit, cuBLAS and a supported C++17 host compiler. We tested CUDA 13 on an RTX PRO 6000 Blackwell Server Edition and CUDA 12.8 and 13.2 on an [RTX 5090](docs/BENCHMARKS.md#rtx-5090). The [build](docs/CUDA.md#build-and-run) finds `nvcc` via `CUDA_HOME`, then `PATH`, then `/usr/local/cuda`. It targets visible GPUs by default. For cross-compilation, set `NFLUX_CUDA_ARCH` to the deployment target, such as `sm_120`.
 
 ```sh
 git clone https://github.com/Proton1917/Neutron-Flux.git
@@ -35,11 +35,14 @@ cd Neutron-Flux
 cargo build --release --locked
 export PATH="$PWD/target/release:$PATH"
 nflux backends
+nflux devices
 ```
 
 Use `release` for profiling with source line information. For distribution, run `cargo build --profile dist --locked` and use `target/dist/nflux`. Both profiles use the same optimizations. The linker strips symbols from the distribution binary.
 
-`nflux backends` prints the [backend profile](#backend-support) as JSON without opening a checkpoint or initializing a GPU. Check the KV formats and decoders for your architecture, then use `nflux inspect --model "$MODEL"` to check the local weights, tokenizer and device.
+`nflux backends` prints the [backend profile](#backend-support) as JSON without opening a checkpoint or initializing a GPU. `nflux devices` lists devices visible to this process, the default device, memory information and any availability errors.
+
+Use `nflux inspect --model "$MODEL" --kv bf16 --decode mtp` to check a local checkpoint. The `compatibility` object reports the model and device checks separately, the requested and resolved options, and any rejection reasons. The `memory_estimate` object shows the logical KV capacity when the page layout is known. Use `run --stats` to see the [memory budget](docs/MEMORY.md) after loading. A successful check does not reserve memory for a session. Inspect `compatibility.compatible` before starting inference.
 
 Point `MODEL` at a local checkpoint. Keep its index, weight shards, configuration and tokenizer together. The architecture comes from `config.json`. Inference runs without Python or the MLX runtime.
 
@@ -64,7 +67,9 @@ Omit `--prompt` for an interactive session. Use `/clear` to start a fresh conver
 nflux serve --model "$MODEL" --port 8080
 ```
 
-The server listens on loopback. Discover its model ID with the SDK, then stream a response.
+The server listens on loopback. Add `--on-demand` to load weights on the first inference request and release them along with the KV cache when the last job finishes. Health checks and model discovery keep the weights unloaded. [macOS socket activation](docs/API.md#按需加载) can also start the server on the first connection.
+
+Discover the model ID with the SDK, then stream a response.
 
 ```python
 from openai import OpenAI
@@ -123,7 +128,7 @@ Use `low` for a faster preview or `high` for fine print. [Image input and cachin
 
 ### Backend support
 
-`nflux backends` returns a JSON array. The `name` field gives the value this build accepts for `--backend`. The `ple` field lists sparse embedding read modes. Each entry in `models` maps architectures to valid `--kv` and `--decode` choices.
+`nflux backends` returns a JSON array. The `name` field identifies a compiled backend. The default `--backend auto` selects a compatible executor at startup. An explicit name pins the executor. The `ple` field lists sparse embedding read modes. Each entry in `models` maps architectures to valid `--kv` and `--decode` choices.
 
 | Platform and backend | Architecture | KV cache | Decoders |
 | --- | --- | --- | --- |

@@ -9,7 +9,7 @@ mod trace;
 mod vision;
 mod weights;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, ensure};
 use flux_models::{
@@ -33,6 +33,7 @@ use vision::Vision;
 use weights::{Embedding, Mapped};
 
 const WIDTH: usize = HIDDEN * STREAMS;
+const PLE_HISTORY_BYTES: usize = 32 * WIDTH * size_of::<f32>();
 const PLE_LAYER: usize = 1;
 
 #[derive(Clone, Copy)]
@@ -187,10 +188,14 @@ impl State {
             + self.deferred.as_ref().map_or(0, |v| v.data.len())
             + self.conv.len()
             + self.ple_history.len()
-            + self.kv.len() * (12 * 128 * 4 + self.tokens.len().div_ceil(PAGE_TOKENS) * 8)
+            + self
+                .kv
+                .iter()
+                .map(AttentionState::private_bytes)
+                .sum::<usize>()
             + self.tokens.capacity() * 4
             + self.draft.as_ref().map_or(0, DFlashSession::bytes)
-            + usize::from(self.mtp.is_some()) * WIDTH * 4
+            + self.mtp.as_ref().map_or(0, MtpState::private_bytes)
     }
 
     pub(crate) fn fork(&self, gpu: &Gpu) -> Result<Self> {
@@ -249,6 +254,8 @@ pub struct Qwen4 {
     linear: usize,
     full: usize,
     pub(crate) resident_expert_layers: usize,
+    pub(crate) wired_before: usize,
+    first_balance: bool,
     growth_cooldown: u8,
     staging: Option<std::rc::Rc<moe::Staging>>,
     work: Work,
@@ -257,33 +264,53 @@ pub struct Qwen4 {
     pending: Option<PendingBlock>,
 }
 
+pub(crate) fn draft_weights(options: &Options) -> Result<Option<(PathBuf, usize)>> {
+    if !matches!(options.decode, DecodeMode::Dflash2 | DecodeMode::Auto) {
+        return Ok(None);
+    }
+    let directory = options.draft.as_deref().context("缺少草稿模型目录")?;
+    dflash::validate_config(directory)?;
+    let path = directory.join("model.safetensors");
+    let file = std::fs::metadata(&path).with_context(|| format!("读取 {}", path.display()))?;
+    ensure!(
+        file.is_file() && file.len() > 0,
+        "无效的 DFlash2 权重文件 {}",
+        path.display()
+    );
+    Ok(Some((path, file.len() as usize)))
+}
+
+pub(crate) fn kv_layout(options: &Options) -> flux_models::backend::KvLayout {
+    let layers = (0..LAYERS).filter(|&i| full_attention(i)).count()
+        + usize::from(options.decode == DecodeMode::Mtp);
+    flux_models::backend::KvLayout {
+        page_tokens: PAGE_TOKENS,
+        page_bytes: layers * attention::page_bytes(options.kv),
+    }
+}
+
 impl Qwen4 {
     pub(crate) fn load(root: &Path, gpu: Gpu, options: Options) -> Result<Self> {
         let model = Checkpoint::open(root)?;
         let use_mtp = options.decode == DecodeMode::Mtp;
-        let extra = match options.decode {
-            DecodeMode::Mtp => model.stats.mtp,
-            DecodeMode::Dflash2 | DecodeMode::Auto => std::fs::metadata(
-                options
-                    .draft
-                    .as_deref()
-                    .context("缺少草稿模型目录")?
-                    .join("model.safetensors"),
-            )?
-            .len() as usize,
-            DecodeMode::Plain => 0,
+        let draft = draft_weights(&options)?;
+        let extra = if use_mtp {
+            model.stats.mtp
+        } else {
+            draft.as_ref().map_or(0, |(_, bytes)| *bytes)
         };
-        let kv_layers = (0..LAYERS).filter(|&i| full_attention(i)).count() + usize::from(use_mtp);
-        let kv_bytes = kv_layers
-            * options.context_length.div_ceil(PAGE_TOKENS)
-            * attention::page_bytes(options.kv);
+        let kv_bytes = kv_layout(&options)
+            .bytes_for(options.context_length)
+            .context("Qwen4 KV 字节数超出地址空间")?;
         let reserve =
             kv_bytes + options.ple_cache_bytes + (1 << 30) + options.chunk_size * (384 << 10);
         let required = model.stats.text - model.stats.embedding + extra;
-        let budget = crate::Memory::weight_budget(required, reserve)?;
         let layer_bytes = moe::routed_bytes(model.mlx());
+        // 主干和单层专家暂存区能放下时即可启动。常驻层数仍由实际预算决定。
+        let minimum = required.saturating_sub((LAYERS - 1) * layer_bytes);
+        let (budget, wired_before) = crate::Memory::weight_budget(minimum, reserve)?;
         ensure!(
-            required.saturating_sub((LAYERS - 1) * layer_bytes) <= budget,
+            minimum <= budget,
             "当前内存不足以同时容纳主干、专家暂存区和 KV 缓存，请缩短上下文或选用 INT8 KV"
         );
         let paged = if required > budget {
@@ -307,14 +334,9 @@ impl Qwen4 {
             None
         };
         let head = weights.matrix("lm_head", VOCAB, HIDDEN)?;
-        let draft = match options.decode {
-            DecodeMode::Dflash2 | DecodeMode::Auto => Some(DFlash::load(
-                &gpu,
-                options.draft.as_deref().context("缺少草稿模型目录")?,
-                &embedding,
-            )?),
-            DecodeMode::Plain | DecodeMode::Mtp => None,
-        };
+        let draft = draft
+            .map(|(path, _)| DFlash::load(&gpu, &path, &embedding))
+            .transpose()?;
         let mtp = use_mtp
             .then(|| Mtp::load(&gpu, &weights, &embedding))
             .transpose()?;
@@ -374,6 +396,8 @@ impl Qwen4 {
             linear,
             full,
             resident_expert_layers: resident,
+            wired_before,
+            first_balance: true,
             growth_cooldown: 0,
             staging,
             work,
@@ -394,11 +418,13 @@ impl Qwen4 {
             return Ok(());
         }
         let bytes = moe::routed_bytes(true);
-        // 保留至少两个专家层的安全余量，缩减后进入冷却期避免在临界内存处反复震荡。
+        // 连续解码时系统归还固定页和压缩器读数都有滞后。至少留四层余量，
+        // 不足时退到五层以上，且等待余量超过八层才重新增加映射。
         let current = self.resident_expert_layers;
-        if headroom < remaining + 2 * bytes && current > 0 {
+        let initial = std::mem::take(&mut self.first_balance);
+        if headroom < remaining + 4 * bytes && current > 0 {
             self.last_image = None;
-            let drop = (remaining + 3 * bytes - headroom).div_ceil(bytes)
+            let drop = (remaining + 5 * bytes - headroom).div_ceil(bytes)
                 + usize::from(self.staging.is_none());
             if self.staging.is_none() {
                 self.staging = Some(std::rc::Rc::new(moe::Staging::new(&self.gpu, true)?));
@@ -413,12 +439,17 @@ impl Qwen4 {
         } else if allow_growth && current < LAYERS {
             if self.growth_cooldown > 0 {
                 self.growth_cooldown -= 1;
-            } else if headroom > remaining + 5 * bytes {
-                // macOS 固定映射页与压缩器回收均有滞后，每次最多递增两层以平滑内存波动。
-                let count = ((headroom - remaining - 4 * bytes) / bytes)
-                    .div_ceil(2)
-                    .min(2);
-                let target = LAYERS.min(current + count);
+            } else if headroom > remaining + 8 * bytes {
+                // 初次分配时净增不超过 4 GiB，其余调整每批净增至多两层。
+                let limit = if initial { (4usize << 30) / bytes } else { 2 };
+                let count = ((headroom - remaining) / bytes - 7).min(limit);
+                // 暂存区本身占整整一层。仅剩最后一层时直接映射它并释放暂存区，
+                // 避免每轮为这一层等待 GPU 路由和复制专家权重。
+                let target = if current + count >= LAYERS - 1 {
+                    LAYERS
+                } else {
+                    current + count
+                };
                 while self.resident_expert_layers < target {
                     self.layers[self.resident_expert_layers]
                         .moe
@@ -453,6 +484,14 @@ impl Qwen4 {
         Ok(freed)
     }
 
+    pub(crate) fn session_base_bytes(&self) -> usize {
+        self.linear * (gdn::STATE_BYTES + gdn::HISTORY_BYTES)
+            + self.full * AttentionState::BASE_BYTES
+            + PLE_HISTORY_BYTES
+            + usize::from(self.mtp.is_some()) * MtpState::BASE_BYTES
+            + usize::from(self.draft.is_some()) * DFlashSession::BASE_BYTES
+    }
+
     pub(crate) fn session(&self) -> Result<State> {
         let kv = (0..self.full)
             .map(|_| AttentionState::new(&self.gpu, self.options.context_length, self.options.kv))
@@ -464,7 +503,7 @@ impl Qwen4 {
             recurrent: self.gpu.alloc(self.linear * gdn::STATE_BYTES)?,
             deferred: None,
             conv: self.gpu.alloc(self.linear * gdn::HISTORY_BYTES)?,
-            ple_history: self.gpu.alloc(32 * WIDTH * 4)?,
+            ple_history: self.gpu.alloc(PLE_HISTORY_BYTES)?,
             kv,
             draft: self
                 .draft
@@ -502,6 +541,7 @@ impl Qwen4 {
         cache: bool,
         check: &impl Fn() -> Result<()>,
     ) -> Result<()> {
+        self.first_balance = false;
         let encoder = self.vision.as_ref().context("该模型未提供视觉编码器")?;
         let positions = attention::Positions::new(&self.gpu, images)?;
         // 全部图片决定 M-RoPE 的偏移，历史图片的特征已经进入缓存。
@@ -826,10 +866,6 @@ impl Qwen4 {
         } else {
             VOCAB
         };
-        let head = Matrix {
-            outputs,
-            ..self.head.clone()
-        };
         if let Some(model) = &self.mtp {
             let mtp = state.mtp.as_mut().context("当前会话没有 MTP 缓存")?;
             ensure!(
@@ -837,12 +873,24 @@ impl Qwen4 {
                 "MTP 缓存与主模型位置有差异"
             );
             ensure!((anchor as usize) < VOCAB, "MTP 锚点超出词表");
+            if temperature == 0.0
+                && let Some(proposal) = mtp::lookup(&state.tokens, anchor, plan)
+            {
+                // 与单步前向一样，验证时再从主干特征一起写入锚点和后续位置的 MTP KV。
+                return Ok(proposal);
+            }
+            let head =
+                mtp::DraftHead::new(&self.head, outputs, &state.tokens, anchor, temperature > 0.);
             return model.propose(
                 &self.gpu, &self.work, mtp, &head, anchor, sampling, uniforms, plan,
             );
         }
         let model = self.draft.as_ref().context("当前解码方式缺少草稿模型")?;
         let draft = state.draft.as_ref().context("会话缺少草稿缓存")?;
+        let head = Matrix {
+            outputs,
+            ..self.head.clone()
+        };
         ensure!(
             draft.position() == state.tokens.len(),
             "草稿缓存与主模型位置有差异"

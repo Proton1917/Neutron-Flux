@@ -30,6 +30,21 @@ impl Limits {
     }
 }
 
+/// A snapshot taken after model loading, before any request is accepted.
+/// Page storage is a logical capacity. It is allocated as requests grow.
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryBudget {
+    pub recommended_bytes: usize,
+    pub allocated_bytes: usize,
+    pub ple_cache_bytes: usize,
+    pub session_base_bytes: Option<usize>,
+    pub kv: flux_models::backend::KvLayout,
+    pub context_kv_bytes: usize,
+    /// Only recorded when the backend opts into load-time sizing.
+    pub admission_bytes: Option<usize>,
+    pub active_limit: usize,
+}
+
 /// Length counts committed tokens. Shared KV pages are excluded from private bytes.
 pub trait SessionState {
     fn len(&self) -> usize;
@@ -52,6 +67,12 @@ pub trait MemoryPolicy {
     /// opts into sizing the worker once after load. None keeps the static limit.
     fn session_base_bytes(&self) -> Option<usize> {
         None
+    }
+
+    /// How far a KV append may write back into the committed prefix, in tokens.
+    /// A fork must also copy any shared pages containing those positions.
+    fn kv_write_lookback(&self) -> usize {
+        0
     }
 
     /// Headroom for KV growth may need to account for mapped, nonresident weights.
@@ -78,6 +99,10 @@ pub trait MemoryPolicy {
 pub trait Backend: MemoryPolicy + Sized + 'static {
     type Session: SessionState;
     const LIMITS: Limits;
+    /// Used only by profiling reports for device-specific allocation counters.
+    const NAME: &'static str = "device";
+    /// Prefill can return the last row's masked greedy token directly.
+    const GREEDY_PREFILL: bool = false;
 
     /// Resolve options against the checkpoint and backend before allocating.
     fn load(root: &Path, options: Options) -> Result<Self>;
@@ -177,6 +202,14 @@ pub trait Backend: MemoryPolicy + Sized + 'static {
     }
     fn supports_batched_mtp(&self) -> bool {
         false
+    }
+    /// Number of sessions that can be proposed and verified together.
+    fn max_spec_batch(&self) -> usize {
+        if self.supports_batched_mtp() {
+            self.max_batch()
+        } else {
+            0
+        }
     }
     fn speculate_batch_greedy(
         &mut self,

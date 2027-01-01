@@ -259,6 +259,80 @@ SMALL_BATCH("affine4_two_split", 2, 2, 4)
 SMALL_BATCH("affine4_three_split", 3, 2, 4)
 SMALL_BATCH("affine4_four_split", 4, 2, 4)
 
+// 同一批输入的四个投影共用一次调度。宽投影每个 SIMD 组负责一组列，
+// GDN 的两个窄门控投影沿 K 分四段，保留单独投影的累加次序。
+template<uint Rows, uint Cols, bool Gates>
+kernel void affine4_inputs(
+    device const uint *w0 [[buffer(0)]], device const bfloat *s0 [[buffer(1)]],
+    device const bfloat *b0 [[buffer(2)]], device float *y0 [[buffer(3)]],
+    device const uint *w1 [[buffer(4)]], device const bfloat *s1 [[buffer(5)]],
+    device const bfloat *b1 [[buffer(6)]], device float *y1 [[buffer(7)]],
+    device const uint *w2 [[buffer(8)]], device const bfloat *s2 [[buffer(9)]],
+    device const bfloat *b2 [[buffer(10)]], device float *y2 [[buffer(11)]],
+    device const uint *w3 [[buffer(12)]], device const bfloat *s3 [[buffer(13)]],
+    device const bfloat *b3 [[buffer(14)]], device float *y3 [[buffer(15)]],
+    device const float4 *x [[buffer(16)]], device const float4 *pairs [[buffer(17)]],
+    device const float *sums [[buffer(18)]], constant uint *dims [[buffer(19)]],
+    uint2 block [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
+    uint sg [[simdgroup_index_in_threadgroup]]) {
+    uint n = dims[0], k = dims[1];
+    uint end0 = dims[2], end1 = end0 + dims[3], end2 = end1 + dims[4];
+    uint split = end1 / (Cols * 4);
+    // 五、六行的宽投影分两批各三行，窄投影仍按最多四行一批处理。
+    constexpr uint GateRows = Rows < 3 ? Rows : 4;
+    threadgroup float partial[GateRows * 2 * 4];
+    if (Gates && block.x >= split) {
+        bool left = block.x - split < dims[4] / 2;
+        uint col = block.x - split - (left ? 0 : dims[4] / 2);
+        short_product<GateRows, 2, 4, false>(left ? w2 : w3, left ? s2 : s3, left ? b2 : b3,
+            x, left ? y2 : y3, uint4(k, left ? dims[4] : dims[5], n, 64),
+            uint2(block.y, col), lane, sg, partial);
+        return;
+    }
+    uint col = (block.x * 4 + sg) * Cols;
+    uint part = col < end0 ? 0 : (Gates || col < end1) ? 1 : col < end2 ? 2 : 3;
+    uint start = part == 0 ? 0 : part == 1 ? end0 : part == 2 ? end1 : end2;
+    auto w = part == 0 ? w0 : part == 1 ? w1 : part == 2 ? w2 : w3;
+    auto s = part == 0 ? s0 : part == 1 ? s1 : part == 2 ? s2 : s3;
+    auto b = part == 0 ? b0 : part == 1 ? b1 : part == 2 ? b2 : b3;
+    auto y = part == 0 ? y0 : part == 1 ? y1 : part == 2 ? y2 : y3;
+    short_product<Rows, Cols, 1, false, (Rows >= 3)>(w, s, b, Rows >= 3 ? pairs : x,
+        y, uint4(k, dims[2 + part], n, 64), uint2(block.y, (col - start) / Cols), lane, 0,
+        nullptr, sums);
+}
+
+#define INPUTS_IMPL(NAME, M, N, GATES) \
+    template [[host_name(NAME)]] kernel void affine4_inputs<M, N, GATES>( \
+        device const uint *, device const bfloat *, device const bfloat *, device float *, \
+        device const uint *, device const bfloat *, device const bfloat *, device float *, \
+        device const uint *, device const bfloat *, device const bfloat *, device float *, \
+        device const uint *, device const bfloat *, device const bfloat *, device float *, \
+        device const float4 *, device const float4 *, device const float *, constant uint *, \
+        uint2, uint, uint);
+INPUTS_IMPL("gdn_inputs_one", 1, 2, true)
+INPUTS_IMPL("gdn_inputs_two", 2, 4, true)
+INPUTS_IMPL("gdn_inputs_three", 3, 4, true)
+INPUTS_IMPL("gdn_inputs_four", 4, 4, true)
+INPUTS_IMPL("attn_inputs_one", 1, 2, false)
+INPUTS_IMPL("attn_inputs_two", 2, 4, false)
+INPUTS_IMPL("attn_inputs_three", 3, 4, false)
+INPUTS_IMPL("attn_inputs_four", 4, 4, false)
+
+// 草稿词表按原编号递增排列，每页 512 行。只平移权重的行地址，
+// 输出仍连续写入，因而可以沿用现有的 Top-K 内核和归约顺序。
+kernel void affine4_draft_pages(device const uint *words [[buffer(0)]],
+                                device const bfloat *scales [[buffer(1)]],
+                                device const bfloat *biases [[buffer(2)]],
+                                device const float4 *x [[buffer(3)]],
+                                device float *out [[buffer(4)]],
+                                constant uint *params [[buffer(5)]],
+                                uint2 block [[threadgroup_position_in_grid]],
+                                uint lane [[thread_index_in_simdgroup]]) {
+    uint offset = params[2 + (block.y * 2) / 512] * params[0];
+    short_product<1, 2, 1, false>(words + offset / 8, scales + offset / 64, biases + offset / 64,
+                                  x, out, uint4(params[0], params[1], 1, 64), block, lane, 0, nullptr);
+}
+
 inline float2 affine_pair(uint2 pack, uint index) {
     return float2((pack >> (4 * index)) & 15u);
 }

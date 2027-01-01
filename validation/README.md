@@ -15,6 +15,37 @@ cmp target/release/backends.json target/dist/backends.json
 
 两份能力表应一致，发布版主程序应更小。Linux 上可用 `readelf -SW` 检查两个文件，确认 `release` 保留 `.debug_line`，`dist` 已去除主程序的调试段和静态符号表。
 
+## 设备与配置
+
+先核对构建支持的后端，再检查当前默认设备与实际模型参数。以下命令只读取本地模型。选择支持 MTP 的检查点作为正例。
+
+```sh
+nflux backends
+nflux devices
+nflux inspect --model "$MODEL" --kv bf16 --decode mtp
+```
+
+在 CUDA 主机上，用 `CUDA_VISIBLE_DEVICES='' nflux devices` 检查不可用原因。再用相同环境运行 `inspect`，验证 `compatibility.model_compatible` 保持原值、`device_available` 和 `compatible` 均为假。Qwen4 MoE 在 CUDA 上请求 `--kv fp8` 时，设备可以正常可用，模型检查应拒绝该选项。在 Metal 上核对系统默认设备和统一内存信息。检查通过后用 `nflux run` 实际加载。
+
+## 生成序列对照
+
+用同一份权重、分词器、输入文件、基准 ID 和长度顺序运行两份语料基准。以下示例在同一设备对比普通解码和 MTP，也可以使用不同设备各自生成的结果。基准 ID 只标记输入前缀，复测时仍需确保语料与检查点相同。
+
+```sh
+mkdir -p .work
+for decode in plain mtp; do
+    nflux bench --backend auto --model "$MODEL" --suite corpus --decode "$decode" \
+        --kv bf16 --context-length 4096 --chunk-size 1024 --lengths 256,1024 \
+        --input-file crates/flux-cuda/kernels/network.cuh --output-tokens 64 \
+        --benchmark-id 3b3ba19b-a662-4d83-9339-6a365328364b > ".work/$decode.json"
+done
+python3 -B validation/compare_generations.py .work/plain.json .work/mtp.json
+```
+
+[比较程序](compare_generations.py)按执行顺序核对 KV 格式、分块、上下文、基准标识、实际输入输出数量和空缓存状态。退出码 0 表示所有输出相同，1 表示有分歧并给出首个不同位置和词元，2 表示报告缺失或条件不可比较。位置从 1 开始。生成相同不等于中间状态也相同，还需运行跨页、分叉和部分提交测试。
+
+[逐行数值比较](logits.rs)用于 Metal 与 CUDA 的设备测试，检查行数、词表宽度、非有限值、首选词及最坏相对 L2。每个调用方保留原有的精度门槛。Metal 的跨页 MTP 测试逐值核对普通步骤和验证块，另将预检页布局及空会话预算同真实设备缓冲区核对。
+
 ## 共享运行时
 
 在仓库根目录分别执行以下命令。第一条检查模型与后端选项的组合，第二条关掉 `flux-runtime` 的默认 `native` 特性，用确定性测试后端运行请求。两条命令均可在没有 CUDA 或 Metal SDK 的环境中单独运行。
@@ -80,7 +111,7 @@ python -B validation/metal_prefill.py --model "$MODEL" --input-file "$CORPUS" \
 
 ## CUDA 调度对照
 
-在仓库根目录用 C++17 编译器检查[调度阈值](cuda_dispatch.cpp)。这一步可在没有 GPU 和 CUDA SDK 的机器上运行。测试覆盖 188 SM 的基线、模拟的 170 SM 配置、未知参数回退、BF16 写回、条带对齐和容量边界。
+在仓库根目录用 C++17 编译器检查[调度阈值](cuda_dispatch.cpp)。这一步可在没有 GPU 和 CUDA SDK 的机器上运行。测试覆盖 188 SM 的基线、模拟的 170 SM 配置、未知参数回退、低精度指令与共享内存的能力边界、BF16 写回、条带对齐和容量边界。
 
 ```sh
 mkdir -p .work
@@ -96,6 +127,82 @@ python -B validation/cuda_dispatch.py --model "$MODEL" --input-file "$CORPUS" \
 ```
 
 [对照脚本](cuda_dispatch.py)分别以 `NFLUX_CUDA_DISPATCH=baseline` 和 `auto` 启动独立进程。每档长度预热一次，计时轮次取中位数。脚本核对设备、配置、空缓存状态及所有贪心输出 ID。若出现差异，脚本报告首个分歧位置并以非零状态退出。核对通过后输出首 token 延迟、预填充和生成吞吐。支持 MTP 的模型可改用 `--decode mtp` 重测。
+
+### 跨进程重现贪心输出
+
+用 `--experiment replay` 在相同设备与调度下启动四个独立进程，检查每个长度的预热和计时轮的所有输出 ID。包含逐张量 FP8 权重时，较长输入可覆盖 cuBLASLt 候选选择。用支持 MTP 的检查点分别运行两种模式。脚本在各模式内比较进程，模式之间的输出仍需独立核对。
+
+```sh
+for decode in plain mtp; do
+    python3 -B validation/cuda_dispatch.py --experiment replay --model "$MODEL" \
+        --input-file crates/flux-cuda/kernels/network.cuh --lengths 256,1024 \
+        --output-tokens 64 --context-length 4096 --chunk-size 1024 --kv bf16 \
+        --decode "$decode" --repeats 3
+done
+```
+
+## CUDA 草稿循环图
+
+在目标 GPU 上运行[条件图测试](cuda_draft_loop.cu)，无需模型权重。测试通过 `DraftLoopGraph::submit` 捕获单线程计数内核，依次上传 1、5、7、2、1 作为循环次数。每次提交后，GPU 回读的计数应等于本次目标，五次提交合计只捕获一次。切换 CUDA 工具链后重新编译并运行，检查当前头文件的 `cudaGraphAddNode` 调用和图重放。
+
+```sh
+mkdir -p .work
+nvcc -std=c++17 -O2 -arch=native validation/cuda_draft_loop.cu \
+  -lcublas -lcublasLt -o .work/cuda_draft_loop
+.work/cuda_draft_loop
+```
+
+## CUDA 分页与投影补齐
+
+Qwen4 的 8 位路由投影保留原始仿射参数和双段输入。用 Qwen4-35B-A3B-Unbound MLX 4-bit v1.4 对照首层 256 个位置的专家集合。参考程序用 FP32 计算前序激活，再以 FP64 计算路由分数，并记录第八名和第九名的差值。
+
+```sh
+export NEUTRON_FLUX_ROUTER_REFERENCE="$PWD/.work/qwen4-router.safetensors"
+python -B validation/qwen4_router_reference.py --model "$MODEL" --out "$NEUTRON_FLUX_ROUTER_REFERENCE"
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-cuda --lib \
+  compare_first_layer_router -- --ignored --nocapture
+```
+
+单独比较 Rust 与 CUDA C++ 内核时，按 [RTX 5090 算子对照](cuda-rust/README.md) 构建实验程序。实验依赖与主工作区分开。
+
+先在主机上检查分片范围、图键、满表淘汰、交替图重放的准入策略以及投影补齐的几何和容量边界。
+
+```sh
+mkdir -p .work
+for test in decode_plan graph_cache cuda_lt_padding; do
+  c++ -std=c++17 -O2 "validation/$test.cpp" -o ".work/$test" && ".work/$test" || exit 1
+done
+```
+
+将 `MODEL` 指向标准后端支持的检查点，按[数值对照流程](../docs/CUDA.md#validation-on-a-cuda-host)准备匹配的 `NEUTRON_FLUX_STD_REFERENCE`。以下测试用相同批次比较直接执行与 CUDA Graph，覆盖写时复制、分片切换、跨页续写和动态屏蔽。每次只修改一种配置，按检查点支持的 KV 格式选取测试项。切换页长会重新编译 CUDA 后端。
+
+```sh
+for page in 32 64 128 256; do
+  for kv in bf16 fp8; do
+    NFLUX_CUDA_KV_PAGE_TOKENS="$page" NEUTRON_FLUX_MODEL="$MODEL" NEUTRON_FLUX_KV="$kv" \
+      cargo test --release --locked -p flux-cuda --lib standard_ -- \
+        --ignored --nocapture --test-threads=1 || exit 1
+  done
+done
+```
+
+在目标 GPU 上运行[低精度投影测试](cuda_lt_padding_device.cu)。测试遍历 65,536 对 E4M3 编码，逐位比较 FP16 展开结果和 CUDA 官方转换，并用 CPU 参考值核对 FP8 矩阵乘法和未补齐的投影结果。设备和工具链支持相应的 cuBLASLt 路径时，测试还会比较显式补零与自动补齐，检查有效行、尾部保护值与图重放。再选用直连 FP4 或逐张量 FP8 检查点，准备 63 个输入位置的 FP32 参考，分别用 `NFLUX_CUDA_LT_PAD=0` 和 `1` 跑上述标准模型测试。需要检查专家路由的模型还应按对应后端的真实权重流程核对路由与状态。
+
+```sh
+nvcc -std=c++17 -O2 -arch=native validation/cuda_lt_padding_device.cu \
+  -lcublas -lcublasLt -o .work/lt_device
+.work/lt_device
+```
+
+数值检查通过后，用同一版本的 release 程序对照补齐开关。脚本逐个长度核对实际命中记录及贪心 token ID，热身后报告首 token 延迟、预填充和生成速度的中位数。任一长度回退或输出分歧都会中止比较。
+
+```sh
+cargo build --release --locked
+python -B validation/cuda_dispatch.py --experiment lt-pad --model "$MODEL" \
+  --input-file "$CORPUS" --lengths 31,47,63,95,127 --decode plain --kv bf16 --repeats 5
+```
+
+对默认路径的改动，另用相同工具链构建父提交，在同一设备上固定输入、并发、KV 格式和缓存状态，比较跨页长短混排与共享前缀负载。分开记录首 token 延迟、单请求速度、总吞吐、KV 页分配量和设备峰值显存。`NFLUX_CUDA_DISPATCH=baseline` 仅切换原有设备调度策略。
 
 ## NVFP4 实验
 
@@ -135,10 +242,14 @@ python -B validation/cuda_dispatch.py --experiment nvfp4-mtp --model "$MODEL" --
 
 ## Qwen4 文本前向参考计算
 
-在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
+在安装好 Rust 和 Metal 工具链的 Mac 上，将 `MODEL` 指向带有 MTP 预测头的 MLX MoE 权重目录。第一条命令逐行比较分块验证与单步计算的全部 logits，并检查部分提交后的续写。第二条命令核对 MTP 词表分页、GPU Top-K 和历史匹配后的部分提交。第三条命令检查不同层覆盖同一专家暂存槽位后，路由和输出是否仍与常驻专家一致。第四条使用 1 至 8 行真实词嵌入，逐项比对 Gated DeltaNet 和全注意力合并前后的四个输入投影。第五条检查 GPU Top-K 对跨块并列值、屏蔽项和尾块的处理。最后一条只有在使用外置草稿时才需要，它会逐层比较整块提交和单步提交写入的草稿 KV，默认读取主模型同级的 `Dflash2/` 目录，也可以用环境变量 `NEUTRON_FLUX_DRAFT` 指定另一份草稿。
 
 ```sh
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --test verify -- --ignored
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib qwen4::mtp::tests -- --include-ignored --test-threads=1
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib staged_experts_match_resident_after_slot_reuse -- --ignored
+NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib joint_inputs_match_separate_projections -- --ignored
+cargo test --release --locked -p flux-metal --lib top_k_breaks_ties_across_tiles_and_masks_tail -- --ignored
 NEUTRON_FLUX_MODEL="$MODEL" cargo test --release --locked -p flux-metal --lib dflash_full_commit_matches_single_step_cache -- --ignored
 ```
 
@@ -205,6 +316,8 @@ python -B validation/long_context.py --model "$MODEL" --input-file "$CORPUS" --p
 ```
 
 普通模式检查三处独立检索、两路并发共享、函数工具、断流后恢复、跨段联合提取和 `previous_response_id` 续答。Pro 模式要求两条探索路线和一次汇总的总输入量达到三份文档的规模，且至少复用一份文档的 token。实际共享量来自响应的 Usage 字段。
+
+对使用 `nflux serve --on-demand` 启动的独立服务，运行 `python -B validation/openai_sdk.py --on-demand --cases chat vision responses-tool cancel pro`。文字与图片续聊应返回正确内容，独立请求之间的 `cached_tokens` 应为零。并发请求仍可共享前缀。常驻服务省略 `--on-demand`，检查前缀复用。
 
 ## 图文输入
 

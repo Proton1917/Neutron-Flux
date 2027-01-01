@@ -2,7 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::executor::{Backend, SessionState};
+use crate::executor::{Backend, MemoryBudget, SessionState};
 use crate::radix::RadixTree;
 use anyhow::{Context, Result};
 use flux_models::execution::{Options, Output};
@@ -69,9 +69,11 @@ pub(crate) struct PrefixCache<B: Backend> {
     chunk: usize,
     page_tokens: usize,
     page_bytes: usize,
+    write_lookback: usize,
     context_pages: usize,
     limit: usize,
     reserved: Cell<usize>,
+    last_balance: Cell<Instant>,
     released: Notify,
 }
 
@@ -79,7 +81,10 @@ pub(crate) struct Active<'a, B: Backend> {
     pub(crate) session: Option<B::Session>,
     pub(crate) logits: Scores,
     pub(crate) cached: usize,
-    reservation: usize,
+    // Outstanding pages form [first_page, planned_pages). Shared writable
+    // tails stay reserved until the backend actually materializes a private copy.
+    first_page: usize,
+    planned_pages: usize,
     owner: &'a PrefixCache<B>,
 }
 
@@ -92,20 +97,50 @@ impl<B: Backend> Active<'_, B> {
         self.session.as_mut().expect("会话由当前解码任务持有")
     }
 
-    fn shrink_reservation(&mut self, next: usize) {
-        if next < self.reservation {
-            let delta = self.reservation - next;
-            self.reservation = next;
-            self.owner.reserved.update(|bytes| bytes - delta);
+    fn reservation(&self) -> usize {
+        self.planned_pages.saturating_sub(self.first_page) * self.owner.page_bytes
+    }
+
+    fn set_first_page(&mut self, first: usize) {
+        if first == self.first_page {
+            return;
+        }
+        let previous = self.reservation();
+        self.first_page = first;
+        let next = self.reservation();
+        self.owner.reserved.update(|bytes| bytes - previous + next);
+        if next < previous {
             self.owner.released.notify_waiters();
         }
     }
+
+    pub(crate) fn record_write(&mut self) {
+        self.set_first_page(self.session().len().div_ceil(self.owner.page_tokens));
+    }
+
     pub(crate) async fn relieve_pressure(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
         self.owner.relieve_pressure(model, job).await
     }
 
+    pub(crate) fn balance_decode(&self, model: &RefCell<B>) -> Result<()> {
+        // 多条解码任务共用一次调整。预填充持锁期间，尚未分配的提示页也需要预算。
+        let cache = self.owner;
+        if cache.last_balance.get().elapsed() < Duration::from_millis(100)
+            || cache.snapshots.try_lock().is_err()
+        {
+            return Ok(());
+        }
+        let available = cache.available(model)?;
+        model
+            .borrow_mut()
+            .balance_memory(available, cache.reserved.get(), true)?;
+        cache.last_balance.set(Instant::now());
+        Ok(())
+    }
+
     pub(crate) async fn ensure_page_headroom(&self, model: &RefCell<B>, job: &Job) -> Result<()> {
-        let needed = self.owner.page_bytes;
+        let written = self.session().len().div_ceil(self.owner.page_tokens);
+        let needed = (written - self.first_page + 1) * self.owner.page_bytes;
         let available = self.owner.available_or_recover(model, job).await?;
         if available < needed {
             if let Ok(mut cache) = self.owner.snapshots.try_lock() {
@@ -125,7 +160,9 @@ impl<B: Backend> Active<'_, B> {
 
 impl<B: Backend> Drop for Active<'_, B> {
     fn drop(&mut self) {
-        self.owner.reserved.update(|bytes| bytes - self.reservation);
+        self.owner
+            .reserved
+            .update(|bytes| bytes - self.reservation());
         self.owner.released.notify_waiters();
     }
 }
@@ -138,13 +175,19 @@ impl<B: Backend> PrefixCache<B> {
             chunk: options.chunk_size,
             page_tokens: model.page_tokens(),
             page_bytes: model.kv_page_bytes(),
+            write_lookback: model.kv_write_lookback(),
             context_pages: options.context_length.div_ceil(model.page_tokens()),
             limit: model
                 .recommended_bytes()
                 .saturating_sub(options.ple_cache_bytes),
             reserved: Cell::new(0),
+            last_balance: Cell::new(Instant::now()),
             released: Notify::new(),
         }
+    }
+
+    pub(crate) fn first_shared_write(&self, offset: usize) -> usize {
+        offset.saturating_sub(self.write_lookback) / self.page_tokens
     }
 
     fn plan(&self, input: EncodedPrompt, message_start: Option<u32>, cache: bool) -> Rc<Prompt> {
@@ -197,20 +240,45 @@ impl<B: Backend> PrefixCache<B> {
         prompt
     }
 
-    /// Estimate one private session and one writable KV page per active job.
-    /// Admission still accounts for the actual prompt and planned output.
-    pub(crate) fn active_limit(&self, model: &RefCell<B>) -> Result<usize> {
-        let Some(base) = model.borrow().session_base_bytes() else {
-            return Ok(B::LIMITS.active);
+    pub(crate) fn memory_budget(&self, model: &B) -> Result<MemoryBudget> {
+        let allocated_bytes = model.allocated_bytes();
+        let session_base_bytes = model.session_base_bytes();
+        let admission_bytes = session_base_bytes
+            .map(|_| self.remaining(model, allocated_bytes))
+            .transpose()?;
+        let active_limit = match session_base_bytes.zip(admission_bytes) {
+            Some((base, available)) => {
+                B::LIMITS.active_for_budget(available, base, self.page_bytes)
+            }
+            None => B::LIMITS.active,
         };
-        Ok(B::LIMITS.active_for_budget(self.available(model)?, base, self.page_bytes))
+        let kv = flux_models::backend::KvLayout {
+            page_tokens: self.page_tokens,
+            page_bytes: self.page_bytes,
+        };
+        Ok(MemoryBudget {
+            recommended_bytes: model.recommended_bytes(),
+            allocated_bytes,
+            ple_cache_bytes: model.options().ple_cache_bytes,
+            session_base_bytes,
+            kv,
+            context_kv_bytes: kv
+                .bytes_for(model.options().context_length)
+                .context("上下文 KV 字节数超出地址空间")?,
+            admission_bytes,
+            active_limit,
+        })
+    }
+
+    fn remaining(&self, model: &B, allocated: usize) -> Result<usize> {
+        Ok(model
+            .kv_headroom(allocated)?
+            .min(self.limit.saturating_sub(allocated)))
     }
 
     fn available(&self, model: &RefCell<B>) -> Result<usize> {
         let model = model.borrow();
-        let allocated = model.allocated_bytes();
-        let headroom = model.kv_headroom(allocated)?;
-        Ok(headroom.min(self.limit.saturating_sub(allocated)))
+        self.remaining(&model, model.allocated_bytes())
     }
 
     async fn wait_pressure_green(model: &RefCell<B>, job: &Job) -> Result<()> {
@@ -296,8 +364,8 @@ impl<B: Backend> PrefixCache<B> {
             job.request.max_tokens
         };
         let total_pages = (tokens.len() + planned_output).div_ceil(self.page_tokens);
-        // 尾页发生写时复制，完整共享页已经计入设备的实际分配量。
-        let pages = total_pages - cached / self.page_tokens;
+        let first_page = self.first_shared_write(cached);
+        let pages = total_pages - first_page;
         // 服务空闲时 Metal 可以暂时归还映射页。下一批会重新固定这些页，
         // 不能把此时的空闲读数全部留给两份互不相关的长文。
         if cached == 0 {
@@ -315,11 +383,18 @@ impl<B: Backend> PrefixCache<B> {
                 ),
                 None => (model.borrow().new_session()?, Scores::Dense(Vec::new())),
             };
-            let additional = self.reserved.get() + pages * self.page_bytes;
             if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
                 while cache.len() > usize::from(cached != 0) && cache.evict_lru(protected) {}
                 Self::wait_pressure_green(model, job).await?;
             }
+            let reservation = pages
+                .checked_mul(self.page_bytes)
+                .context("单次 KV 预留超出地址空间")?;
+            let additional = self
+                .reserved
+                .get()
+                .checked_add(reservation)
+                .context("并发 KV 预留超出地址空间")?;
             let mut available = self.available(model)?;
             while cache.len() > usize::from(cached != 0)
                 && available < additional
@@ -332,13 +407,13 @@ impl<B: Backend> PrefixCache<B> {
             }
             if available >= additional {
                 metrics.queue_seconds = start.duration_since(job.start).as_secs_f64();
-                let reservation = (total_pages - tokens.len() / self.page_tokens) * self.page_bytes;
                 self.reserved.update(|bytes| bytes + reservation);
                 break Active {
                     session: Some(session),
                     logits,
                     cached,
-                    reservation,
+                    first_page,
+                    planned_pages: total_pages,
                     owner: self,
                 };
             }
@@ -362,12 +437,10 @@ impl<B: Backend> PrefixCache<B> {
             // 命中 Radix 前缀且仅剩 1 个差异尾词：立刻释放前缀锁并通过 Batcher 与同伴合并单步推进，
             // 消除高并发突发时的串行持锁前向与无效快照拷贝。
             drop(cache);
-            let future_decode_pages =
-                total_pages.saturating_sub(tokens.len().div_ceil(self.page_tokens));
-            active.shrink_reservation(future_decode_pages * self.page_bytes);
             let outcome = batcher
                 .step(model, &mut active.session, tokens[cached], job.head, false)
                 .await?;
+            active.record_write();
             metrics.gpu_seconds += outcome.forward.gpu_seconds;
             job.check()?;
             active.logits = match job.head {
@@ -413,9 +486,7 @@ impl<B: Backend> PrefixCache<B> {
         let mut branched = false;
         while offset < tokens.len() {
             job.check()?;
-            let remaining = (tokens.len() / self.page_tokens - offset / self.page_tokens)
-                * self.page_bytes
-                + self.reserved.get();
+            let remaining = self.reserved.get();
             if B::MANAGES_RESIDENCY && model.borrow().under_pressure()? {
                 cache.clear();
                 Self::wait_pressure_green(model, job).await?;
@@ -424,8 +495,8 @@ impl<B: Backend> PrefixCache<B> {
             while !cache.is_empty() && available < remaining && cache.evict_lru(None) {
                 available = self.available(model)?;
             }
-            if B::MANAGES_RESIDENCY && offset > cached {
-                // 第一批真正提交后再评估常驻权重。路由表只在批次间切换。
+            if B::MANAGES_RESIDENCY && (offset > cached || (offset == 0 && !has_pending_images)) {
+                // 首次文本提交前已经知道实际的提示及输出预算。图像请求先让编码器释放临时缓冲。
                 model.borrow_mut().balance_memory(
                     available,
                     remaining,
@@ -442,8 +513,7 @@ impl<B: Backend> PrefixCache<B> {
                 end = split;
                 branched = true;
             }
-            let next =
-                (end.div_ceil(self.page_tokens) - offset / self.page_tokens) * self.page_bytes;
+            let next = (end.div_ceil(self.page_tokens) - active.first_page) * self.page_bytes;
             if available < next {
                 let free = self.reclaim(model, job, next).await?;
                 anyhow::ensure!(
@@ -458,6 +528,7 @@ impl<B: Backend> PrefixCache<B> {
             let output = if final_chunk || branch {
                 match job.head {
                     Output::TopK { .. } => job.head,
+                    Output::Greedy(_) if B::GREEDY_PREFILL && !job.cache => job.head,
                     _ => Output::Last,
                 }
             } else {
@@ -467,10 +538,14 @@ impl<B: Backend> PrefixCache<B> {
                 .borrow_mut()
                 .prefill(active.session_mut(), tokens, end, output)?;
             metrics.gpu_seconds += result.gpu_seconds;
+            active.record_write();
             offset = end;
             job.check()?;
             if final_chunk || branch {
                 active.logits = match output {
+                    Output::Greedy(_) => {
+                        Scores::Greedy(*result.greedy.first().context("预填充缺少贪心结果")?)
+                    }
                     Output::TopK { .. } => Scores::Ranked(
                         output,
                         result
@@ -491,11 +566,11 @@ impl<B: Backend> PrefixCache<B> {
                     && B::LIMITS.snapshots > 0
                     && (branch || cached == 0 || offset - cached > 1)
                 {
-                    let future = (tokens.len() / self.page_tokens - offset / self.page_tokens)
-                        * self.page_bytes;
+                    let first = self.first_shared_write(offset);
+                    let copy = (active.first_page - first) * self.page_bytes;
                     let model = model.borrow();
                     while cache.len() >= B::LIMITS.snapshots && cache.evict_lru(None) {}
-                    let needed = active.session().private_bytes() + future + self.reserved.get();
+                    let needed = active.session().private_bytes() + copy + self.reserved.get();
                     if model.allocated_bytes() + needed <= self.limit
                         && needed <= model.headroom()?
                     {
@@ -507,6 +582,7 @@ impl<B: Backend> PrefixCache<B> {
                                 logits: active.logits.clone(),
                             },
                         );
+                        active.set_first_page(first);
                     }
                 }
             }
@@ -521,10 +597,9 @@ impl<B: Backend> PrefixCache<B> {
                     .balance_memory(available, self.reserved.get(), true)?;
             }
         }
-        // 预填充页已落盘到显存，仅保留后续解码可能新增的 KV 页预留，释放大并发下的重复扣减。
-        let future_decode_pages =
-            total_pages.saturating_sub(tokens.len().div_ceil(self.page_tokens));
-        active.shrink_reservation(future_decode_pages * self.page_bytes);
+        if B::MANAGES_RESIDENCY {
+            self.last_balance.set(Instant::now());
+        }
         metrics.prefill_seconds = job.start.elapsed().as_secs_f64() - metrics.queue_seconds;
         metrics.prefill_gpu_seconds = metrics.gpu_seconds;
         Ok(active)

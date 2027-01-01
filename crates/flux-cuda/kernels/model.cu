@@ -64,7 +64,7 @@ struct Engine {
     static constexpr int MaxSpecBatch = 16;
     Graph target[2][DraftWidth + 1][3], target_tree[2][DraftWidth + 1][3];
     Graph commit_graph[DraftWidth + 1];
-    std::unordered_map<u32, std::unique_ptr<Graph>> batch_graphs;
+    GraphCache<Graph> batch_graphs;
     // 稀疏 8K 页桶：0=全词表, 1=4页(32K), 2=6页(48K), 3=8页(64K)
     static constexpr int SparseBuckets = 4;
     static constexpr int BucketPages[SparseBuckets] = {0, 4, 6, 8};
@@ -450,12 +450,9 @@ struct Engine {
 
         if (!any_dense) {
             u32 key = (u32(b) << 3) | (u32(sparse) << 2) | (u32(any_topk) << 1) | u32(any_greedy);
-            auto it = batch_graphs.find(key);
-            if (it == batch_graphs.end() && batch_graphs.size() < 64) {
-                it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-            }
-            if (it != batch_graphs.end()) {
-                it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+            auto *graph = batch_graphs.acquire(key, 64);
+            if (graph) {
+                graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
             } else {
                 run_compute(max_end);
             }
@@ -482,10 +479,15 @@ struct Engine {
         return elapsed;
     }
 
-    // 中小并发（B = 2..16）批内 1 步并行 MTP 草拟（Greedy 输出草稿 ID，带 CUDA Graph 缓存）。
+    // 每路验证需要两行工作区，分别存放锚点和草稿。
+    int max_spec_batch() const {
+        return net->mtp ? std::min(MaxSpecBatch, batch / 2) : 0;
+    }
+
+    // 批内 1 步并行 MTP 草拟（Greedy 输出草稿 ID，带 CUDA Graph 缓存）。
     double propose_batch_one(Session *const *sessions, const size_t *positions, const u32 *anchors,
                              const u32 *mask0, const u32 *mask1, u32 *out_drafts, int b) {
-        require(net->mtp && b > 0 && b <= MaxSpecBatch && b <= batch, "批内 MTP 参数超出范围");
+        require(b > 0 && b <= max_spec_batch(), "批内 MTP 参数超出范围");
         int max_end = 0;
         for (int r = 0; r < b; ++r) {
             Session &s = *sessions[r];
@@ -537,11 +539,9 @@ struct Engine {
                                                          work.batch_winner_ids);
         };
         u32 key = (1u << 24) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
-        auto it = batch_graphs.find(key);
-        if (it == batch_graphs.end() && batch_graphs.size() < 96)
-            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-        if (it != batch_graphs.end())
-            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        auto *graph = batch_graphs.acquire(key, 96);
+        if (graph)
+            graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
         else
             run_compute(max_end);
         gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(b) * sizeof(u32));
@@ -553,14 +553,14 @@ struct Engine {
         return elapsed;
     }
 
-    // 中小并发（B = 2..16）批内 1 步并行验证（2*b 行 [anchor, draft]，一次保存接受 anchor 后的 GDN 状态）。
+    // 批内 1 步并行验证（2*b 行 [anchor, draft]，一次保存接受 anchor 后的 GDN 状态）。
     double verify_batch_pair(Session *const *sessions, const size_t *positions, const u32 *pair_tokens,
                              const uint8_t *ple, const u32 *mask0, const u32 *mask1, u32 *out_greedy,
                              int b) {
         int n = b * 2;
-        require(net->mtp && b > 0 && b <= MaxSpecBatch && n <= batch, "批内投机验证参数超出范围");
+        require(b > 0 && b <= max_spec_batch(), "批内投机验证参数超出范围");
         if (!batch_backup_recurrent) {
-            batch_backup_recurrent = std::make_unique<Buffer>(size_t(MaxSpecBatch) * sizeof(State::recurrent));
+            batch_backup_recurrent = std::make_unique<Buffer>(size_t(max_spec_batch()) * sizeof(State::recurrent));
         }
         int max_end = 0;
         for (int r = 0; r < b; ++r) {
@@ -617,11 +617,9 @@ struct Engine {
                                                          work.batch_winner_ids);
         };
         u32 key = (1u << 25) | (u32(b) << 3) | (u32(sparse) << 2) | 1u;
-        auto it = batch_graphs.find(key);
-        if (it == batch_graphs.end() && batch_graphs.size() < 96)
-            it = batch_graphs.emplace(key, std::make_unique<Graph>()).first;
-        if (it != batch_graphs.end())
-            it->second->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
+        auto *graph = batch_graphs.acquire(key, 96);
+        if (graph)
+            graph->submit(gpu, [&] { run_compute(sparse ? context : PageTokens); });
         else
             run_compute(max_end);
         gpu.read(pin_batch->greedy, work.batch_winner_ids, size_t(n) * sizeof(u32));
@@ -635,7 +633,7 @@ struct Engine {
 
     // 批内 1 步投机提交：全接受会话零拷贝，仅对拒绝草稿的会话单次 D2D 恢复 anchor 后的 GDN 递归态。
     double commit_batch_pair(Session *const *sessions, const int *accepted, int b) {
-        require(b > 0 && b <= MaxSpecBatch && batch_backup_recurrent != nullptr, "批内投机提交状态有误");
+        require(b > 0 && b <= max_spec_batch() && batch_backup_recurrent != nullptr, "批内投机提交状态有误");
         bool any_rollback = false;
         for (int r = 0; r < b; ++r) {
             require(accepted[r] == 1 || accepted[r] == 2, "批内 1 步投机接受数须为 1 或 2");
@@ -1033,6 +1031,12 @@ struct Engine {
     }
 };
 
+// Keep cudaDeviceProp and its toolkit-specific layout on the CUDA side.
+struct DeviceProperties {
+    size_t total_bytes, shared_per_block, shared_per_block_optin, shared_per_sm;
+    int major, minor, sm_count, l2_bytes, threads_per_block, threads_per_sm, warp_size, prohibited;
+};
+
 template <typename F> const char *protect(F op) noexcept {
     static thread_local string error;
     try {
@@ -1050,17 +1054,31 @@ extern "C" {
 const char *nf_memory(size_t *free, size_t *total) {
     return protect([&] { check(cudaMemGetInfo(free, total)); });
 }
-const char *nf_device(char *name, size_t size, DeviceCaps *caps) {
+const char *nf_device_count(int *count, int *driver_cuda, int *runtime) {
     return protect([&] {
-        int id;
-        cudaDeviceProp prop;
-        check(cudaGetDevice(&id));
-        check(cudaGetDeviceProperties(&prop, id));
-        require(prop.major >= 8, "CUDA 后端需要计算能力 8.0 或更高的 GPU");
-        const char *mode = std::getenv("NFLUX_CUDA_DISPATCH");
-        bool baseline = mode && string(mode) == "baseline";
-        require(!mode || baseline || string(mode) == "auto", "NFLUX_CUDA_DISPATCH 仅支持 auto 或 baseline");
-        *caps = {prop.major, prop.multiProcessorCount, prop.l2CacheSize, int(baseline)};
+        auto status = cudaGetDeviceCount(count);
+        if (status == cudaErrorNoDevice) {
+            *count = 0;
+            return;
+        }
+        check(status);
+        check(cudaDriverGetVersion(driver_cuda));
+        check(cudaRuntimeGetVersion(runtime));
+    });
+}
+const char *nf_current_device(int *index) {
+    return protect([&] { check(cudaGetDevice(index)); });
+}
+const char *nf_device_properties(int index, char *name, size_t size, DeviceProperties *out) {
+    return protect([&] {
+        cudaDeviceProp prop{};
+        check(cudaGetDeviceProperties(&prop, index));
+        int mode;
+        check(cudaDeviceGetAttribute(&mode, cudaDevAttrComputeMode, index));
+        *out = {prop.totalGlobalMem, prop.sharedMemPerBlock, prop.sharedMemPerBlockOptin,
+                prop.sharedMemPerMultiprocessor, prop.major, prop.minor, prop.multiProcessorCount,
+                prop.l2CacheSize, prop.maxThreadsPerBlock, prop.maxThreadsPerMultiProcessor, prop.warpSize,
+                int(mode == cudaComputeModeProhibited)};
         std::snprintf(name, size, "%s", prop.name);
     });
 }
@@ -1200,6 +1218,9 @@ size_t nf_page_tokens() {
 }
 size_t nf_page_bytes(Engine *e) {
     return sizeof(KvPage) * e->full;
+}
+size_t nf_max_spec_batch(const Engine *e) {
+    return e->max_spec_batch();
 }
 size_t nf_session_base_bytes(const Engine *e) {
     return sizeof(State) + Session::table_bytes(e->context);

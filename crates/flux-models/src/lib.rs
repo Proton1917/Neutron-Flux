@@ -1,4 +1,5 @@
 pub mod backend;
+mod compatibility;
 mod config;
 pub mod execution;
 pub mod gguf;
@@ -10,9 +11,10 @@ pub mod text;
 pub mod tokenizer;
 pub mod vision;
 
+pub use compatibility::Inventory;
 pub use config::{Architecture, ModelInfo};
 
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct WeightStats {
     pub text: usize,
     pub ple: usize,

@@ -1,10 +1,12 @@
 #pragma once
 #include "device.cuh"
+#include "lt_padding.h"
 #include "nvfp4_tuning.h"
 #include <cstring>
 #include <cub/block/block_radix_sort.cuh>
 #include <cuda_fp16.h>
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#include <cuda_fp8.h>
+#if __has_include(<cuda_fp4.h>)
 #include <cuda_fp4.h>
 #endif
 
@@ -27,6 +29,7 @@ struct Matrix {
     const uint8_t *raw_s = nullptr;
     const float *fp8_blk_s = nullptr;
     int fp8_s_cols = 0;
+    bool packed_only = false;
 
     __device__ float get(size_t i) const {
         if (bits == 16)
@@ -50,9 +53,9 @@ __device__ __forceinline__ u32 hadd2_u32(u32 a, u32 b) {
 }
 
 __device__ __forceinline__ u32 bfadd2_u32(u32 a, u32 b) {
-    u32 d;
-    asm("add.bf16x2 %0, %1, %2;" : "=r"(d) : "r"(a), "r"(b));
-    return d;
+    __nv_bfloat162 sum = __hadd2(*reinterpret_cast<const __nv_bfloat162 *>(&a),
+                                  *reinterpret_cast<const __nv_bfloat162 *>(&b));
+    return *reinterpret_cast<const u32 *>(&sum);
 }
 
 __device__ __forceinline__ u32 decode4_f16(u32 w, int sh) {
@@ -70,6 +73,20 @@ __device__ __forceinline__ u32 decode8_f16(u32 w, int sh) {
     return hadd2_u32(lop3_ea(v, 0x00ff00ffu, 0x64006400u), 0xe400e400u);
 }
 
+// Align E4M3's sign and three mantissa bits with FP16. Multiplication
+// by 2^(15-7) corrects the exponent bias, including for subnormals.
+// Both NaN encodings map to CUDA's canonical FP16 NaN.
+__device__ __forceinline__ u32 expand_e4m3(u32 word, int shift) {
+    auto half_bits = [](u32 x) {
+        u32 magnitude = x & 0x7fu;
+        return magnitude == 0x7fu ? 0x7fffu : ((x & 0x80u) << 8) | (magnitude << 7);
+    };
+    u32 pair = word >> shift;
+    u32 bits = half_bits(pair) | (half_bits(pair >> 8) << 16);
+    __half2 result = __hmul2(*reinterpret_cast<const __half2 *>(&bits), __float2half2_rn(256.f));
+    return *reinterpret_cast<const u32 *>(&result);
+}
+
 // Blackwell/Ada 单指令硬件 FP8 E4M3 -> FP16x2 转换（sm_89+，含 sm_120）。
 __device__ __forceinline__ u32 decode_fp8_f16(u32 w, int sh) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
@@ -78,22 +95,7 @@ __device__ __forceinline__ u32 decode_fp8_f16(u32 w, int sh) {
     asm("cvt.rn.f16x2.e4m3x2 %0, %1;" : "=r"(out) : "h"(two));
     return out;
 #else
-    auto cvt1 = [](u32 b) -> __half {
-        u32 sign = (b & 0x80u) << 8;
-        u32 exp = (b >> 3) & 0xfu;
-        u32 man = b & 0x7u;
-        if (exp == 0) {
-            float f = ldexpf(float(man), -9);
-            return __float2half(sign ? -f : f);
-        }
-        if (exp == 15 && man == 7)
-            return __float2half(0.f);
-        uint16_t h = uint16_t(sign | ((exp + 8) << 10) | (man << 7));
-        return *reinterpret_cast<__half *>(&h);
-    };
-    u32 v = w >> sh;
-    __half2 pair = __halves2half2(cvt1(v & 0xffu), cvt1((v >> 8) & 0xffu));
-    return *reinterpret_cast<const u32 *>(&pair);
+    return expand_e4m3(w, sh);
 #endif
 }
 
@@ -104,28 +106,7 @@ __device__ __forceinline__ uint16_t float2_to_fp8x2(float a, float b) {
     asm("cvt.rn.satfinite.e4m3x2.f32 %0, %2, %1;" : "=h"(out) : "f"(a), "f"(b));
     return out;
 #else
-    auto cvt1 = [](float x) -> uint8_t {
-        uint8_t s = x < 0.f ? 0x80u : 0u;
-        float ax = fminf(fabsf(x), 448.f);
-        if (ax < ldexpf(1.f, -9))
-            return s;
-        if (ax < ldexpf(1.f, -6)) {
-            int m = __float2int_rn(ax * 512.f);
-            return uint8_t(s | (m & 7));
-        }
-        int e;
-        float frac = frexpf(ax, &e); // [0.5, 1.0)
-        int exp_b = e + 6;
-        int m = __float2int_rn((frac * 2.f - 1.f) * 8.f);
-        if (m == 8) {
-            m = 0;
-            exp_b += 1;
-        }
-        if (exp_b >= 15)
-            return uint8_t(s | (15u << 3) | 6u);
-        return uint8_t(s | ((exp_b & 15) << 3) | (m & 7));
-    };
-    return uint16_t(cvt1(a)) | (uint16_t(cvt1(b)) << 8);
+    return __nv_cvt_float2_to_fp8x2(make_float2(a, b), __NV_SATFINITE, __NV_E4M3);
 #endif
 }
 
@@ -162,7 +143,7 @@ __device__ __forceinline__ u32 e2m1_nib_to_f16(u32 nib) {
 
 __device__ __forceinline__ u32 decode_e2m1_f16(u32 w, int sh) {
     u32 b = (w >> (sh << 1)) & 0xffu;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 1000 && __has_include(<cuda_fp4.h>)
     __half2 h2 = __nv_cvt_fp4x2_to_halfraw2(__nv_fp4x2_storage_t(b), __NV_E2M1);
     return *reinterpret_cast<const u32 *>(&h2);
 #else
@@ -212,10 +193,33 @@ __device__ __forceinline__ float fp4_dot4_h2(u32 w, int s0, int s1, __half2 hx0,
     return f.x + f.y;
 }
 
-// Blackwell/Ada 原生 W8A8 FP8 Tensor Core 指令（单指令 32 K，算力为 FP16 MMA 的 2x）。
+__device__ __forceinline__ void mma_m16n8k16_f16(float d[4], const u32 a[4], const u32 b[2],
+                                                 const float c[4]) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
+        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
+        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
+          "f"(c[2]), "f"(c[3]));
+}
+
+// Both operands use the same K permutation. Expand each byte pair exactly
+// to FP16 and accumulate the two halves into the original FP32 fragment.
+__device__ __forceinline__ void mma_e4m3_via_f16(float d[4], const u32 a[4], const u32 b[2],
+                                                const float c[4]) {
+#pragma unroll
+    for (int shift = 0; shift <= 16; shift += 16) {
+        u32 ah[4] = {decode_fp8_f16(a[0], shift), decode_fp8_f16(a[1], shift),
+                     decode_fp8_f16(a[2], shift), decode_fp8_f16(a[3], shift)};
+        u32 bh[2] = {decode_fp8_f16(b[0], shift), decode_fp8_f16(b[1], shift)};
+        mma_m16n8k16_f16(d, ah, bh, shift ? d : c);
+    }
+}
+
 __device__ __forceinline__ void mma_m16n8k32_e4m3(float d[4], const u32 a[4], const u32 b[2],
                                                   const float c[4]) {
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 890 && \
+    (__CUDACC_VER_MAJOR__ > 12 || (__CUDACC_VER_MAJOR__ == 12 && __CUDACC_VER_MINOR__ >= 4))
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
@@ -223,10 +227,7 @@ __device__ __forceinline__ void mma_m16n8k32_e4m3(float d[4], const u32 a[4], co
         : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
           "f"(c[2]), "f"(c[3]));
 #else
-    d[0] = c[0];
-    d[1] = c[1];
-    d[2] = c[2];
-    d[3] = c[3];
+    mma_e4m3_via_f16(d, a, b, c);
 #endif
 }
 
@@ -428,16 +429,6 @@ __device__ __forceinline__ uint4 split_f16_pair_raw(float2 v0, float2 v1) {
     __half2 l1 = __float22half2_rn(make_float2(clamp_f16(v1.x - f1.x), clamp_f16(v1.y - f1.y)));
     return make_uint4(*reinterpret_cast<const u32 *>(&h0), *reinterpret_cast<const u32 *>(&h1),
                       *reinterpret_cast<const u32 *>(&l0), *reinterpret_cast<const u32 *>(&l1));
-}
-
-__device__ __forceinline__ void mma_m16n8k16_f16(float d[4], const u32 a[4], const u32 b[2],
-                                                 const float c[4]) {
-    asm volatile(
-        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
-        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%10, %11, %12, %13};\n"
-        : "=f"(d[0]), "=f"(d[1]), "=f"(d[2]), "=f"(d[3])
-        : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1]), "f"(c[0]), "f"(c[1]),
-          "f"(c[2]), "f"(c[3]));
 }
 
 __device__ __forceinline__ void mma_m16n8k16_bf16(float d[4], const u32 a[4], const u32 b[2],
@@ -1224,38 +1215,32 @@ __global__ void swizzle_nvfp4_scales(const uint8_t * __restrict__ src_s, uint8_t
     *reinterpret_cast<u32 *>(dst_sw + swizzle_sf_128x4(r, g * 4, pad_sc)) = v;
 }
 
-// 行主序原生 FP4 / Per-Tensor FP8 解包至 L2 常驻 FP16（仅用于 lm_head 与无损 W4A16 回退路径）。
+// Both row-major formats use the same FP32 scale and round once on store.
+__device__ __forceinline__ u32 scale_f16_pair(u32 bits, float scale) {
+    float2 f = __half22float2(*reinterpret_cast<const __half2 *>(&bits));
+    __half2 h = __float22half2_rn(make_float2(f.x * scale, f.y * scale));
+    return *reinterpret_cast<const u32 *>(&h);
+}
+
 template <bool IsMx>
 __global__ void unpack_fp4_rm_to_f16(Matrix w, __half * __restrict__ dst, int row_off, int strip_rows) {
     int r = blockIdx.x;
-    int v = blockIdx.y * blockDim.x + threadIdx.x; // each thread unpacks 16 weights (8 bytes)
-    int vecs = w.cols >> 4;
-    if (r >= strip_rows || (row_off + r) >= w.rows || v >= vecs)
+    int v = blockIdx.y * blockDim.x + threadIdx.x;
+    int words = w.cols >> 3;
+    if (r >= strip_rows || (row_off + r) >= w.rows || v >= words)
         return;
     int gr = row_off + r;
-    uint2 raw = __ldg(reinterpret_cast<const uint2 *>(w.lt_w + size_t(gr) * (w.cols >> 1)) + v);
+    u32 raw = __ldg(reinterpret_cast<const u32 *>(w.lt_w) + size_t(gr) * words + v);
     float sc;
     if constexpr (IsMx) {
-        sc = ue8m0_to_f32(__ldg(w.raw_s + size_t(gr) * (w.cols >> 5) + (v >> 1)));
+        sc = ue8m0_to_f32(__ldg(w.raw_s + size_t(gr) * (w.cols >> 5) + (v >> 2)));
     } else {
-        uint8_t sb = __ldg(w.lt_sw + swizzle_sf_128x4(gr, v, w.cols >> 4));
+        uint8_t sb = __ldg(w.lt_sw + swizzle_sf_128x4(gr, v >> 1, w.cols >> 4));
         sc = e4m3_to_f32(sb) * w.global_scale;
     }
-    __half2 *out = reinterpret_cast<__half2 *>(dst + size_t(r) * w.cols) + v * 8;
-    auto emit4 = [&](u32 word, int o) {
-        u32 q0 = decode_e2m1_f16(word, 0), q1 = decode_e2m1_f16(word, 4);
-        u32 q2 = decode_e2m1_f16(word, 8), q3 = decode_e2m1_f16(word, 12);
-        float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&q0));
-        float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&q1));
-        float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&q2));
-        float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&q3));
-        out[o + 0] = __float22half2_rn(make_float2(f0.x * sc, f0.y * sc));
-        out[o + 1] = __float22half2_rn(make_float2(f1.x * sc, f1.y * sc));
-        out[o + 2] = __float22half2_rn(make_float2(f2.x * sc, f2.y * sc));
-        out[o + 3] = __float22half2_rn(make_float2(f3.x * sc, f3.y * sc));
-    };
-    emit4(raw.x, 0);
-    emit4(raw.y, 4);
+    auto pair = [&](int shift) { return scale_f16_pair(decode_e2m1_f16(raw, shift), sc); };
+    reinterpret_cast<uint4 *>(dst)[size_t(r) * words + v] =
+        make_uint4(pair(0), pair(4), pair(8), pair(12));
 }
 
 __global__ void unpack_fp8_rm_to_f16(Matrix w, __half * __restrict__ dst, int row_off, int strip_rows) {
@@ -1267,17 +1252,9 @@ __global__ void unpack_fp8_rm_to_f16(Matrix w, __half * __restrict__ dst, int ro
     int gr = row_off + r;
     uint2 raw = __ldg(reinterpret_cast<const uint2 *>(w.lt_w + size_t(gr) * w.cols) + v);
     float sc = w.fp8_blk_s ? __ldg(w.fp8_blk_s + size_t(gr >> 7) * w.fp8_s_cols + (v >> 4)) : w.fp8_w_scale;
-    __half2 *out = reinterpret_cast<__half2 *>(dst + size_t(r) * w.cols) + v * 4;
-    u32 h0 = decode_fp8_f16(raw.x, 0), h1 = decode_fp8_f16(raw.x, 16);
-    u32 h2 = decode_fp8_f16(raw.y, 0), h3 = decode_fp8_f16(raw.y, 16);
-    float2 f0 = __half22float2(*reinterpret_cast<const __half2 *>(&h0));
-    float2 f1 = __half22float2(*reinterpret_cast<const __half2 *>(&h1));
-    float2 f2 = __half22float2(*reinterpret_cast<const __half2 *>(&h2));
-    float2 f3 = __half22float2(*reinterpret_cast<const __half2 *>(&h3));
-    out[0] = __float22half2_rn(make_float2(f0.x * sc, f0.y * sc));
-    out[1] = __float22half2_rn(make_float2(f1.x * sc, f1.y * sc));
-    out[2] = __float22half2_rn(make_float2(f2.x * sc, f2.y * sc));
-    out[3] = __float22half2_rn(make_float2(f3.x * sc, f3.y * sc));
+    auto pair = [&](u32 word, int shift) { return scale_f16_pair(decode_fp8_f16(word, shift), sc); };
+    reinterpret_cast<uint4 *>(dst)[size_t(r) * vecs + v] =
+        make_uint4(pair(raw.x, 0), pair(raw.x, 16), pair(raw.y, 0), pair(raw.y, 16));
 }
 
 __global__ void unpack(Matrix w) {
@@ -1329,7 +1306,10 @@ struct Weights {
         return m;
     }
 
+    // Packing kernels read the source tensors on the default stream.
+    // Drain only the inputs marked disposable by their layout converters.
     void release_packed() {
+        check(cudaStreamSynchronize(nullptr));
         for (const auto &stem : release_queue) {
             tensors.erase(stem + ".weight");
             tensors.erase(stem + ".weight_packed");
@@ -3889,7 +3869,7 @@ __global__ void gemm_k16_smem(Matrix w, const uint4 * __restrict__ xp, const flo
     }
 }
 
-// 窄行数矩阵 Split-K 22-bit 双段 FP16 GEMM（彻底消除 gains/down/router/a/b/shared_gate 在 B=16..64 时的 188 SM 饥饿）。
+// 窄行数矩阵 Split-K 双段 FP16 GEMM。
 template <int Splits, int Warps, int Bits>
 __global__ void gemm_k16_splitk(Matrix w, const uint4 * __restrict__ xp, const float4 * __restrict__ gsum,
                                 float * __restrict__ out, int n) {
@@ -3984,7 +3964,7 @@ __global__ void gemm_k16_splitk(Matrix w, const uint4 * __restrict__ xp, const f
     }
 }
 
-#if defined(CUDART_VERSION) && CUDART_VERSION >= 12080
+#if NFLUX_CUDA_HAS_FP4_LT
 // 将 16x64 打包 FP4 权重解排至 L2 常驻行主序 E2M1 + 128x4 块缩放 UE4M3（供 Blackwell 1,290 TFLOPS 原生 cublasLtMatmul）。
 template <bool IsMx>
 __global__ void unpack_fp4_to_lt(Matrix w, uint8_t * __restrict__ dst_w4, uint8_t * __restrict__ dst_sw4,
@@ -4053,6 +4033,8 @@ __global__ void unpack_fp4_to_lt(Matrix w, uint8_t * __restrict__ dst_w4, uint8_
     }
 }
 
+#endif
+
 // 单遍归约全张量 absmax（利用正 IEEE-754 float 位序单调性 + atomicMax，零主机同步，100% CUDA Graph 捕获兼容）。
 __global__ void lt_zero_amax(u32 *amax_bits) { *amax_bits = 0u; }
 
@@ -4083,6 +4065,7 @@ __global__ void lt_update_alpha_only(float *lt_scales, float w_scale) {
     lt_scales[3] = 0.f;
 }
 
+#if NFLUX_CUDA_HAS_FP4_LT
 // 动态按张量自适应全局缩放将激活 FP32[count, cols] 量化为 NVFP4（128-bit float4 向量读 + uint16 合并写，2x 吞吐）。
 __global__ void quantize_x_to_nvfp4(const float * __restrict__ x, uint8_t * __restrict__ dst_x4,
                                     uint8_t * __restrict__ dst_sx4, const float * __restrict__ lt_scales,
@@ -4191,6 +4174,8 @@ __global__ void quantize_x_bf16_to_nvfp4(const bf16 * __restrict__ x, uint8_t * 
     }
 }
 
+#endif
+
 // 将 16x64 打包 per-tensor FP8 权重纯整数重排至 L2 常驻行主序 E4M3（零浮点开销，供 Blackwell 670 TFLOPS 原生 cublasLt FP8）。
 __global__ void unpack_fp8_to_lt(Matrix w, uint8_t * __restrict__ dst_w8, int row_off, int strip_rows) {
     int tile_m = (row_off >> 4) + blockIdx.x;
@@ -4255,27 +4240,66 @@ __global__ void quantize_x_bf16_to_fp8_lt(const bf16 * __restrict__ x, uint8_t *
 }
 
 inline bool linear_uses_fp4_lt(const Device &gpu, const Matrix &w, int count) {
-    if (gpu.fp4_lt_min_count <= 0 || (!w.pw && !w.lt_w) || (w.bits != 5 && w.bits != 10))
+    if (!gpu.fp4_lt_available || gpu.fp4_lt_min_count <= 0 || (!w.pw && !w.lt_w) ||
+        (w.bits != 5 && w.bits != 10))
         return false;
-    if ((w.rows >= 65536 && !(w.lt_w && w.lt_sw)) || count < gpu.fp4_lt_min_count || (count & 15) != 0)
+    if ((w.rows >= 65536 && !(w.lt_w && w.lt_sw)) || count < gpu.fp4_lt_min_count)
         return false;
     if ((w.rows & 127) != 0 || (w.cols & 127) != 0)
         return false;
-    size_t x4_bytes = size_t(count) * size_t(w.cols >> 1);
-    size_t sx4_bytes = size_t(((count + 127) / 128) * 128) * size_t(w.cols >> 4);
-    return x4_bytes <= Device::ScratchX4Bytes && sx4_bytes <= Device::ScratchSX4Bytes;
+    return lt_rows_fit(count, w.rows, w.cols, true, w.lt_w && w.lt_sw, gpu.lt_pad,
+                       gpu.scratch_x4.bytes, gpu.scratch_sx4.bytes, gpu.scratch_w4.bytes);
 }
 
 inline bool linear_uses_fp8_lt(const Device &gpu, const Matrix &w, int count) {
-    if ((!w.pw && !w.lt_w) || w.bits != 9 || !w.fp8_per_tensor)
+    if (!gpu.limits.fp8_lt() || (!w.pw && !w.lt_w) || w.bits != 9 || !w.fp8_per_tensor)
         return false;
-    if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count || (count & 15) != 0)
+    if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count)
         return false;
     if ((w.rows & 15) != 0 || (w.cols & 63) != 0)
         return false;
-    return size_t(count) * size_t(w.cols) <= Device::ScratchX4Bytes;
+    return lt_rows_fit(count, w.rows, w.cols, false, w.lt_w != nullptr, gpu.lt_pad,
+                       gpu.scratch_x4.bytes, gpu.scratch_sx4.bytes, gpu.scratch_w4.bytes);
 }
 
+// Direct weights do not use scratch_w4. Stage the padded result there and expose
+// only real rows to the caller. All operations stay on the graph's compute stream.
+template <typename Run>
+inline void run_direct_lt(Device &gpu, const Matrix &w, int count, size_t input_stride,
+                          float *out, bf16 *out_bf16, Run run) {
+    void *dst = out_bf16 ? static_cast<void *>(out_bf16) : static_cast<void *>(out);
+    if ((count & 15) == 0) {
+        run(count, dst);
+        return;
+    }
+    const int padded = lt_rounded_rows(count);
+    // Both NVFP4 activation quantizers already zero the unused scale slots.
+    check(cudaMemsetAsync(gpu.scratch_x4.as<uint8_t>() + size_t(count) * input_stride, 0,
+                          size_t(padded - count) * input_stride, gpu.stream));
+    run(padded, gpu.scratch_w4.ptr);
+    // Report the first actual use per row count so A/B runs can detect fallback.
+    if (!gpu.lt_pad_reported[count]) {
+        gpu.lt_pad_reported.set(count);
+        std::fprintf(stderr, "nflux:lt-pad %d\n", count);
+    }
+    size_t bytes = size_t(count) * w.rows * (out_bf16 ? sizeof(bf16) : sizeof(float));
+    check(cudaMemcpyAsync(dst, gpu.scratch_w4.ptr, bytes, cudaMemcpyDeviceToDevice, gpu.stream));
+}
+
+struct LtDescriptors {
+    cublasLtMatmulDesc_t desc = nullptr;
+    cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
+    cublasLtMatmulPreference_t pref = nullptr;
+    ~LtDescriptors() {
+        if (pref) cublasLtMatmulPreferenceDestroy(pref);
+        if (a) cublasLtMatrixLayoutDestroy(a);
+        if (b) cublasLtMatrixLayoutDestroy(b);
+        if (c) cublasLtMatrixLayoutDestroy(c);
+        if (desc) cublasLtMatmulDescDestroy(desc);
+    }
+};
+
+#if NFLUX_CUDA_HAS_FP4_LT
 inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, float *out, int count,
                                 bool x_ready, bool amax_ready = false, const bf16 *x_bf16 = nullptr,
                                 bf16 *out_bf16 = nullptr) {
@@ -4306,19 +4330,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     }
 
     auto &algo_cache = gpu.lt_algorithms;
-    auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int r0, int strip) {
-        struct Descriptors {
-            cublasLtMatmulDesc_t desc = nullptr;
-            cublasLtMatrixLayout_t a = nullptr, b = nullptr, c = nullptr;
-            cublasLtMatmulPreference_t pref = nullptr;
-            ~Descriptors() {
-                if (pref) cublasLtMatmulPreferenceDestroy(pref);
-                if (a) cublasLtMatrixLayoutDestroy(a);
-                if (b) cublasLtMatrixLayoutDestroy(b);
-                if (c) cublasLtMatrixLayoutDestroy(c);
-                if (desc) cublasLtMatmulDescDestroy(desc);
-            }
-        } handles;
+    auto run_matmul = [&](const uint8_t *a_ptr, const uint8_t *sa_ptr, int strip, int n, void *c_ptr) {
+        LtDescriptors handles;
         auto &desc = handles.desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
@@ -4334,9 +4347,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
 
         auto &lA = handles.a, &lB = handles.b, &lC = handles.c;
         check(cublasLtMatrixLayoutCreate(&lA, CUDA_R_4F_E2M1, w.cols, strip, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, w.cols, count, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, count, w.rows));
-        void *c_ptr = out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0);
+        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_4F_E2M1, w.cols, n, w.cols));
+        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, n, w.rows));
 
         auto launch = [&](const cublasLtMatmulAlgo_t &algo) {
             return cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x4, lB, lt_sc + 3,
@@ -4346,7 +4358,7 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         // capture-only choices. All buffers on this path are cudaMalloc-aligned.
         bool tune = gpu.nvfp4_lt_tune && w.bits == 5 && w.lt_w && w.lt_sw &&
                     count >= Nvfp4Trial::MinRows && (reinterpret_cast<uintptr_t>(c_ptr) & 255) == 0;
-        LtAlgoKey key{tune ? 5 : 4, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
+        LtAlgoKey key{tune ? 5 : 4, strip, n, w.cols, w.rows, out_bf16 ? 1 : 0};
         auto it = algo_cache.find(key);
         if (tune && it == algo_cache.end()) {
             cudaStreamCaptureStatus capture;
@@ -4429,8 +4441,8 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     };
 
     if (w.lt_w && w.lt_sw) {
-        // 零解包直通 Blackwell 1,290 TFLOPS 原生 FP4 Tensor Core！
-        run_matmul(w.lt_w, w.lt_sw, 0, w.rows);
+        run_direct_lt(gpu, w, count, w.cols >> 1, out, out_bf16,
+                      [&](int n, void *dst) { run_matmul(w.lt_w, w.lt_sw, w.rows, n, dst); });
         return;
     }
     uint8_t *w4 = gpu.scratch_w4.as<uint8_t>();
@@ -4445,9 +4457,12 @@ inline void linear_fp4_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
             unpack_fp4_to_lt<true><<<ugrid, 128, 0, gpu.stream>>>(w, w4, sw4, r0, strip);
         else
             unpack_fp4_to_lt<false><<<ugrid, 128, 0, gpu.stream>>>(w, w4, sw4, r0, strip);
-        run_matmul(w4, sw4, r0, strip);
+        run_matmul(w4, sw4, strip, count,
+                   out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0));
     }
 }
+
+#endif
 
 inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, float *out, int count,
                                 bool x_ready, bool amax_ready = false, const bf16 *x_bf16 = nullptr,
@@ -4475,8 +4490,9 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
     }
 
     auto &algo_cache = gpu.lt_algorithms;
-    auto run_matmul = [&](const uint8_t *a_ptr, int r0, int strip) {
-        cublasLtMatmulDesc_t desc;
+    auto run_matmul = [&](const uint8_t *a_ptr, int strip, int n, void *c_ptr) {
+        LtDescriptors handles;
+        auto &desc = handles.desc;
         check(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
         cublasOperation_t opT = CUBLAS_OP_T, opN = CUBLAS_OP_N;
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &opT, sizeof(opT)));
@@ -4489,63 +4505,54 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &d_one, sizeof(d_one)));
         check(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &d_one, sizeof(d_one)));
 
-        cublasLtMatrixLayout_t lA, lB, lC;
+        auto &lA = handles.a, &lB = handles.b, &lC = handles.c;
         check(cublasLtMatrixLayoutCreate(&lA, CUDA_R_8F_E4M3, w.cols, strip, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, w.cols, count, w.cols));
-        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, count, w.rows));
-        void *c_ptr = out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0);
+        check(cublasLtMatrixLayoutCreate(&lB, CUDA_R_8F_E4M3, w.cols, n, w.cols));
+        check(cublasLtMatrixLayoutCreate(&lC, out_bf16 ? CUDA_R_16BF : CUDA_R_32F, strip, n, w.rows));
 
-        LtAlgoKey key{8, strip, count, w.cols, w.rows, out_bf16 ? 1 : 0};
+        LtAlgoKey key{8, strip, n, w.cols, w.rows, out_bf16 ? 1 : 0};
         auto it = algo_cache.find(key);
         if (it == algo_cache.end()) {
-            cublasLtMatmulPreference_t pref;
+            auto &pref = handles.pref;
             check(cublasLtMatmulPreferenceCreate(&pref));
             size_t ws_sz = gpu.blas_ws.bytes;
             check(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES,
                                                        &ws_sz, sizeof(ws_sz)));
-            cublasLtMatmulHeuristicResult_t res[6]{};
+            constexpr int candidates = 6;
+            cublasLtMatmulHeuristicResult_t res[candidates]{};
             int found = 0;
-            check(cublasLtMatmulAlgoGetHeuristic(gpu.blas_lt.value, desc, lA, lB, lC, lC, pref, 6, res,
-                                                 &found));
-            cublasLtMatmulPreferenceDestroy(pref);
-            require(found > 0, "Blackwell cublasLt FP8 未找到可用算法");
-            int best_i = 0;
-            cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
-            if (found > 1 && count >= 512 && cudaStreamIsCapturing(gpu.stream, &cap) == cudaSuccess &&
-                cap == cudaStreamCaptureStatusNone) {
-                float best_ms = 1e9f;
-                for (int i = 0; i < found; ++i) {
-                    if (cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x8, lB, lt_sc + 3,
-                                       c_ptr, lC, c_ptr, lC, &res[i].algo, gpu.blas_ws.ptr, gpu.blas_ws.bytes,
-                                       gpu.stream) != CUBLAS_STATUS_SUCCESS)
-                        continue;
-                    check(cudaEventRecord(gpu.ev1.value, gpu.stream));
-                    check(cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x8, lB, lt_sc + 3,
-                                         c_ptr, lC, c_ptr, lC, &res[i].algo, gpu.blas_ws.ptr,
-                                         gpu.blas_ws.bytes, gpu.stream));
-                    check(cudaEventRecord(gpu.ev2.value, gpu.stream));
-                    check(cudaEventSynchronize(gpu.ev2.value));
-                    float ms = 0.f;
-                    check(cudaEventElapsedTime(&ms, gpu.ev1.value, gpu.ev2.value));
-                    if (ms < best_ms) {
-                        best_ms = ms;
-                        best_i = i;
-                    }
+            check(cublasLtMatmulAlgoGetHeuristic(gpu.blas_lt.value, desc, lA, lB, lC, lC, pref,
+                                                 candidates, res, &found));
+            // Timing noise can change the reduction order and hence greedy output.
+            // Keep the heuristic order for small batches. For large batches prefer
+            // a single K reduction, with the first usable algorithm as fallback.
+            int selected = -1;
+            for (int i = 0; i < found; ++i) {
+                if (res[i].state != CUBLAS_STATUS_SUCCESS || res[i].workspaceSize > ws_sz)
+                    continue;
+                if (selected < 0)
+                    selected = i;
+                if (n < 512 || found == 1)
+                    break;
+                uint32_t splits = 0;
+                size_t written = 0;
+                auto status = cublasLtMatmulAlgoConfigGetAttribute(&res[i].algo,
+                    CUBLASLT_ALGO_CONFIG_SPLITK_NUM, &splits, sizeof(splits), &written);
+                if (status == CUBLAS_STATUS_SUCCESS && written == sizeof(splits) && splits <= 1) {
+                    selected = i;
+                    break;
                 }
             }
-            it = algo_cache.emplace(key, res[best_i].algo).first;
+            require(selected >= 0, "cuBLASLt FP8 未找到可用算法");
+            it = algo_cache.emplace(key, res[selected].algo).first;
         }
         check(cublasLtMatmul(gpu.blas_lt.value, desc, lt_sc + 2, a_ptr, lA, x8, lB, lt_sc + 3, c_ptr, lC,
                              c_ptr, lC, &it->second, gpu.blas_ws.ptr, gpu.blas_ws.bytes, gpu.stream));
-        cublasLtMatrixLayoutDestroy(lA);
-        cublasLtMatrixLayoutDestroy(lB);
-        cublasLtMatrixLayoutDestroy(lC);
-        cublasLtMatmulDescDestroy(desc);
     };
 
     if (w.lt_w) {
-        // 零解包直通 Blackwell 828 TFLOPS 原生 FP8 Tensor Core（FAST_ACCUM + 自动择优）！
-        run_matmul(w.lt_w, 0, w.rows);
+        run_direct_lt(gpu, w, count, w.cols, out, out_bf16,
+                      [&](int n, void *dst) { run_matmul(w.lt_w, w.rows, n, dst); });
         return;
     }
     uint8_t *w8 = gpu.scratch_w4.as<uint8_t>();
@@ -4554,17 +4561,10 @@ inline void linear_fp8_cublaslt(Device &gpu, const Matrix &w, const float *x, fl
         int strip = std::min(max_strip, w.rows - r0);
         dim3 ugrid((strip + 15) / 16, (k_groups + 3) / 4);
         unpack_fp8_to_lt<<<ugrid, 128, 0, gpu.stream>>>(w, w8, r0, strip);
-        run_matmul(w8, r0, strip);
+        run_matmul(w8, strip, count,
+                   out_bf16 ? static_cast<void *>(out_bf16 + r0) : static_cast<void *>(out + r0));
     }
 }
-#else
-inline bool linear_uses_fp4_lt(const Device &, const Matrix &, int) { return false; }
-inline bool linear_uses_fp8_lt(const Device &, const Matrix &, int) { return false; }
-inline void linear_fp4_cublaslt(Device &, const Matrix &, const float *, float *, int, bool, bool = false,
-                                const bf16 * = nullptr, bf16 * = nullptr) {}
-inline void linear_fp8_cublaslt(Device &, const Matrix &, const float *, float *, int, bool, bool = false,
-                                const bf16 * = nullptr, bf16 * = nullptr) {}
-#endif
 
 // === Wave 3C: 原生 Blackwell 688 TFLOPS Blockwise 128x128 x 1x128 W8A8 FP8 Move-37-Ultra（列主序合并缩放 + 零 blk 寄存器 + 3 级单栅栏 2 CTA/SM）===
 __global__ void quantize_x_to_fp8_g128(const float * __restrict__ x, uint8_t * __restrict__ dst_x8,
@@ -4980,8 +4980,8 @@ inline bool linear_uses_fp8_blk_w8a8(const Device &gpu, const Matrix &w, int cou
         return false;
     if ((w.rows & 127) != 0 || (w.cols & 127) != 0)
         return false;
-    return size_t(count) * size_t(w.cols) <= Device::ScratchX4Bytes &&
-           size_t(count) * size_t(w.cols >> 7) * sizeof(float) <= Device::ScratchSX4Bytes;
+    return size_t(count) * size_t(w.cols) <= gpu.scratch_x4.bytes &&
+           size_t(count) * size_t(w.cols >> 7) * sizeof(float) <= gpu.scratch_sx4.bytes;
 }
 
 inline void linear_fp8_blk128_w8a8(Device &gpu, const Matrix &w, const float *x, float *out, int count,
@@ -4994,8 +4994,8 @@ inline void linear_fp8_blk128_w8a8(Device &gpu, const Matrix &w, const float *x,
     }
     int m128 = w.rows >> 7;
     int n128 = (count + 127) >> 7;
-    if (count >= 128 && m128 * n128 >= gpu.dispatch.m37_ctas) {
-        constexpr int SmemBytes = 3 * 256 * 64 + 1024;
+    if (count >= 128 && m128 * n128 >= gpu.dispatch.m37_ctas && gpu.limits.m37()) {
+        constexpr int SmemBytes = KernelLimits::M37Bytes;
         if (!gpu.m37_smem_ready) {
             check(cudaFuncSetAttribute(gemm_fp8_blk128_w8a8_m37<false, true>,
                                        cudaFuncAttributeMaxDynamicSharedMemorySize, SmemBytes));
@@ -5078,7 +5078,7 @@ __device__ __forceinline__ float fp4_dot8_u4(u32 w, uint4 hx) {
     return f.x + f.y;
 }
 
-// 1-Row/Warp 高驻留版（用于 rows<=6144 如 down_proj/o_proj/lin_out，2560 CTAs 达 27 warps/SM，带宽从 1.25 拉满至 ~1.50 TB/s）。
+// 窄投影每个 warp 计算一行，增加并行线程块数。
 template <bool IsMx>
 __global__ void gemv_fp4_rm_n1_l1_r1(Matrix w, const __half2 * __restrict__ x_h2, float * __restrict__ out) {
     int warp = threadIdx.x >> 5;
@@ -5152,7 +5152,7 @@ __global__ void gemv_fp8_rm_n1_l1_r1(Matrix w, const float * __restrict__ x, flo
     pdl_signal();
 }
 
-// 零 SMEM / 零 __syncthreads() / 2-Row/Warp / 64 线程块（188 SM 97.3% 均衡 + 128KB L1 满缓存 + PDL）。
+// 每个 warp 计算两行，复用输入激活。
 template <bool IsMx>
 __global__ void gemv_fp4_rm_n1_l1(Matrix w, const __half2 * __restrict__ x_h2, float * __restrict__ out) {
     int warp = threadIdx.x >> 5;
@@ -6238,7 +6238,7 @@ __global__ void gemv_gate_up_swiglu_fp4_rm_mma(Matrix gate, Matrix up, const uin
 }
 
 // 原生行主序 Per-Tensor & Blockwise 128x128 FP8 128B 全缓存行合并读 + Tensor Core MMA（n=2..8，330 TFLOPS）。
-template <int Warps, bool Blockwise = false>
+template <int Warps, bool Blockwise = false, bool Full = false>
 __global__ void gemv_fp8_rm_mma(Matrix w, const uint4 * __restrict__ xp, float * __restrict__ out, int n) {
     int warp = threadIdx.x >> 5;
     int lane = threadIdx.x & 31;
@@ -6266,7 +6266,7 @@ __global__ void gemv_fp8_rm_mma(Matrix w, const uint4 * __restrict__ xp, float *
             int row_l = rb + r4;
             int gr = tile_m * 16 + row_l;
             int swz_c8 = c8 ^ (row_l & 7);
-            if (gr < w.rows && c8 < max_c8) {
+            if (Full || (gr < w.rows && c8 < max_c8)) {
                 reinterpret_cast<uint4 *>(sw[warp][row_l])[swz_c8] =
                     __ldcs(reinterpret_cast<const uint4 *>(w.lt_w + size_t(gr) * w.cols + byte_off) + c8);
             } else {
@@ -6274,7 +6274,7 @@ __global__ void gemv_fp8_rm_mma(Matrix w, const uint4 * __restrict__ xp, float *
             }
         }
         __syncwarp();
-        int g_end = min(2, k_groups - g0);
+        int g_end = Full ? 2 : min(2, k_groups - g0);
         int swz_off = (gid & 7) << 4;
         float q[4] = {0.f, 0.f, 0.f, 0.f};
         for (int sg = 0; sg < g_end; ++sg) {
@@ -6321,11 +6321,11 @@ __global__ void gemv_fp8_rm_mma(Matrix w, const uint4 * __restrict__ xp, float *
         for (int i = 0; i < 4; ++i)
             d[i] += smem[ww][lane][i];
     float sc = (Blockwise ? 1.f : w.fp8_w_scale) * F16InvPackScale;
-    if (r_lo < w.rows) {
+    if (Full || r_lo < w.rows) {
         if (c0 < n) out[size_t(c0) * w.rows + r_lo] = d[0] * sc;
         if (c1 < n) out[size_t(c1) * w.rows + r_lo] = d[1] * sc;
     }
-    if (r_hi < w.rows) {
+    if (Full || r_hi < w.rows) {
         if (c0 < n) out[size_t(c0) * w.rows + r_hi] = d[2] * sc;
         if (c1 < n) out[size_t(c1) * w.rows + r_hi] = d[3] * sc;
     }
@@ -6460,7 +6460,7 @@ inline void launch_fp4_rm_small(Device &gpu, Matrix w, const float *x, float *ou
             }
             xh = dst;
         }
-        if (w.rows <= 6144 && w.cols >= 4096)
+        if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 4096)
             launch_pdl((w.rows + 1) / 2, 64, gpu.stream, gemv_fp4_rm_n1_l1_r1<IsMx>, w, xh, out);
         else
             launch_pdl((w.rows + 3) / 4, 64, gpu.stream, gemv_fp4_rm_n1_l1<IsMx>, w, xh, out);
@@ -6474,7 +6474,7 @@ inline void launch_fp4_rm_small(Device &gpu, Matrix w, const float *x, float *ou
             float *ot = out + size_t(t0) * w.rows;
             if (!(x_ready && count <= DraftWidth))
                 prepare_x_k16<<<w.cols / 64, 128, 0, gpu.stream>>>(xt, xp, gsum, w.cols, n);
-            if (w.rows <= 6144 && w.cols >= 2048)
+            if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048)
                 launch_pdl(tiles, 256, gpu.stream, gemv_fp4_rm_mma<8, IsMx>, w, (const uint4 *)xp, ot, n);
             else
                 launch_pdl(tiles, 128, gpu.stream, gemv_fp4_rm_mma<4, IsMx>, w, (const uint4 *)xp, ot, n);
@@ -6503,7 +6503,7 @@ inline void launch_fp8_rm_small(Device &gpu, Matrix w, const float *x, float *ou
                                 float4 *gsum, bool x_ready) {
     bool blk = (w.fp8_blk_s != nullptr);
     if (count == 1) {
-        if (w.rows <= 6144 && w.cols >= 4096) {
+        if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 4096) {
             if (blk)
                 launch_pdl((w.rows + 1) / 2, 64, gpu.stream, gemv_fp8_rm_n1_l1_r1<true>, w, x, out);
             else
@@ -6525,12 +6525,15 @@ inline void launch_fp8_rm_small(Device &gpu, Matrix w, const float *x, float *ou
             if (!(x_ready && count <= DraftWidth))
                 prepare_x_k16<<<w.cols / 64, 128, 0, gpu.stream>>>(xt, xp, gsum, w.cols, n);
             if (blk) {
-                if (w.rows <= 6144 && w.cols >= 2048)
+                if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048)
                     launch_pdl(tiles, 256, gpu.stream, gemv_fp8_rm_mma<8, true>, w, (const uint4 *)xp, ot, n);
                 else
                     launch_pdl(tiles, 128, gpu.stream, gemv_fp8_rm_mma<4, true>, w, (const uint4 *)xp, ot, n);
             } else {
-                if (w.rows <= 6144 && w.cols >= 2048)
+                if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048 && w.cols % 128 == 0 &&
+                    w.rows % 16 == 0)
+                    launch_pdl(tiles, 256, gpu.stream, gemv_fp8_rm_mma<8, false, true>, w, (const uint4 *)xp, ot, n);
+                else if (gpu.dispatch.narrow_gemv(w.rows) && w.cols >= 2048)
                     launch_pdl(tiles, 256, gpu.stream, gemv_fp8_rm_mma<8, false>, w, (const uint4 *)xp, ot, n);
                 else
                     launch_pdl(tiles, 128, gpu.stream, gemv_fp8_rm_mma<4, false>, w, (const uint4 *)xp, ot, n);
@@ -6666,10 +6669,12 @@ __global__ void gemv_gate_up_swiglu_fp4_k16(Matrix gate, Matrix up, const uint4 
 }
 
 inline bool linear_uses_cublas(const Device &gpu, const Matrix &w, int count) {
+    if (w.packed_only)
+        return false;
     if (linear_uses_fp4_lt(gpu, w, count) || linear_uses_fp8_lt(gpu, w, count) ||
         linear_uses_fp8_blk_w8a8(gpu, w, count))
         return true;
-    if ((!w.pw && !w.lt_w) || size_t(count) * size_t(w.cols) > Device::ScratchX16Elems)
+    if ((!w.pw && !w.lt_w) || size_t(count) * size_t(w.cols) > gpu.scratch_x16.bytes / sizeof(__half))
         return false;
     if (w.bits == 9)
         return count >= gpu.fp8_cublas_min_count;
@@ -6683,10 +6688,12 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
                    float4 *gsum = nullptr, bool x_ready = false, bool stream_w = false,
                    bool amax_ready = false, const __half2 *x_h2_ptr = nullptr,
                    const bf16 *x_bf16_ptr = nullptr, bf16 *out_bf16 = nullptr) {
+#if NFLUX_CUDA_HAS_FP4_LT
     if (linear_uses_fp4_lt(gpu, w, count)) {
         linear_fp4_cublaslt(gpu, w, x, out, count, x_ready, amax_ready, x_bf16_ptr, out_bf16);
         return;
     }
+#endif
     if (linear_uses_fp8_lt(gpu, w, count)) {
         linear_fp8_cublaslt(gpu, w, x, out, count, x_ready, amax_ready, x_bf16_ptr, out_bf16);
         return;
@@ -6713,12 +6720,12 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
                     unpack_fp8_rm_to_f16<<<dim3(strip, (vecs + 255) / 256), 256, 0, gpu.stream>>>(
                         w, w16, r0, strip);
                 } else {
-                    int vecs = w.cols >> 4;
+                    int vecs = w.cols >> 3;
                     if (w.bits == 10)
-                        unpack_fp4_rm_to_f16<true><<<dim3(strip, (vecs + 255) / 256), 256, 0, gpu.stream>>>(
+                        unpack_fp4_rm_to_f16<true><<<dim3(strip, (vecs + 127) / 128), 128, 0, gpu.stream>>>(
                             w, w16, r0, strip);
                     else
-                        unpack_fp4_rm_to_f16<false><<<dim3(strip, (vecs + 255) / 256), 256, 0, gpu.stream>>>(
+                        unpack_fp4_rm_to_f16<false><<<dim3(strip, (vecs + 127) / 128), 128, 0, gpu.stream>>>(
                             w, w16, r0, strip);
                 }
             } else {
@@ -6833,9 +6840,10 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
         }
         // 4/8-bit 仿射矩阵回退路径（低并发或超大词表 lm_head）：窄行数 Split-K + 精确 22-bit gemm_k16_batch。
         int k_groups = w.cols >> 6;
-        if (tiles <= 32 && tiles * nb <= 128 && k_groups >= 32) {
+        int splits = gpu.dispatch.affine_splits(tiles, nb, k_groups);
+        if (splits > 1) {
             check(cudaMemsetAsync(out, 0, size_t(count) * w.rows * sizeof(float), gpu.stream));
-            if (k_groups >= 128 && tiles * nb <= 32) {
+            if (splits == 16) {
                 dim3 grid(tiles, nb, 16);
                 if (w.bits == 4)
                     gemm_k16_splitk<16, 4, 4><<<grid, 128, 0, gpu.stream>>>(w, xp, gsum, out, count);
@@ -6923,7 +6931,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
             prepare_x_k16<<<w.cols / 64, 128, 0, gpu.stream>>>(x, xp, gsum, w.cols, count);
         if (w.bits == 5 || w.bits == 10) {
             bool mx = (w.bits == 10);
-            if (w.rows <= 2048 && w.cols >= 2048) {
+            if (gpu.dispatch.wide_packed(tiles) && w.cols >= 2048) {
                 if (mx)
                     gemv_fp4_k16<8, true, false><<<tiles, 256, 0, gpu.stream>>>(w, xp, out, count);
                 else
@@ -6943,7 +6951,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
         }
         if (w.bits == 6 || w.bits == 7) {
             bool b4 = (w.bits == 6);
-            if (w.rows <= 2048 && w.cols >= 2048) {
+            if (gpu.dispatch.wide_packed(tiles) && w.cols >= 2048) {
                 if (b4)
                     gemv_g32_k16<8, true, false><<<tiles, 256, 0, gpu.stream>>>(w, xp, gsum, out, count);
                 else
@@ -6963,7 +6971,7 @@ inline void linear(Device &gpu, Matrix w, const float *x, float *out, int count,
             else
                 launch_pdl(tiles, 64, gpu.stream, gemv_k16<2, 8, false>, w, (const uint4 *)xp,
                            (const float4 *)gsum, out, count, w.rows);
-        } else if (w.rows <= 2048 && w.cols >= 2048) {
+        } else if (gpu.dispatch.wide_packed(tiles) && w.cols >= 2048) {
             if (w.bits == 4)
                 launch_pdl(tiles, 256, gpu.stream, gemv_k16<8, 4, false>, w, (const uint4 *)xp,
                            (const float4 *)gsum, out, count, w.rows);
@@ -7371,7 +7379,7 @@ __global__ void gemv_multi_fp4_rm_n1_l1(MultiMat3 mm, const __half2 * __restrict
     pdl_signal();
 }
 
-template <bool Blockwise = false>
+template <bool Blockwise = false, bool Paired = false>
 __global__ void gemv_multi_fp8_rm_n1_l1(MultiMat3 mm, const float * __restrict__ x) {
     int b = blockIdx.x;
     int idx = 0;
@@ -7387,7 +7395,7 @@ __global__ void gemv_multi_fp8_rm_n1_l1(MultiMat3 mm, const float * __restrict__
     int row0 = local_b * 4 + warp * 2;
     int row1 = row0 + 1;
     bool v0 = row0 < w.rows;
-    bool v1 = row1 < w.rows;
+    bool v1 = Paired || row1 < w.rows;
     if (!v0)
         return;
     const uint8_t *w_row0 = w.lt_w + size_t(row0) * w.cols;
@@ -7570,7 +7578,7 @@ __global__ void gemv_multi_fp4_rm_mma(MultiMat3 mm, const uint4 * __restrict__ x
     pdl_signal();
 }
 
-template <int Warps, bool Blockwise = false>
+template <int Warps, bool Blockwise = false, bool Full = false>
 __global__ void gemv_multi_fp8_rm_mma(MultiMat3 mm, const uint4 * __restrict__ xp, int n) {
     int b = blockIdx.x;
     int idx = 0;
@@ -7606,7 +7614,7 @@ __global__ void gemv_multi_fp8_rm_mma(MultiMat3 mm, const uint4 * __restrict__ x
             int row_l = rb + r4;
             int gr = tile_m * 16 + row_l;
             int swz_c8 = c8 ^ (row_l & 7);
-            if (gr < w.rows && c8 < max_c8) {
+            if (Full || (gr < w.rows && c8 < max_c8)) {
                 reinterpret_cast<uint4 *>(sw[warp][row_l])[swz_c8] =
                     __ldcs(reinterpret_cast<const uint4 *>(w.lt_w + size_t(gr) * w.cols + byte_off) + c8);
             } else {
@@ -7614,7 +7622,7 @@ __global__ void gemv_multi_fp8_rm_mma(MultiMat3 mm, const uint4 * __restrict__ x
             }
         }
         __syncwarp();
-        int g_end = min(2, k_groups - g0);
+        int g_end = Full ? 2 : min(2, k_groups - g0);
         int swz_off = (gid & 7) << 4;
         float q[4] = {0.f, 0.f, 0.f, 0.f};
         for (int sg = 0; sg < g_end; ++sg) {
@@ -7661,11 +7669,11 @@ __global__ void gemv_multi_fp8_rm_mma(MultiMat3 mm, const uint4 * __restrict__ x
         for (int i = 0; i < 4; ++i)
             d[i] += smem[ww][lane][i];
     float sc = (Blockwise ? 1.f : w.fp8_w_scale) * F16InvPackScale;
-    if (r_lo < w.rows) {
+    if (Full || r_lo < w.rows) {
         if (c0 < n) out[size_t(c0) * w.rows + r_lo] = d[0] * sc;
         if (c1 < n) out[size_t(c1) * w.rows + r_lo] = d[1] * sc;
     }
-    if (r_hi < w.rows) {
+    if (Full || r_hi < w.rows) {
         if (c0 < n) out[size_t(c0) * w.rows + r_hi] = d[2] * sc;
         if (c1 < n) out[size_t(c1) * w.rows + r_hi] = d[3] * sc;
     }
@@ -7716,6 +7724,8 @@ inline bool linear_multi_small(Device &gpu, const Matrix *mats, float *const *ou
                         return false;
                 if (blk)
                     launch_pdl(mm.off[count], 64, gpu.stream, gemv_multi_fp8_rm_n1_l1<true>, mm, x);
+                else if (((mm.m[0].rows | mm.m[1].rows | mm.m[2].rows) & 1) == 0)
+                    launch_pdl(mm.off[count], 64, gpu.stream, gemv_multi_fp8_rm_n1_l1<false, true>, mm, x);
                 else
                     launch_pdl(mm.off[count], 64, gpu.stream, gemv_multi_fp8_rm_n1_l1<false>, mm, x);
                 return true;
@@ -7771,12 +7781,15 @@ inline bool linear_multi_small(Device &gpu, const Matrix *mats, float *const *ou
             if ((mats[i].fp8_blk_s != nullptr) != blk)
                 return false;
         if (blk) {
-            if (total_tiles <= 512 && cols >= 2048)
+            if (gpu.dispatch.wide_multi(total_tiles) && cols >= 2048)
                 launch_pdl(total_tiles, 256, gpu.stream, gemv_multi_fp8_rm_mma<8, true>, mm, (const uint4 *)xp, n);
             else
                 launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, true>, mm, (const uint4 *)xp, n);
         } else {
-            if (total_tiles <= 512 && cols >= 2048)
+            if (cols % 128 == 0 && !((mm.m[0].rows | mm.m[1].rows | mm.m[2].rows) & 15) &&
+                !(gpu.dispatch.wide_multi(total_tiles) && cols >= 2048))
+                launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, false, true>, mm, (const uint4 *)xp, n);
+            else if (gpu.dispatch.wide_multi(total_tiles) && cols >= 2048)
                 launch_pdl(total_tiles, 256, gpu.stream, gemv_multi_fp8_rm_mma<8, false>, mm, (const uint4 *)xp, n);
             else
                 launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp8_rm_mma<4, false>, mm, (const uint4 *)xp, n);
@@ -7784,13 +7797,13 @@ inline bool linear_multi_small(Device &gpu, const Matrix *mats, float *const *ou
         return true;
     }
     if (bits == 10) {
-        if (total_tiles <= 512 && cols >= 2048)
+        if (gpu.dispatch.wide_multi(total_tiles) && cols >= 2048)
             launch_pdl(total_tiles, 256, gpu.stream, gemv_multi_fp4_rm_mma<8, true>, mm, (const uint4 *)xp, n);
         else
             launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp4_rm_mma<4, true>, mm, (const uint4 *)xp, n);
         return true;
     }
-    if (total_tiles <= 512 && cols >= 2048)
+    if (gpu.dispatch.wide_multi(total_tiles) && cols >= 2048)
         launch_pdl(total_tiles, 256, gpu.stream, gemv_multi_fp4_rm_mma<8, false>, mm, (const uint4 *)xp, n);
     else
         launch_pdl(total_tiles, 128, gpu.stream, gemv_multi_fp4_rm_mma<4, false>, mm, (const uint4 *)xp, n);
@@ -8733,10 +8746,12 @@ __device__ Winner best(Winner candidate) {
 }
 
 constexpr int VocabBlocks = Vocab / 256;
+// As in the CPU greedy scan, ignore NaNs but let an unmasked +inf win:
+// the final reduction then reports an invalid maximum instead of a different token.
 __global__ void local_best(const float *logits, Winner *winners, u32 a, u32 b) {
     u32 id = blockIdx.x * 256 + threadIdx.x;
     float x = logits[blockIdx.y * Vocab + id];
-    auto winner = best({id == a || id == b || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == a || id == b || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[blockIdx.y * VocabBlocks + blockIdx.x] = winner;
 }
@@ -8745,7 +8760,7 @@ __global__ void local_best_params(const Params *p, const float *logits, Winner *
     u32 id = blockIdx.x * 256 + threadIdx.x;
     pdl_wait();
     float x = logits[blockIdx.y * Vocab + id];
-    auto winner = best({id == p->mask0 || id == p->mask1 || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == p->mask0 || id == p->mask1 || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[blockIdx.y * VocabBlocks + blockIdx.x] = winner;
     pdl_signal();
@@ -8935,7 +8950,7 @@ __global__ void local_best_batch(const BatchSlot * __restrict__ slots, int row_o
         return;
     u32 id = blockIdx.x * 256 + threadIdx.x;
     float x = logits[size_t(row) * Vocab + id];
-    auto winner = best({id == bs.mask0 || id == bs.mask1 || !isfinite(x) ? -INFINITY : x, id});
+    auto winner = best({id == bs.mask0 || id == bs.mask1 || isnan(x) ? -INFINITY : x, id});
     if (threadIdx.x == 0)
         winners[size_t(row) * VocabBlocks + blockIdx.x] = winner;
 }

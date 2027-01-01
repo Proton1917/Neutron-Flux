@@ -1,6 +1,7 @@
 #pragma once
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <stdexcept>
 
 namespace flux {
@@ -10,6 +11,18 @@ struct DeviceCaps {
     int sm_count;
     int l2_bytes;
     int baseline;
+};
+
+// Hardware limits are independent of the dispatch comparison mode.
+struct KernelLimits {
+    int major, minor, optin_smem;
+    static constexpr int M37Bytes = 3 * 256 * 64 + 1024;
+    static constexpr int Fa2D256Bytes = 2 * 64 * 256 * sizeof(uint16_t);
+
+    constexpr bool fp4_lt() const { return major >= 10; }
+    constexpr bool fp8_lt() const { return major > 8 || (major == 8 && minor >= 9); }
+    constexpr bool m37() const { return optin_smem >= M37Bytes; }
+    constexpr bool fa2_d256() const { return optin_smem >= Fa2D256Bytes; }
 };
 
 // Host-only launch heuristics. Preserve the measured 188-SM policy at its
@@ -36,6 +49,20 @@ struct Dispatch {
             return 4;
         return blocks < split2_ctas && k_groups >= 8 ? 2 : 1;
     }
+
+    constexpr int affine_splits(int tiles, int groups, int k_groups) const {
+        // The kernel assigns equally sized K ranges to all partitions.
+        int blocks = tiles * groups;
+        if (tiles > 32 || blocks > pair_ctas || k_groups < 32 || k_groups % 8 != 0)
+            return 1;
+        return blocks <= scale(32, sms) && k_groups >= 128 && k_groups % 16 == 0 ? 16 : 8;
+    }
+
+    // Narrow projections increase parallelism along K when output rows
+    // alone would leave too few blocks per SM.
+    constexpr bool narrow_gemv(int rows) const { return rows <= scale(6144, sms); }
+    constexpr bool wide_packed(int tiles) const { return tiles <= pair_ctas; }
+    constexpr bool wide_multi(int tiles) const { return tiles <= scale(512, sms); }
 
     constexpr int packed_width(int tiles, int groups) const {
         if (tiles * ((groups + 3) / 4) >= sms)

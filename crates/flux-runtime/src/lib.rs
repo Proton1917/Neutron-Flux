@@ -7,6 +7,7 @@ pub mod executor;
 mod native;
 mod output;
 mod radix;
+mod registry;
 mod runtime;
 mod sampling;
 
@@ -14,6 +15,9 @@ mod sampling;
 pub use flux_cuda as backend;
 #[cfg(all(feature = "native", target_os = "macos"))]
 pub use flux_metal as backend;
+#[cfg(feature = "native")]
+pub use native::{COMPILED_BACKENDS, inspect_options};
+pub use registry::Registration;
 
 use flux_models::ple::PleStats;
 use runtime::Job;
@@ -22,6 +26,7 @@ pub use runtime::{Events, Runtime};
 
 #[derive(Debug, Default)]
 pub struct Metrics {
+    pub backend: &'static str,
     pub tokens: Vec<u32>,
     pub token_seconds: Vec<f64>,
     pub output_tokens: usize,

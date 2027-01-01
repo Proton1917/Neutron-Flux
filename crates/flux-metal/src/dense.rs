@@ -12,6 +12,41 @@ pub(crate) struct TopEntry {
     pub(crate) token: u32,
 }
 
+#[test]
+#[ignore = "需要 Apple Silicon 和 Metal"]
+fn top_k_breaks_ties_across_tiles_and_masks_tail() -> anyhow::Result<()> {
+    use crate::device::Gpu;
+    let gpu = Gpu::new()?;
+    let n = TOPK_TILE + 5;
+    let mut values = vec![-1.0f32; 2 * n];
+    // 第一行跨块并列，第二行按编号递增。两行都屏蔽完整块和尾块中的一个高分。
+    for id in [1, 17, 33, 511, 512, 516] {
+        values[id] = 3.0;
+    }
+    for (i, value) in values[n..].iter_mut().enumerate() {
+        *value = i as f32;
+    }
+    let logits = gpu.alloc(size_of_val(values.as_slice()))?;
+    logits.write(&values);
+    let tiles = gpu.alloc(4 * TOPK_MAX * size_of::<TopEntry>())?;
+    let out = gpu.alloc(2 * TOPK_MAX * size_of::<TopEntry>())?;
+    for k in [1, 20, TOPK_MAX] {
+        let enc = gpu.encoder()?;
+        enc.top_k(&logits, &tiles, &out, 2, n, k, [1, 516]);
+        enc.finish()?;
+        let got = out.read::<TopEntry>(2 * k);
+        for (row, logits) in values.chunks_exact(n).enumerate() {
+            let mut ids: Vec<_> = (0..n).filter(|&i| i != 1 && i != 516).collect();
+            ids.sort_unstable_by(|&a, &b| logits[b].total_cmp(&logits[a]).then(a.cmp(&b)));
+            for (v, id) in got[row * k..(row + 1) * k].iter().zip(ids) {
+                assert_eq!(v.token as usize, id);
+                assert_eq!(v.score, logits[id]);
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Clone)]
 pub(crate) struct Matrix {
     pub(crate) weight: Buffer,
