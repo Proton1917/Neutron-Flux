@@ -1242,7 +1242,7 @@ const char *nf_std_build(StdEngine *e) {
     return protect([&] { e->build(); });
 }
 const char *nf_std_session(StdEngine *e, const StdSession *source, StdSession **out) {
-    return protect([&] { *out = new StdSession(e->context, e->cfg, e->gpu.gdn_state_mode, source); });
+    return protect([&] { *out = new StdSession(e->context, e->cfg, e->gpu.gdn_state_mode, source, e->residual_plan); });
 }
 const char *nf_std_forward(StdEngine *e, StdSession *s, size_t pos, const u32 *tokens, size_t n,
                            size_t rows, float *logits, u32 *greedy, u32 mask0, u32 mask1, Winner *selected,
@@ -1287,7 +1287,7 @@ size_t nf_std_page_bytes(StdEngine *e) {
 }
 size_t nf_std_session_base_bytes(const StdEngine *e) {
     return StdSession::table_bytes(e->context) + e->cfg.lin_recurrent_bytes(e->gpu.gdn_state_mode) +
-           e->cfg.lin_conv_bytes() + e->cfg.mtp_prev_bytes();
+           e->cfg.lin_conv_bytes() + e->cfg.mtp_prev_bytes() + e->residual_plan.bytes;
 }
 size_t nf_std_private_bytes(StdSession *s) {
     return s->private_bytes();

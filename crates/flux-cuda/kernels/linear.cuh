@@ -4240,6 +4240,8 @@ __global__ void quantize_x_bf16_to_fp8_lt(const bf16 * __restrict__ x, uint8_t *
 }
 
 inline bool linear_uses_fp4_lt(const Device &gpu, const Matrix &w, int count) {
+    if (gpu.attn_diagnostic)
+        return false;
     if (!gpu.fp4_lt_available || gpu.fp4_lt_min_count <= 0 || (!w.pw && !w.lt_w) ||
         (w.bits != 5 && w.bits != 10))
         return false;
@@ -4252,6 +4254,8 @@ inline bool linear_uses_fp4_lt(const Device &gpu, const Matrix &w, int count) {
 }
 
 inline bool linear_uses_fp8_lt(const Device &gpu, const Matrix &w, int count) {
+    if (gpu.attn_diagnostic)
+        return false;
     if (!gpu.limits.fp8_lt() || (!w.pw && !w.lt_w) || w.bits != 9 || !w.fp8_per_tensor)
         return false;
     if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count)
@@ -4974,6 +4978,8 @@ gemm_fp8_blk128_w8a8_splitk(Matrix w, const uint8_t * __restrict__ x8, const flo
 }
 
 inline bool linear_uses_fp8_blk_w8a8(const Device &gpu, const Matrix &w, int count) {
+    if (gpu.attn_diagnostic)
+        return false;
     if (!gpu.fp8_blk_w8a8 || !w.lt_w || w.bits != 9 || !w.fp8_blk_s || w.fp8_per_tensor)
         return false;
     if (w.rows >= 65536 || count < gpu.fp8_cublas_min_count)

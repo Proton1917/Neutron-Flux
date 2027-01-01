@@ -95,6 +95,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={key}");
     }
     println!("cargo:rerun-if-changed=kernels");
+    println!("cargo:rerun-if-changed=../../validation/paged_trace.cuh");
     let page_tokens = env::var("NFLUX_CUDA_KV_PAGE_TOKENS").unwrap_or_else(|_| "256".into());
     assert!(
         matches!(page_tokens.as_str(), "32" | "64" | "128" | "256"),

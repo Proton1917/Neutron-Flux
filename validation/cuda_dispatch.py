@@ -4,6 +4,7 @@ import argparse
 import json
 import math
 import os
+import re
 from statistics import median
 import subprocess
 import sys
@@ -13,6 +14,7 @@ BENCHMARK_ID = "3b3ba19b-a662-4d83-9339-6a365328364b"
 METRICS = ("prefill_tps", "decode_tps", "ttft_s")
 EXPERIMENTS = {
     "dispatch": ("baseline", "auto"),
+    "kv-residual": ("baseline", "compensated"),
     "replay": ("first", "second", "third", "fourth"),
     "lt-pad": ("baseline", "padded"),
     "nvfp4-lt": ("baseline", "tuned"),
@@ -82,7 +84,21 @@ def measure(args, mode, env, expected_tokens):
     expected = set(args.lengths) if mode == "padded" else set()
     if padded != expected:
         raise ValueError(f"{mode}: Lt padding ran for {sorted(padded)}, expected {sorted(expected)}")
+    if args.experiment == "kv-residual":
+        budget = report["memory_budget"]
+        matches = [re.fullmatch(r"nflux: kv_residual_tokens=(\d+) kv_residual_bytes=(\d+)", line)
+                   for line in lines if line.startswith("nflux: kv_residual_tokens=")]
+        if mode == "compensated":
+            if (len(matches) != 1 or not matches[0]
+                    or int(matches[0][1]) != min(args.context_length, args.residual_tokens)
+                    or int(matches[0][2]) <= 0):
+                raise ValueError("missing or incorrect KV residual allocation")
+        elif matches:
+            raise ValueError("unexpected KV residual in baseline")
+        args.memory[mode] = {**budget, "residual_bytes": int(matches[0][2]) if matches else 0}
     metrics = METRICS
+    if args.experiment == "kv-residual":
+        metrics += ("cuda_bytes", "p95_token_ms")
     if args.experiment == "nvfp4-mtp":
         metrics += ("drafted_per_round", "acceptance_rate", "tokens_per_round",
                     "draft_s", "verify_s", "commit_s")
@@ -135,7 +151,12 @@ def main():
     parser.add_argument("--decode", choices=("plain", "mtp"), default="plain")
     parser.add_argument("--kv", choices=("bf16", "fp8"), default="bf16")
     parser.add_argument("--repeats", type=int, default=5, help="measured passes after one warmup")
+    parser.add_argument("--residual-tokens", type=int, default=512, help="protected prefix for kv-residual")
     args = parser.parse_args()
+    if args.experiment == "kv-residual":
+        if args.residual_tokens <= 0 or args.residual_tokens % 32:
+            parser.error("residual-tokens must be a positive multiple of 32")
+        args.memory = {}
     args.lengths = [int(n) for n in args.lengths.split(",")]
     if min(args.lengths) < 1 or len(set(args.lengths)) != len(args.lengths):
         parser.error("provide distinct positive input lengths")
@@ -173,6 +194,10 @@ def main():
                    NFLUX_CUDA_LT_PAD="1" if mode == "padded" else "0",
                    NFLUX_NVFP4_LT_TUNE="1" if mode == "tuned" else "0",
                    NFLUX_NVFP4_MTP_FIXED5="1" if mode == "fixed5" else "0")
+        if args.experiment == "kv-residual":
+            env["NFLUX_CUDA_KV_RESIDUAL_TOKENS"] = str(args.residual_tokens if mode == "compensated" else 0)
+            env["NFLUX_CUDA_ATTN_DIAGNOSTIC"] = "0"
+            env.pop("NFLUX_CUDA_ATTN_TRACE_DIR", None)
         info, _ = run(mode, env, [args.nflux, "inspect", "--model", args.model])
         cuda = info["cuda"]
         current = {"device": info["device"], "sm_count": cuda["sm_count"], "l2_bytes": cuda["l2_bytes"]}
@@ -182,6 +207,12 @@ def main():
         results[mode], warmup[mode], trials = measure(args, mode, env, tokens)
         if trials:
             diagnostics["lt_trials"] = trials
+    if args.experiment == "kv-residual":
+        before, after = args.memory["baseline"], args.memory["compensated"]
+        if (before["page_bytes"] != after["page_bytes"] or before["page_tokens"] != after["page_tokens"]
+                or after["session_base_bytes"] - before["session_base_bytes"] != after["residual_bytes"]):
+            raise ValueError("KV residual accounting mismatch")
+        diagnostics["memory_budget"] = vars(args).pop("memory")
     print(json.dumps({**device,
                       "benchmark_id": BENCHMARK_ID, "config": vars(args), "same_token_ids": True,
                       "medians": results, "warmup_ttft_s": warmup, **diagnostics},

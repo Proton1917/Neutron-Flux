@@ -160,6 +160,9 @@ struct Device {
     bool fast_moe_f16;
     int gdn_state_mode; // 0=FP32, 1=BF16, 2=INT8(默认，实测 1K/4K 128/128 逐 token 一致且省近半显存)
     bool fp8_blk_w8a8;
+    // Standard-backend ablation only. 1 bypasses low-bit activation GEMMs,
+    // 2 additionally replaces chunk64 by the sequential GDN recurrence.
+    int attn_diagnostic = 0;
     bool lt_pad = false;
     std::bitset<128> lt_pad_reported;
 

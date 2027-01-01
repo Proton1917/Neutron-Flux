@@ -142,7 +142,8 @@ def dequantize_to_fp32(root: Path, cfg: dict):
 
 
 @torch.inference_mode()
-def run_qwen35_reference(root: Path, raw_cfg: dict, ids: list[int], device: str) -> torch.Tensor:
+def run_qwen35_reference(root: Path, raw_cfg: dict, ids: list[int], device: str,
+                         trace_dir: Path | None = None) -> torch.Tensor:
     """独立纯 PyTorch FP32 Qwen3.5 / Qwen3.8-27B 参考实现（逐层按需加载权重，兼容任意 transformers 版本与 96GB 单卡）。"""
     import torch.nn.functional as F
 
@@ -293,6 +294,9 @@ def run_qwen35_reference(root: Path, raw_cfg: dict, ids: list[int], device: str)
             y = torch.matmul(probs, v).transpose(0, 1).reshape(seq, q_heads * head_dim)
             y = y * torch.sigmoid(gate)
             attn_out = F.linear(y, get_lin(f"{sa}.o_proj"))
+        if trace_dir is not None:
+            for name, tensor in (("hidden", x), ("delta", attn_out)):
+                tensor.detach().float().contiguous().cpu().numpy().tofile(trace_dir / f"{i}.{name}.f32")
         x = x + attn_out
         h2 = rms_zero(x, get_raw(f"{p}.post_attention_layernorm.weight").to(device).float())
         mg = F.linear(h2, get_lin(f"{p}.mlp.gate_proj"))
@@ -312,7 +316,17 @@ def main():
     parser.add_argument("--prompt", default="Explain why Blackwell Tensor Cores accelerate LLM inference.")
     parser.add_argument("--prefix-tokens", type=int, help="use exactly this many tokens from --prompt")
     parser.add_argument("--device", default="cuda")
+    parser.add_argument("--trace-dir", type=Path, help="new directory for per-layer FP32 trunk snapshots")
+    parser.add_argument("--strict-fp32", action="store_true", help="disable TF32 matrix products and convolutions")
     args = parser.parse_args()
+    if args.strict_fp32:
+        if hasattr(torch.backends, "fp32_precision"):
+            torch.backends.fp32_precision = "ieee"
+            torch.backends.cuda.matmul.fp32_precision = "ieee"
+            torch.backends.cudnn.fp32_precision = "ieee"
+        else:
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
 
     raw_cfg = json.loads((args.model / "config.json").read_text())
     has_quant = bool(raw_cfg.get("quantization") or raw_cfg.get("quantization_config"))
@@ -325,8 +339,16 @@ def main():
 
     mtype = str(raw_cfg.get("text_config", raw_cfg).get("model_type", ""))
     if mtype in ("qwen3_5", "qwen3_5_text"):
-        logits = run_qwen35_reference(args.model, raw_cfg, ids, args.device)
+        if args.trace_dir is not None:
+            if args.trace_dir.resolve().is_relative_to(args.model.resolve()):
+                parser.error("keep the checkpoint directory read-only")
+            args.trace_dir.mkdir(parents=True, exist_ok=False)
+        logits = run_qwen35_reference(args.model, raw_cfg, ids, args.device, args.trace_dir)
+        if args.trace_dir is not None:
+            (args.trace_dir / "ids.json").write_text(json.dumps(ids))
     else:
+        if args.trace_dir is not None:
+            parser.error("layer dumps require the explicit PyTorch layer loop")
         input_ids = torch.tensor([ids], dtype=torch.long, device=args.device)
         if not has_quant:
             model = AutoModelForCausalLM.from_pretrained(
